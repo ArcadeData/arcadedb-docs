@@ -177,6 +177,20 @@ Eight statement shapes that are a mistake of the caller, or that the engine refu
 *Action:* none for a statement that ran. A client that retried or alerted on `500` for these cases stops doing so.
 
 [discrete]
+====== 26.12.1 - Four more caller mistakes answer `400`, and `CREATE TRIGGER` refuses a body that does not parse
+
+Four requests that are a mistake of the caller answered `500` before (issue #12904):
+
+* `POST /api/v1/query` with `js` or `java` as the language. These languages have no read-only mode.
+* `connect cluster` and `disconnect cluster` on a server that runs without High Availability.
+* a function used as a `FROM` target that returns no record, as in `SELECT FROM date('2024-01-01', 'yyyy-MM-dd')`.
+* `CREATE TRIGGER ... EXECUTE SQL '<body>'` (and `JAVASCRIPT`) with a body that does not parse. The trigger was accepted, and then every later create, update or delete on its type failed with `500`.
+
+*Impact:* over HTTP these answer `400`, with `QueryNotIdempotentException`, `OperationNotAvailableException`, `CommandSemanticException` and `CommandSQLParsingException` (`CommandParsingException` for JavaScript), and over the other protocols the matching validation error. A trigger whose body does not parse is no longer created, and `Schema.createTrigger()` in embedded Java code throws the same exception. Embedded Java code that caught `UnsupportedOperationException` around `query("js", ...)` or `query("java", ...)` must catch `QueryNotIdempotentException` (or `ArcadeDBException`). A trigger body that parses but fails when it runs is still accepted.
+
+*Action:* none for a request that ran. A client that retried or alerted on `500` for these cases stops doing so. A trigger created before 26.12.1 with a body that does not parse still loads: drop it and create it again with a valid body. See <<sql-create-trigger,CREATE TRIGGER>> and <<http-executequery,Execute a query>>.
+
+[discrete]
 ====== 26.12.1 - `algo.maxFlow` follows the relationship direction
 
 `algo.maxFlow` treated every relationship as an undirected pipe, so flow could run against a relationship and two opposite relationships added up (issue #11798). It now follows the relationships outgoing by default, and takes an optional fifth argument, `direction` (`OUT`, `IN` or `BOTH`). See <<algo-max-flow,algo.maxFlow>>.
