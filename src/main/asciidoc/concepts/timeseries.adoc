@@ -1363,6 +1363,18 @@ CREATE TIMESERIES TYPE SensorReading
 
 A background maintenance scheduler (60-second interval) automatically enforces retention and downsampling policies on all TimeSeries types.
 
+_(Since v26.12.1, issue #12887)_ Retention removes samples, not only whole blocks. A sealed block is dropped when all its
+samples are older than the retention, and a block that holds both older and newer samples is rebuilt from the samples that
+stay (it keeps its place in the time order and, for a downsampled block, its granularity). Before, such a block was kept
+whole, and compaction folds new samples into the last block of a shard while it holds fewer than 65,536 samples, whatever
+the time gap: on a slow series, samples far older than the retention shared a block with recent ones and stayed stored and
+queryable until the block filled up and aged out.
+
+A rebuild rewrites the sealed file of the shard, so the maintenance pass rebuilds such a block only when at least half of
+its samples are older than the retention, or its oldest sample is older than twice the retention. Otherwise the block is
+left for a later pass, so a sample older than the retention can stay visible for at most one extra retention period. Under
+HA the rewritten sealed file is shipped to the followers, as for any other retention pass.
+
 ==== Downsampling Policies
 
 Downsampling reduces the resolution of old data to save storage while preserving long-term trends.
@@ -1412,7 +1424,10 @@ Re-running the read succeeds and returns a complete answer at a single resolutio
 scheduled maintenance event rather than something that happens per request.
 
 A *retention* pass is different. It deletes old data outright, so a read that crosses one still completes and
-simply returns the rows that remain.
+simply returns the rows that remain. _(Since v26.12.1, issue #12887)_ That holds for a block a retention pass rebuilds too:
+a read in flight follows it to the rebuilt block and returns the rows that block kept. A read that a downsampling pass also
+overtook, and a read on a follower that received the leader's trimmed sealed file, are refused with the retryable error
+above rather than answered short.
 
 _(Since v26.10.2)_ An unbounded read streams too: a SQL `SELECT` from a TIMESERIES type with no `LIMIT` in ascending
 order, the gRPC time-series stream without a row limit, and `TimeSeriesEngine.iterateQuery` in Java decode one sealed
