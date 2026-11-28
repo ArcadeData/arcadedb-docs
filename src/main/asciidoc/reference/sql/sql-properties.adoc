@@ -233,6 +233,10 @@ ALTER PROPERTY <type-name>.<property-name> NAME <new-property-name>
  ** `name <new-property-name>` Renames the property. This is a schema-metadata-only rename: it does not touch existing records.
     Records keep answering under the old name until they are next written, at which point they pick up the new name.
     Not allowed on an indexed property, on a column declared directly on a TIME SERIES type, if `<new-property-name>` already exists on the type, or (since v26.12.1) if another type of the same hierarchy declares `<new-property-name>` with another type.
+    _(Since v26.12.1, issue #12930)_ The constraints of the property move to the new name while the values stay under the old one, so the rename scans the existing records, like setting `mandatory` or `notnull` does, and is refused with a `ValidationException`, naming the first offending record, if a record would violate them under the new name.
+    A `MANDATORY` property of a type with records can therefore not be renamed until the values are copied under the new name (`UPDATE User SET lastName = surname`).
+    A `NOTNULL` property is renamed over records that lack the new name, and refused when a record holds `null` under it. `MIN`, `MAX`, `REGEXP` and the declared type are checked against the values already stored under the new name.
+    A property without constraints, or on a type without records, is renamed as before. Before v26.12.1 the rename was accepted and left every record violating the constraint, so any later update of those records was refused.
  ** `mandatory <true|false>` If true, the property must be present. Default is false.
     Setting it to true scans the existing records and is refused, naming the first offending record, if any of them has no value for the property.
  ** `notnull <true|false>` If true, the property, if present, cannot be null. Default is false.
@@ -303,6 +307,13 @@ ArcadeDB> ALTER PROPERTY Doc.body EXTERNAL false
 * Rename the property 'surname' to 'lastName':
 
 ----
+ArcadeDB> ALTER PROPERTY User.surname NAME lastName
+----
+
+* Rename a `MANDATORY` property of a type that has records: copy the values under the new name first, then rename:
+
+----
+ArcadeDB> UPDATE User SET lastName = surname
 ArcadeDB> ALTER PROPERTY User.surname NAME lastName
 ----
 
