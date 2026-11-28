@@ -758,6 +758,13 @@ _(Since v26.12.1.)_ When a server applies a database drop but its filesystem ref
 
 _(Since v26.12.1.)_ A replica forwards a statement to the leader over HTTP/1.1, so the replica's client gets the answer however long the statement runs on the leader, as when the statement is sent to the leader directly. Before v26.12.1 the forward used HTTP/2, and the leader closed the connection `arcadedb.network.socketTimeout` (30 s by default) into any longer statement, such as a `CHECK DATABASE` on a large database: the client got `500` with `java.io.EOFException: EOF reached while reading` while the leader kept running the statement, and a retry ran it again (issue #12442).
 
+[[ha-forwarded-client-errors]]
+===== A write the leader refuses as a client error, sent through a replica
+
+_(Since v26.12.1.)_ A write a replica forwards to the leader, and that the leader refuses because of the statement itself, is answered by the replica with the leader's own status and exception class, so a client gets the same answer from every node. This covers a name that is already taken (`409` `AlreadyExistsException`, for example `CREATE TYPE`, `CREATE PROPERTY`, `CREATE INDEX`, `CREATE BUCKET` or `CREATE TRIGGER` of an existing name), a value that does not convert to the property type or a setting `ALTER DATABASE` does not know (`400` `IllegalArgumentException`), a division by zero (`400` `ArithmeticErrorException`), a record that does not exist, such as an endpoint of `CREATE EDGE` (`404` `RecordNotFoundException`), and an openCypher `CALL` of a procedure that does not exist (`400` `UnknownProcedureException`). Before v26.12.1 the replica answered `500` with `Error on transaction commit` (`TransactionException`) for every such refusal whose class it had not been told about one by one, so a tool that reads `409` as "already exists" failed on a replica, and the replica logged a server fault with a stack trace for a mistake of the client (issue #12931).
+
+Only a `4xx` answer of the leader is rebuilt this way, and an exception class the replica does not know is still answered `500` `TransactionException`.
+
 [[ha-leader-refusal]]
 ===== When a replica refuses a write and names the leader
 
