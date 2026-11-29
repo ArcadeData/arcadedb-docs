@@ -136,6 +136,28 @@ database.transaction(() -> {
 Adding or removing edges on a vertex is never refused, and a record kept from an earlier transaction is refreshed as
 before. The check can be disabled with the `txStaleReadCheck` setting.
 
+[[conditional-updates]]
+A conditional update is protected the same way. A statement that selects a record with a condition and then changes it, such as
+`UPDATE Job SET claimed = :me WHERE id = :id AND claimed IS NULL` or
+`MATCH (j:Job {id: $id}) WHERE j.claimed IS NULL SET j.claimed = $me RETURN j`, behaves as if it ran entirely before or entirely
+after a concurrent commit to that record, so of several concurrent claims of one record only one succeeds. If another transaction
+committed a change to the record after the statement read it and before it wrote it, the condition is checked again on the
+record as committed:
+
+- a SQL `UPDATE` skips a record that no longer matches, as if it had run after that commit (it counts and returns nothing for it,
+  as PostgreSQL does for an `UPDATE` under `READ_COMMITTED`);
+- a SQL `UPDATE ... UPSERT`, and an openCypher `SET` or `REMOVE`, fail with a retryable `ConcurrentModificationException`,
+  because they can follow work the statement already did for that row. `database.transaction(...)` and a single-request command
+  over HTTP retry them, and the retry runs against the new state: it finds the record already claimed.
+
+When the condition still holds on the record as committed, the statement keeps building on the concurrent commit, as before: a
+`SET n = n + 1` never loses an increment _(since v26.12.1; before, two such statements could both pass the condition and both
+commit, the second one overwriting the first without an error)_. A conditional `DELETE` is refused and retried as described
+above. Not covered yet (issue #12593): a label write (`SET n:Label`, `REMOVE n:Label`), `MERGE ... ON MATCH SET`, a
+write inside `FOREACH` or a `CALL { }` body, a condition behind a `WITH` that renames the variable (`WITH r AS x`), and a SQL
+`UPDATE` or `DELETE` whose source is a projection carrying `@rid`. An `UPDATE` or `SET` of a vertex that a concurrent `DELETE`
+removed between the read and the write still fails with `Record ... not found` (HTTP `404`) instead of a retryable conflict.
+
 This protection comes from the record object: the embedded record keeps the image it was read with, and its `save()` compares
 that image with the stored one. It does not cover the remote clients (`RemoteDatabase` over HTTP, `RemoteGrpcDatabase` over
 gRPC, and the drivers of other languages): there the read and the write are two requests, the record that comes back carries
