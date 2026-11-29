@@ -30,10 +30,25 @@ The refresh is:
 * *Transactionally safe*: runs after the source transaction commits successfully; rolled-back transactions do not trigger a refresh
 * *Batched per transaction*: multiple record changes in a single transaction result in one refresh, not one per record
 * For *simple queries* (single source type, no aggregates, no `GROUP BY`, no subqueries, no `JOIN`s): performs a full refresh
-* For *complex queries* (aggregates, `GROUP BY`, etc.): also performs a full refresh (per-record incremental optimization is planned for a future release)
+* For *complex queries* (aggregates, `GROUP BY`, etc.): also performs a full refresh, except for a <<refresh-mode-incremental-grouped,grouped view>> that qualifies, which updates only the groups the commit changed
 
 If the refresh fails, the view is marked `STALE` and a warning is logged.
 A manual refresh can recover it.
+
+[[refresh-mode-incremental-grouped]]
+*Grouped views.* _(Since v26.12.1, issue #11937. Before, every commit ran the whole defining query again, so a single-row insert into a source of 320,000 rows took about 138 ms, against under 2 ms with no view.)_ A `REFRESH INCREMENTAL` view that groups one source type by plain properties and projects `count(*)`, `count(<property>)`, `sum(<property>)`, `avg(<property>)`, `min(<property>)` and `max(<property>)` of plain properties is maintained from the changes of each commit: the commit creates, updates or deletes only the rows of the groups it touched, and a group that loses its last record loses its row. The cost of a commit follows what it changed, not the size of the source. The `WHERE` may read only properties of the record (no function, method, subquery or context variable). The view keeps a small state per group in memory; nothing is added to the backing type.
+
+[source,sql]
+----
+CREATE MATERIALIZED VIEW OrdersByStatus
+  AS SELECT status, count(*) AS orders, sum(quantity) AS units FROM Orders GROUP BY status
+  REFRESH INCREMENTAL
+----
+
+* *Other shapes keep the full pass.* A query with no `GROUP BY`, or with `ORDER BY`, `LIMIT`, `SKIP`, `LET`, `UNWIND` or `DISTINCT`, `count(DISTINCT ...)`, more than one source type, an expression or a function in the `GROUP BY` or in an aggregate, a column that is neither a `GROUP BY` property nor an aggregate, or a `GROUP BY` that names the alias of another expression, is refreshed as a whole after every commit, as before.
+* *Values that cannot be applied exactly keep the full pass.* The view also stays on the full pass, until its next `REFRESH MATERIALIZED VIEW`, when its values would make the result depend on the order they are read in: a `sum` or `avg` over anything but `Integer` and `Long` values (a floating-point total depends on the order of the additions), an `Integer` total that leaves the `int` range or a `Long` total close to overflow, `min` or `max` over anything but `Integer`, `Long` and `String` values, a `GROUP BY` property that is not a `String`, `Integer`, `Long`, `Boolean` or null, numerically equal keys of different classes in one group, or more groups than the state may hold in memory (a thirty-second of the heap per view, and never less than 10,000 groups).
+* *When the view is rebuilt from its source.* A pass that scans the whole source and rewrites every row replaces the delta: on the first commit after the database opens, on `REFRESH MATERIALIZED VIEW`, after a failed refresh or an unclean shutdown, when the property types or buckets of the source type change, when a commit changes more records or more groups than `arcadedb.materializedViewPerRecordMaxDelta` (default 10000), and when a deleted or updated record may have held the `min` or `max` of its group, since the new extreme cannot be known without looking at the other records of the group.
+* *High availability.* On a server with HA enabled the view keeps the full pass after every commit, because its state lives in the memory of one node. The speed-up does not apply in a cluster.
 
 *After a crash.* A process killed between a commit and its post-commit refresh leaves the source change committed and the view without it. After such an unclean shutdown, every `INCREMENTAL` view gets a full refresh in the background when the database opens: the view reports `STALE` from the moment the open returns until that refresh ends, so it never reports `VALID` while it may lack a commit. After a clean shutdown only the views saved with a status other than `VALID` get that refresh. In a highly available cluster the same refresh runs on the node that becomes the leader, and followers leave it to the leader. `MANUAL` and `PERIODIC` views are not refreshed at open. _(Since v26.12.1, issue #12220. Before, only a view maintained record by record got this refresh: a view refreshed as a whole, such as a `GROUP BY` with an `ORDER BY`, kept its old rows, often reporting `VALID`, until the next commit on a source type.)_
 
@@ -209,7 +224,7 @@ view.getBackingType();      // the underlying DocumentType
 
 ===== Limitations
 
-* Per-record incremental refresh (tracking `_sourceRID` to update individual view rows) is a planned future optimization. Currently, all refresh operations perform a full truncate-and-reload.
+* Apart from the `INCREMENTAL` views maintained from the changes of each commit (<<refresh-mode-incremental-grouped,grouped views>> and the per-record views of issue #11475), a refresh performs a full truncate-and-reload.
 * No support for cross-database queries in the defining query.
 * Server replication: materialized view data lives in the local backing type and is replicated like any other document type in an HA cluster, but refresh triggering is local to the node that executes the write.
 
