@@ -88,6 +88,17 @@ found under, and the key is read again only when one of its records was deleted 
 the record that replaced it. No row is returned twice or for a key it no longer holds, and no lock is held, so commits
 are never stalled by the query. `PROFILE` shows the work under `EXTRACT VALUE FROM INDEX ENTRY`
 (`rows checked against their key after a commit`, `key read again N times`).
+
+An SQL range lookup (`>`, `>=`, `<`, `<=`, `BETWEEN`) is protected the same way: when a commit lands while it runs,
+each record it loads is checked again against the range, and a record the commit moved out of it is skipped. A `SELECT`
+therefore never returns a row that breaks its own `WHERE`, and a `DELETE` or `UPDATE` with a range `WHERE` does not touch
+a record that has just left the range. This holds however the records are loaded, in index order or in physical order,
+on one thread or on the workers of a parallel scan, and `PROFILE` counts the rows under the same
+`rows checked against their key after a commit`. A record a commit moved to another key still inside the range is
+returned with its new value, so an `ORDER BY` answered from the index can show it out of order. The check is not made on
+a case-insensitive index or an index on the items of a list (`BY ITEM`), whose records are returned as loaded, nor for
+`SEARCH_INDEX` on a full-text index.
+
 An OpenCypher `ORDER BY` on the indexed property itself, under a `LIMIT`, is answered from the index order instead, so
 the scan stops at the first rows rather than reading the whole range (see <<cypher-keyset-pagination,keyset pagination>>).
 Over a whole label this holds in both directions when the property is declared `MANDATORY` and `NOTNULL` (the constraint is
