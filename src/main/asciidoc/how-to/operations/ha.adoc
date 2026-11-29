@@ -572,13 +572,18 @@ Clients communicate the consistency contract through three HTTP headers:
 
 | `X-ArcadeDB-Commit-Index`
 | response
-| Current last-applied commit index, echoed on every response, including error responses and streamed (`Accept: application/x-ndjson`) query responses. Clients capture this value and send it back as `X-ArcadeDB-Read-After` on subsequent reads.
+| Index of the last entry the node applied, echoed on every response, including error responses and streamed (`Accept: application/x-ndjson`) query responses. Clients capture this value and send it back as `X-ArcadeDB-Read-After` on subsequent reads.
 |===
 
 NOTE: Older clients that sent `X-ArcadeDB-Commit-Index` on requests are still accepted as a backward-compatible fallback.
 
 The bookmark is a lower bound: it says the server had applied *at least* that index when it answered.
 That holds on a refused request too, so a client can keep its read-your-writes barrier after an error instead of falling back to a stale one.
+
+The bookmark is the index of the last entry the node applied (a transaction, a schema change or a security change), not counting the bookkeeping entries Raft appends on its own after every write.
+A replica learns that such an entry is committed only with the leader's next message, which on a quiet cluster is the next heartbeat, and it carries no data, so a read never needs to wait for it.
+A `read_your_writes` read on a replica is therefore answered as soon as the replica applied the write, also on a cluster that takes few writes, and a waiting read is woken at that moment.
+Treat the value as opaque and send it back unchanged. _(Since v26.12.1: the bookmark named that bookkeeping entry, and on a quiet cluster such a read took about 3 s.)_
 
 The one endpoint where it is not a header is the streaming bulk load, `POST /api/v1/batch/{database}` with `Accept: application/x-ndjson`.
 There the response has already started by the time the commit index is known, and a header set at that point would be dropped silently, so the value travels in the body instead, as `commitIndex` on the terminal `summary` or `error` line.
