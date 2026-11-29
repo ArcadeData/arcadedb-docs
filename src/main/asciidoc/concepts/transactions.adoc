@@ -155,8 +155,15 @@ When the condition still holds on the record as committed, the statement keeps b
 commit, the second one overwriting the first without an error)_. A conditional `DELETE` is refused and retried as described
 above. Not covered yet (issue #12593): a label write (`SET n:Label`, `REMOVE n:Label`), `MERGE ... ON MATCH SET`, a
 write inside `FOREACH` or a `CALL { }` body, a condition behind a `WITH` that renames the variable (`WITH r AS x`), and a SQL
-`UPDATE` or `DELETE` whose source is a projection carrying `@rid`. An `UPDATE` or `SET` of a vertex that a concurrent `DELETE`
-removed between the read and the write still fails with `Record ... not found` (HTTP `404`) instead of a retryable conflict.
+`UPDATE` or `DELETE` whose source is a projection carrying `@rid`.
+
+A write to a record that a concurrent `DELETE` removed between the read and the write fails with a retryable
+`ConcurrentModificationException` too (HTTP `503`), and the retry reads the data again, finds no record and completes. This holds
+for an `UPDATE` or `SET` of a vertex whose `WHERE` or `MATCH` read it moments before, for `modify()` of a vertex found by a scan,
+and for adding an edge to a vertex the transaction read _(since v26.12.1, issue #11831; before, a vertex failed with
+`RecordNotFoundException`, HTTP `404`, which a client cannot tell from a wrong RID and which is not retried)_. A document or an
+edge in the same race was already refused with the conflict at commit. A record read in an earlier transaction and deleted since,
+or looked up by its RID without being loaded, still answers `RecordNotFoundException`, since no retry can find it.
 
 This protection comes from the record object: the embedded record keeps the image it was read with, and its `save()` compares
 that image with the stored one. It does not cover the remote clients (`RemoteDatabase` over HTTP, `RemoteGrpcDatabase` over
