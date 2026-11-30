@@ -10,6 +10,15 @@ The migration is transparent and happens lazily on first open, so the only opera
 This section lists behavior changes that may require action when upgrading.
 
 [discrete]
+====== 26.12.1 - A BOLT `PULL` or `DISCARD` is admitted on its own
+
+The query admission gate now admits each BOLT `RUN`, and each `PULL` or `DISCARD` that reads a result on, separately. An open result holds no slot between two messages, and the rows returned by a write are pulled without one.
+
+*Impact:* when the server is busy, a `PULL` or `DISCARD` can wait for a slot, or be answered with a transient error, as a `RUN` can. A large `PULL` can receive that error after some of its rows.
+
+*Action:* none for managed transactions, which retry it. Other code should be ready to run the query again. See <<bolt-query-admission,Waiting for a query slot>>.
+
+[discrete]
 ====== 26.12.1 - Gremlin Server sessions are reserved to `root`
 
 A Gremlin Server session, which the remote `g.tx()` of the TinkerPop drivers opens, is served to the server administrator (`root`) only. Sessionless traversals are unchanged for every user. TinkerPop's `UnifiedChannelizer`, which is accepted outside production mode only, has its own session handling and is not covered.
@@ -1218,7 +1227,7 @@ A multi-page record is stored as a chain of chunks, each holding a link to the n
 
 Every request of a remote client (HTTP, Postgres, BOLT, Redis, gRPC, Gremlin Server, MCP, MongoDB) now goes through a query admission gate: at most twice the number of cores run at once, and a request that arrives when they are all taken, or when the running queries hold more than 80% of the query heap budget, waits in a queue and starts in arrival order (issue #9518). Before, every request started at once, and under a burst of heavy queries the last ones were refused by the heap budget or exhausted the heap.
 
-*Impact:* under load a request can wait before it starts, up to `arcadedb.queryQueueTimeout` (30 seconds by default), and is refused as retryable once that runs out or when `arcadedb.queryQueueMaxSize` requests already wait (HTTP `503`). A MongoDB request is refused at once instead of waiting. A BOLT result stream that is not read to the end keeps its slot until it is.
+*Impact:* under load a request can wait before it starts, up to `arcadedb.queryQueueTimeout` (30 seconds by default), and is refused as retryable once that runs out or when `arcadedb.queryQueueMaxSize` requests already wait (HTTP `503`). A MongoDB request is refused at once instead of waiting. Up to v26.11.1, a BOLT result stream that is not read to the end keeps its slot until it is.
 
 *Action:* none for most installations. Size the gate with `arcadedb.queryMaxConcurrent`, `arcadedb.queryAdmissionHeapWatermark`, `arcadedb.queryQueueTimeout` and `arcadedb.queryQueueMaxSize` (see <<setting-table,Settings>>), or set `arcadedb.queryMaxConcurrent=0` for the previous behavior.
 

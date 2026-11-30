@@ -456,6 +456,24 @@ keep at most `arcadedb.bolt.maxOpenStreams` of them open at once (1024 by defaul
 remain, so a following `PULL` or `DISCARD` reads on from there, as Bolt 4.0 and later define it. `DISCARD` with `n = -1`
 discards the rest. _(Since v26.12.1; before, any `DISCARD` discarded every remaining record and closed the result.)_
 
+[[bolt-query-admission]]
+====== Waiting for a query slot
+
+_(Since v26.12.1.)_ The <<query-admission-gate,query admission gate>> (`arcadedb.queryMaxConcurrent`) admits each `RUN`,
+and each `PULL` or `DISCARD` that reads a result on, on its own:
+
+* A result left open holds no query slot between two messages.
+* When the server is busy, a `PULL` or `DISCARD` can wait for a slot, as a `RUN` does. It is answered with a transient
+  error (`Neo.TransientError.*`) if it waits longer than `arcadedb.queryQueueTimeout` or finds
+  `arcadedb.queryQueueMaxSize` requests already waiting. The result is then closed, and an explicit transaction fails as
+  after any other error in it.
+* A large `PULL` reads its rows in batches of about 64 KB and takes a slot for each batch, so that error can also arrive
+  after some of its rows.
+* A write runs to its end at `RUN`, so pulling or discarding the rows it returns takes no slot.
+
+Managed transactions (`executeRead`/`executeWrite`) retry a transient error by themselves. Otherwise, drop the rows
+already received and run the query, or the whole explicit transaction, again.
+
 [[bolt-access-mode-timeout]]
 ====== Access mode and transaction timeout
 
