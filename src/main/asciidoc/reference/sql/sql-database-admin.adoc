@@ -323,7 +323,11 @@ The optional clauses must appear in the order shown above.
 * *`COMPRESS`* Optional, if used compresses the database with the check, packing every page to reclaim the space a
  deleted or shrunk record left behind. Independent of `FIX`: while it runs, it also removes any record-table slot
  whose declared size cannot fit the page, so compressing a database repairs that class of physical corruption even
- without `FIX`
+ without `FIX`. It works inside each page and does not make the files smaller, see
+ <<sql-check-database-disk-space,Disk space of deleted records>>. _Since v26.12.1_ it follows the scope of the
+ statement: `TYPE` compresses everything that stores the listed types (their buckets, `EXTERNAL` properties and, for
+ vertex types, edge lists; subtypes are not included), and `BUCKET` compresses only the listed buckets. Before, it
+ compressed the whole database. With `RECORD` it still compresses the whole database
 
 The command returns the integrity check report in one record with the fields:
 
@@ -426,6 +430,21 @@ The command returns the integrity check report in one record with the fields:
                                              check was running is *not* removed and not counted here: the repair
                                              re-checks each record immediately before deleting it.
 |===
+
+[[sql-check-database-disk-space]]
+*Disk space of deleted records*
+
+The space of a deleted record is reused by the records written later to the same type, but the files do not shrink: a
+type that grew large and then lost most of its records keeps its size on disk. Neither `COMPRESS` nor a backup followed
+by a restore changes that. To give space back to the operating system:
+
+* `DROP TYPE` removes the files of the type. Delete the vertices of a vertex type first, so that their edges are
+ removed too.
+* If you remove data by age, store each period in its own subtype (for example `Event_2026_11 EXTENDS Event`), query
+ the supertype, and drop a period once it is empty.
+* To shrink a database as a whole, <<sql-export-database,export>> it and <<sql-import-database,import>> it into a new
+ one. Edges and `LINK` properties follow their records, but *RIDs change*, so any RID your application stores is no
+ longer valid. Writes made after the export are not in the new database.
 
 [[sql-check-database-vector-ids]]
 *Vector indexes*
