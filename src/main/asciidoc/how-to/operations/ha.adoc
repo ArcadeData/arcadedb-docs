@@ -1195,9 +1195,11 @@ To keep the secret off the command line (and out of `ps`/`/proc/<pid>/cmdline`),
 This closes the "any host that knows the port can inject log entries" vector.
 It is, however, IP-based, so a spoofed source address or a compromised peer defeats it. Treat it as a best-effort default rather than a substitute for TLS: on an untrusted network, enable <<ha-grpc-mtls,mTLS on the Raft gRPC transport>>, which binds peer identity to a certificate instead of to an address.
 +
+A connection from an address that is not in the allowlist makes the node resolve the peer host names again, so that a peer that came back on a new address is picked up. _(Since v26.12.1)_ Such a resolution starts no sooner than 1 second after the previous one ended (or `arcadedb.ha.grpcAllowlistRefreshMs`, when that is shorter), and the connection waits for it for up to 250 ms before it is accepted or refused against the allowlist as it stands. If the name server takes longer than that, a peer on a new address can be refused once, and is admitted when it connects again after the resolution has completed.
++
 On Kubernetes a pod's headless-service DNS record is only published once the pod is `Ready`, so peers routinely come up before each other's names resolve and the allowlist starts out incomplete. To avoid a self-inflicted partition during that window, the filter is hardened in three ways:
 
-* *Fast convergence*: while the allowlist has never been complete, a connection from an unknown address re-resolves DNS on a short floor (~1s) instead of waiting the full `arcadedb.ha.grpcAllowlistRefreshMs` interval.
+* *Fast convergence*: while the allowlist has never been complete, the periodic refresh also runs on the short floor (~1s) instead of waiting the full `arcadedb.ha.grpcAllowlistRefreshMs` interval.
 * *Sticky entries*: when a host that resolved before temporarily stops resolving (transient DNS outage, pod-IP churn mid-restart), its last-known-good IPs are retained for `arcadedb.ha.peerAllowlistStickyTtlMs` (default 5 min) rather than being evicted immediately.
 * *Startup fail-open grace*: until every peer host has resolved at least once, and for at most `arcadedb.ha.peerAllowlistStartupGraceMs` (default 60s) from startup, an unmatched address is accepted with a warning instead of rejected. Once the peer set has fully resolved once, or the window elapses, the filter enforces strictly and does not fail open again.
 +
