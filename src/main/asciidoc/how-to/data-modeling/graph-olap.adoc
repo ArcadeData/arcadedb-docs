@@ -301,6 +301,19 @@ NOTE: Before 26.10.2 a view never learned about a lightweight edge created after
 by `GraphBatch`: a *SYNCHRONOUS* view answered as if those edges did not exist, and a transaction or batch that touched
 nothing else left an *OFF* view READY (issue #9572). Rebuild a view on such a graph after upgrading.
 
+[[gav-auto-create]]
+==== Automatic View for Small Graphs
+
+NOTE: Available.
+
+By default a view exists only if you create it with `CREATE GRAPH ANALYTICAL VIEW`. For small graphs you can ask ArcadeDB to build one for you. The feature is off by default: set `arcadedb.gavAutoCreate` to `true` and, every time the database is opened without a view of its own, ArcadeDB builds a view named `_auto`. It covers every type, copies no properties (topology only) and uses `SYNCHRONOUS` updates.
+
+No view is built when the graph has no edges, has more than `arcadedb.gavAutoCreateMaxEdges` edges (default 1,000,000, every edge type counted, lightweight edges not counted), or when its estimated size is more than `arcadedb.gavAutoCreateMaxHeapPercent` percent of the maximum heap (default 10). The estimate comes from the vertex and edge counts and does not include temporary build memory or the growth of the delta overlay. A failure never prevents the database from opening.
+
+The definition of `_auto` is not saved in the schema: the decision is made again at every open, and a persisted CSR is reused as described in <<gav-csr-persistence,CSR Persistence>>. The view shows up in `schema:graphAnalyticalViews` and `db.analyticalView.list`, and can be rebuilt with `REBUILD GRAPH ANALYTICAL VIEW _auto`. `DROP GRAPH ANALYTICAL VIEW _auto` frees it until the next open, when it is built again while the setting is on. Creating a view of your own switches the automatic one off at the next open, and a view called `_auto` cannot be created by hand while the automatic one exists.
+
+Because the updates are synchronous, every commit pays for keeping the view current. Leave the setting off for write-heavy databases. The limits are checked only at open: a graph that grows past them keeps its view until the next open.
+
 [[gav-csr-persistence]]
 ==== CSR Persistence
 
@@ -643,7 +656,7 @@ Since v26.12.1 any other count anchored by an index lookup (a non-unique key, an
 `WHERE p.id < 500`) runs as that index seek plus the expansion from what it finds when the lookup finds few vertices of
 the label, and as the push-down otherwise. The push-down walks the whole label, while the seek costs only what it finds,
 so the index entries the lookup finds are counted with the parameters of the execution, without reading a record, up to
-a cap: a key or an `IN` list is seeked when it finds fewer than one vertex in a hundred of the label, a range when it
+a cap: a key or an `IN` list is sought when it finds fewer than one vertex in a hundred of the label, a range when it
 finds fewer than one in four (issues #11680, #11889). `EXPLAIN` then shows the index seek instead of `COUNT CHAIN PATHS`
 or `COUNT STAR JOIN`. Both plans return the same count; only the time differs.
 
