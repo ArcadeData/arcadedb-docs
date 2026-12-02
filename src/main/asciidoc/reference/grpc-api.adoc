@@ -580,6 +580,17 @@ committed inside a failing chunk were stored but not counted as inserted, so a c
 inserted could duplicate them (issue #12130). A client that replays a failed `InsertBidirectional` chunk whole can
 still duplicate the rows the acknowledgement reported as inserted: replay only the rest (issue #12576).
 
+An `InsertBidirectional` stream is a `Start`, the chunks, then a `Commit`, and the chunks are numbered 1, 2, 3, ... in
+`chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` is below 1, an unset one included (the proto3 default is 0), is
+refused with `INVALID_ARGUMENT`, the session is rolled back and the call ends. Before, such a chunk was taken for a replay of
+a chunk already applied: its rows were dropped, and the stream answered `received = 0` and `inserted = 0` with status OK
+(issue #14529). `InsertStream` does not check `chunk_seq`. A stream that is half-closed without a `Commit` commits nothing,
+and its call now ends: with `FAILED_PRECONDITION` when a session was open (what the stream had not committed yet is rolled
+back), and with OK when none was. A stream that wrote into a client transaction (`Start.transaction`) neither commits nor
+rolls it back on a half-close, its owner ends it, and the status text says so. Before, the rollback happened but the call
+never ended, so a client without a deadline waited forever. The Java client numbers its chunks from 1 and sends the `Commit`
+before it half-closes, so it is not affected.
+
 [cols="1,1,3", options="header"]
 |===
 | Field | Number | Meaning
