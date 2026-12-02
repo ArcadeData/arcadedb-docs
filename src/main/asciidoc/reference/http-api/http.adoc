@@ -169,6 +169,15 @@ that degraded this way says so: the response carries an `arcadedb-session-expire
 not be resolved, so a client can tell it apart from a read that ran inside its transaction. This applies to
 `GET /query`, `/begin`, `/commit`, `/rollback` and the time-series and Prometheus read endpoints.
 
+A session belongs to the database it was begun on. A request that carries its id but names another database is
+refused with `404` ("Remote transaction '<id>' was not begun on database '<name>' and cannot run in it") on every
+route, the reads, `/commit` and `/rollback` included, and it leaves the session exactly as it was: the transaction
+keeps its work and can still be committed on its own database. _(Since v26.12.1: before, the request answered `500`
+`InvalidDatabaseInstanceException` and rolled the session's transaction back, so the work written before was lost.)_
+A session whose own database was closed (`close database`, a drop, a copy replaced under it) can never commit. The
+first request that finds it ends the session and is answered as one naming an id that no longer resolves, as above:
+`404` for a write and for `/commit`, `204` for `/rollback`, and a read runs outside any transaction.
+
 The time-series and observability endpoints accept a session id so they run under that session's user and keep it
 from expiring while you use it, but they do *not* take part in its transaction: samples are durable as soon as they
 are written, and the reads only read. An error on one of them therefore leaves your open transaction
@@ -2287,7 +2296,7 @@ Response:
 
 * https://httpstatuses.io/204[`204`] OK
 * https://httpstatuses.io/401[`401`] invalid credentials
-* https://httpstatuses.io/404[`404`] the session is unknown, expired or already ended, or its transaction was rolled back by a failed command
+* https://httpstatuses.io/404[`404`] the session is unknown, expired or already ended, its transaction was rolled back by a failed command, or the session was begun on another database _(since v26.12.1)_: nothing was committed, and that session is left as it was
 * https://httpstatuses.io/503[`503`] the commit conflicted with a concurrent commit that changed the same records (`ConcurrentModificationException`), or met another retryable refusal: nothing was committed and the session is closed. Begin a new transaction, read the records again and re-apply the change. The answer carries `Retry-After: 0` _(since v26.12.1, before it carried none)_: the conflict clears as soon as the competing commit has landed
 * https://httpstatuses.io/504[`504`] _(since v26.12.1)_ in an HA cluster, the commit was handed to the replication and its outcome is unknown: it may or may not have been applied. No `Retry-After`: read the records to see whether it landed before sending the work again, see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>
 
@@ -2331,6 +2340,7 @@ Response:
 
 * https://httpstatuses.io/204[`204`] OK
 * https://httpstatuses.io/401[`401`] invalid credentials
+* https://httpstatuses.io/404[`404`] _(since v26.12.1)_ the session was begun on another database: the request does nothing and that session is left as it was
 * https://httpstatuses.io/500[`500`] transaction expired, not found, not begun
 
 Example:
