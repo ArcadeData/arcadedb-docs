@@ -242,6 +242,22 @@ RETURN p{.name, friends: count(f)} AS person
 
 Aggregation functions process multiple values and return a single result.
 
+An aggregate cannot be nested inside another aggregate, in any position: `sum(count(n.x))` and `sum({a: count(n.x)}.a)` are refused with `NestedAggregation`. An aggregate is refused too where an expression runs once per element of a list, because there it has no group to fold: in a list or pattern comprehension, in the `WHERE` of a comprehension or of `all()`/`any()`/`none()`/`single()`, and in the body (or the predicate) of `reduce()` and `allReduce()`. The list, and the initial value of a `reduce()`, are evaluated once per group, so an aggregate there is allowed.
+
+[source,cypher]
+----
+// Refused: the body of the reduce() runs once per element of the list
+MATCH (n:P) RETURN reduce(acc = 0, x IN [1, 2] | acc + count(n.x))
+
+// Works: the aggregate is the list of the reduce(), evaluated once per group
+MATCH (n:P) RETURN reduce(acc = 0, x IN collect(n.x) | acc + x)
+
+// Works: a map holding an aggregate is a projection, not a nested aggregate
+MATCH (n:P) RETURN {v: count(n.x)}.v
+----
+
+NOTE: _(Since v26.12.1)_ These are now refused: an aggregate under a property access on a map (`sum({a: count(n.x)}.a)`), under an index or a slice access on a list (`sum([1, 2][count(n.x) - 1])`), or under `IN`, `IS NULL`, `STARTS WITH` or `=~` inside another aggregate; an aggregate in the body of a `reduce()` or `allReduce()`, in the predicate of an `allReduce()`, in the `WHERE` of a list comprehension or of `all()`/`any()`/`none()`/`single()`; and an aggregate behind a map or list access in a `WHERE` clause or in an `ORDER BY` after a non-aggregating `RETURN` (`ORDER BY [count(n.x)][0]`). Up to 26.11.1 these statements ran and answered a value instead of an error (issue #13019).
+
 [[cypher-count]]
 ====== count()
 
