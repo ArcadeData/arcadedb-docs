@@ -564,6 +564,15 @@ A property declared `ARRAY_OF_SHORTS`, `ARRAY_OF_INTEGERS`, `ARRAY_OF_LONGS`, `A
 *Action:* none. Code that called `setMaxResultRows(-1)` only to stream every row can drop the call. See <<java-api-remote-streaming,Streaming results>>.
 
 [discrete]
+====== 26.12.1 - A database opened `READ_ONLY` refuses every schema change of the Java API
+
+A database opened with `ComponentFile.MODE.READ_ONLY` already refused every record write and every SQL command, but the Java schema API was not asked (issue #14360). `Schema.dropType()` and `Schema.dropIndex()` deleted the bucket and index files of the type from the directory, while `schema.json` was never rewritten: the next read-write open found a schema naming files that were gone, with the records and the `UNIQUE` constraint of the type lost. `createVertexType()`, `createEdgeType()`, `getOrCreateEdgeType()` and `createBucket()` left new files in a directory the handle does not own. Now every schema change of the Java API is refused with a `DatabaseIsReadOnlyException` before it changes anything: creating or dropping a type, bucket, index or property, renaming a type, `bulkChange()`, and the attribute setters (custom values, property and type attributes, triggers). Registering a function library that is saved in the schema (SQL, JavaScript, Cypher) is refused too, while a native Java function library, which is never saved, can still be registered. Reads and the schema getters are unaffected.
+
+*Impact:* code that changed the schema of a `READ_ONLY` handle, including changes that only lived in memory and were never saved (a custom value, a property attribute), now gets a `DatabaseIsReadOnlyException`. `createTypeIndex()` raises it as it is, not wrapped in an `IndexException`. `createDocumentType()` and `createProperty()` raise it instead of a `TransactionException`.
+
+*Action:* open the database in the default read-write mode to change its schema. See <<java-tutorial,the Java tutorial>>.
+
+[discrete]
 ====== 26.11.1 - MCP writes need `allowSchemaChange` to create a type
 
 A Cypher `CREATE` or `MERGE` naming a type that does not exist creates it. Through MCP (`execute_command`, `upsert_entity`, `upsert_relationship`) this happened even with `allowSchemaChange` off. It is now refused.
