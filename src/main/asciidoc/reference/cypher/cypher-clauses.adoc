@@ -895,6 +895,25 @@ RETURN count(*)
 Up to 26.11.1 such a query could stop after the first 100 rows, because the rows after them already saw the nodes
 the first rows created (issue #11463).
 
+The same holds for what the body of a `CALL { ... }` writes. _(Since v26.12.1)_ A body that creates a node or a
+relationship (with `CREATE` or `MERGE`, also inside a `FOREACH`, a nested `CALL { ... }` or any branch of a `UNION`) that
+an earlier `MATCH` of the statement could match, that adds or removes a label (also in the `ON CREATE SET` or `ON MATCH SET`
+of its `MERGE`), or that calls a write procedure, gets the `EAGER (read/write barrier)` step in front of it, so the
+`MATCH` is read to the end before the body runs for the first row:
+
+[source,cypher]
+----
+// With 1500 :A nodes: 1500 rows, and 3000 :A nodes afterwards.
+MATCH (n:A)
+CALL { WITH n CREATE (:A {p: n.p + 10000}) }
+RETURN n.p AS p
+----
+
+A node of the body that names a variable the body imported (`WITH n`, `CALL (n) { ... }`) or matched refers to that node
+and creates nothing, so `MATCH (n:A) CALL { WITH n CREATE (n)-[:R]->(:B) }` keeps streaming. Up to 26.11.1 the scan could
+meet the nodes and relationships the body had written for the rows before and run the body again for them: the example
+answered 3516 rows and left 5016 `:A` nodes once the label held more than the first pages of the scan (issue #14492).
+
 A `MERGE` is a read too: it looks its pattern up once per row. A `SET` or `REMOVE` after it (directly, behind a
 `WITH`, or inside a `FOREACH`) that writes a property key or a label the `MERGE` pattern matches on therefore runs
 only after the `MERGE` has run for every row, exactly as if the two clauses ran one after the other:
