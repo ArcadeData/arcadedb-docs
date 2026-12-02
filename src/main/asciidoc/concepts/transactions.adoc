@@ -153,9 +153,18 @@ record as committed:
 When the condition still holds on the record as committed, the statement keeps building on the concurrent commit, as before: a
 `SET n = n + 1` never loses an increment _(since v26.12.1; before, two such statements could both pass the condition and both
 commit, the second one overwriting the first without an error)_. A conditional `DELETE` is refused and retried as described
-above. Not covered yet (issue #12593): a label write (`SET n:Label`, `REMOVE n:Label`), `MERGE ... ON MATCH SET`, a
-write inside `FOREACH` or a `CALL { }` body, a condition behind a `WITH` that renames the variable (`WITH r AS x`), and a SQL
-`UPDATE` or `DELETE` whose source is a projection carrying `@rid`.
+above. _(Since v26.12.1, issue #12593)_ The same check covers a label write (`SET n:Label`, `REMOVE n:Label`), the
+`ON MATCH SET` and `ON CREATE SET` of a `MERGE`, a write inside `FOREACH` or a `CALL { }` body, a condition behind a `WITH`
+that renames the variable (`WITH r AS x`), and a SQL `UPDATE` or `DELETE` whose source is a `SELECT` of records, such as
+`UPDATE (SELECT @rid, claimed FROM Job WHERE id = :id) SET claimed = :me WHERE claimed IS NULL`: the `WHERE` of the `SELECT` and
+the one of the statement are evaluated again on the record as committed, and a record they no longer select is skipped. A
+`CALL { }` body is checked against the conditions of the enclosing query only for the variables it imports (`CALL (r)`, an
+importing `WITH r`, `CALL (*)`). A `SELECT` source whose rows cannot be made again from one record (it has `GROUP BY`, an
+aggregate, `UNWIND`, `LET`, `expand()` or `$parent`, reads an index or the schema, or calls a function that answers differently
+on every call, such as `uuid()` or `randomInt()`) keeps its rows as they were read.
+
+Not covered yet (issue #13322): a condition on a variable the statement does not write, as in
+`MATCH (a), (b) WHERE a.claimed IS NULL SET b.flag = true`, where only `b` is written and so only `b` is read again.
 
 A write to a record that a concurrent `DELETE` removed between the read and the write fails with a retryable
 `ConcurrentModificationException` too (HTTP `503`), and the retry reads the data again, finds no record and completes. This holds
