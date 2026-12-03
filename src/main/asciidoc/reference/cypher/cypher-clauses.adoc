@@ -832,6 +832,8 @@ NOTE: This includes the incoming edges of a unidirectional edge type, which the 
 
 NOTE: _(Since v26.12.1)_ Deleting a relationship that the statement already removed is a no-op, as in Neo4j. In `MATCH (a)-[r]->(b) DETACH DELETE a DELETE r`, the `DETACH DELETE` removes `r` together with `a`, and the `DELETE r` that follows does nothing more: `relationshipsDeleted` counts the relationship once, and `count(*)` on its type stays right. Up to 26.11.1 the relationship was deleted twice, so `relationshipsDeleted` counted it twice and `count(*)` on the type under-reported, also after a restart, until `CHECK DATABASE FIX` recomputed it (issue #12253).
 
+NOTE: _(Since v26.12.1)_ A `DELETE` after a `MERGE` that runs once per row, and a `MATCH` that starts a read after a `DELETE`, get the `EAGER (read/write barrier)` step in front of them, so every row is merged (or deleted) before the next clause runs for the first row, and the rows are held in memory meanwhile. See <<cypher-reads-and-writes>>.
+
 *Examples:*
 
 [source,cypher]
@@ -978,6 +980,59 @@ load that used `SET n += row` after a `MERGE` now holds its rows in memory until
 unless the `MERGE` looked the node up by keys of that same `row` (since 26.12.1, see above): otherwise, to keep it
 streaming, set the properties by name (`SET n.name = row.name, n.age = row.age`).
 ====
+
+A `DELETE` is ordered against a `MERGE` and a `MATCH` too. _(Since v26.12.1)_ A `DELETE` or `DETACH DELETE` after a
+`MERGE` that runs once per row (one that does not start the query) gets the `EAGER (read/write barrier)` step in front of
+it, so the `MERGE` runs for every row before the first row deletes anything. What a `DELETE` removes cannot be compared
+with what the `MERGE` looks up, so every `DELETE` after such a `MERGE` gets the barrier:
+
+[source,cypher]
+----
+// All three rows MERGE the same pair first, then the relationship is deleted: 3 rows, and 2 nodes left (the A and the B).
+UNWIND [1, 2, 3] AS i
+MERGE (a:A {k: 1})-[r:R]->(b:B {k: 2})
+DELETE r
+RETURN count(*)
+----
+
+A `MATCH` that starts a read after a `DELETE` gets the barrier too, so the `DELETE` has run for every row before the
+`MATCH` scans the graph. A `MATCH` that names only nodes bound before it, and a `MATCH` after a `WITH` that aggregates
+(which already reads every row first), keep streaming:
+
+[source,cypher]
+----
+// With 250 :A nodes: 0 rows, and no node left.
+MATCH (a:A) DETACH DELETE a
+WITH a
+MATCH (b:A)
+RETURN count(*)
+----
+
+Up to 26.11.1 the `MERGE` of a later row looked up what the `DELETE` of an earlier row had removed and created it again
+(the first example left 6 nodes instead of 2), and two rows that bound the same node (`UNWIND [2, 2] AS i MATCH (x {id: i})
+MERGE (x)-[:S]->(c:C) DETACH DELETE x`) failed with HTTP `404` on the node the first row had already deleted. The `MATCH`
+of the second example kept reading the nodes the rows not pulled yet had not deleted, and answered 12500 instead of 0 once
+more than about 200 nodes were deleted (issue #14502).
+
+A `MERGE` that looks up a label or a relationship type that a `MERGE` before it creates gets the barrier as well.
+_(Since v26.12.1)_ Every row of the second `MERGE` then matches every node the first one created, as Neo4j does:
+
+[source,cypher]
+----
+// 250 rows: 15626 (the first MERGE creates 250 nodes, the second one matches the 62 or 63 of the row's group).
+UNWIND range(1, 250) AS i
+MERGE (:C {id: i, g: i % 4})
+WITH i
+MERGE (c:C {g: i % 4})
+RETURN count(*)
+----
+
+Up to 26.11.1 the lookup of the first rows ran while the first `MERGE` was still creating the nodes of the later rows, so
+past 200 rows the second `MERGE` matched only the nodes created so far (the example answered 14376 for 250 rows, and 160000
+instead of 250000 for 1000; issue #14569). A `MERGE` of another label or relationship type keeps streaming. So does the
+bulk upsert: a `MERGE` of a single node by the same label and the same keys as an earlier single-node `MERGE`, neither of
+them with an `ON CREATE SET` or `ON MATCH SET` (`UNWIND $rows AS row MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})`),
+because a key finds the one node whichever of the two `MERGE` clauses created it.
 
 A value the query reads before a write keeps the value it had when it was read. When a `WITH`, an `UNWIND` or the
 value of a `SET` reads a property that a later `SET`, `REMOVE`, `MERGE` action, `FOREACH`, writing subquery or
