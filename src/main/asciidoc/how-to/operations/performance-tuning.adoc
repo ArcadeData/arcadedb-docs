@@ -184,7 +184,7 @@ _(since v26.10.2)_ Every request of a remote client passes through a queue befor
 *How it works*
 
 * A request starts at once when fewer than `arcadedb.queryMaxConcurrent` requests are running and the running queries hold less than `arcadedb.queryAdmissionHeapWatermark` percent of the query heap budget (`arcadedb.queryMaxHeapRAM`). Otherwise it waits in the queue.
-* The wait happens before anything of the request runs, except for a large BOLT `PULL`, which takes a slot for each batch of rows it reads _(since v26.12.1)_. A query started from inside a running request, such as a function or a script, does not queue again.
+* The wait happens before anything of the request runs, except for a result read over several messages: a large BOLT `PULL` and a gRPC stream (`StreamQuery`, `TimeSeriesQuery`) take a slot for each batch of rows they read, and hold none while they wait for the client _(since v26.12.1)_. A query started from inside a running request, such as a function or a script, does not queue again.
 * A request that waits longer than `arcadedb.queryQueueTimeout`, or finds `arcadedb.queryQueueMaxSize` requests already waiting, is refused with a retryable error. Nothing of it ran, so the client can send it again as it is. A refused BOLT `PULL` or `DISCARD` also closes its result, so the client runs the query again (see <<bolt-query-admission,Waiting for a query slot>>).
 * When no admitted request is running, the next one starts whatever the heap, so memory held by work outside the queue cannot block it.
 
@@ -197,7 +197,7 @@ _(since v26.10.2)_ Every request of a remote client passes through a queue befor
 |Postgres |Every statement |SQLSTATE `40001`
 |BOLT |Every query, and each `PULL` or `DISCARD` that reads its result on. An open result holds no slot between them _(since v26.12.1)_ |transient error
 |Redis |Every command but `PING`, `SELECT` and, since v26.11.1, the commands on keys held in memory (`GET`, `SET`, `GETDEL`, `EXISTS`, `INCR`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`) |`TRYAGAIN`
-|gRPC |Queries, commands, record operations, searches and time series. Begin and rollback, the admin service and the streaming loads are exempt |`ABORTED`
+|gRPC |Queries, commands, record operations, searches and time series. A `StreamQuery` or `TimeSeriesQuery` holds no slot while it waits for its client to read on _(since v26.12.1)_. Begin and rollback, the admin service and the streaming loads are exempt |`ABORTED`
 |Gremlin Server |Scripts and traversals (sessions are not gated) |error response
 |MCP |The tools that read or write data |tool error
 |MongoDB |Every command, but it never waits: one that cannot start at once is refused |`ExceededTimeLimit` (262)

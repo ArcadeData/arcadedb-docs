@@ -408,6 +408,28 @@ A terminated call ends with status `CANCELLED` and the trailer `arcadedb-excepti
 A statement terminated inside a client-managed transaction (`BeginTransaction`) ends that transaction: it is rolled
 back, and a later `CommitTransaction` answers `committed = false`.
 
+[[grpc-stream-admission]]
+==== Streams and the query slot
+
+_(Since v26.12.1.)_ A `StreamQuery` or `TimeSeriesQuery` produces its answer batch by batch, at the pace its client reads
+it. It holds a slot of the <<query-admission-gate,query admission gate>> (`arcadedb.queryMaxConcurrent`) while it works,
+and none while it waits for its client to be ready for the next message, as a BOLT `PULL` does between two batches. A
+stream that waits for its client therefore no longer counts toward `arcadedb.queryMaxConcurrent`.
+
+* A client that reads as fast as the server writes is never waited for, and the stream keeps its slot.
+* A stream that still has rows to read from the engine takes a slot again, in the queue like any other request, once the
+client reads on and before it produces the next batch. It waits at most `arcadedb.queryQueueTimeout`.
+* A stream whose rows are all in hand takes no slot again after the wait: a `StreamQuery` with `MATERIALIZE_ALL`, an
+aggregated `TimeSeriesQuery`, and a raw `TimeSeriesQuery` with a `limit`.
+* A stream that finds no slot for its next batch, because it waited longer than `arcadedb.queryQueueTimeout` or found
+`arcadedb.queryQueueMaxSize` requests already waiting, ends with status `ABORTED`, as any other refused request does. The
+batches already sent were delivered, so a client that needs the whole answer runs the stream again.
+* A stream that runs inside a client-managed transaction (`BeginTransaction`), while other calls of the same transaction
+wait behind it, takes a slot again only if one is free at that moment, and ends with `ABORTED` otherwise.
+* A client that cancels the call, or a statement terminated while the stream waits for a slot, ends the wait at once.
+
+The slot is given back for good when the stream ends, whichever way.
+
 [[grpc-metrics]]
 ==== Metrics
 
