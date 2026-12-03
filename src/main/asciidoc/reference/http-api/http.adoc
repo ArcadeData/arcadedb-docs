@@ -1567,6 +1567,20 @@ one.
 To receive the rows one at a time as they are produced, instead of one JSON document at the end, send
 `Accept: application/x-ndjson`. See <<http-streaming-results,Stream query results (NDJSON)>>.
 
+[[http-answer-memory]]
+_(Since v26.12.1.)_ *Memory taken by an answer.* The buffered answer (`application/json`) of `GET /api/v1/query`, `POST /api/v1/query`
+and `POST /api/v1/command` is held in the server heap until it has been sent, and a client that reads slowly keeps it there for as long as it
+takes. That heap counts against the query memory budget that all the queries of the server share
+(<<setting-table,`arcadedb.queryMaxHeapRAM`>>, half of the JVM maximum heap by default): each row is charged as it is added to the answer,
+and the text of the answer is charged until the exchange completes. Any other response body of 256KB or more is charged while it is sent.
+
+* An answer that does not fit what the other running queries leave of the budget is refused with `503` and can be retried as it is
+(`QueryHeapBudgetExceededException`).
+* An answer that alone needs more than the whole budget fails with `HeapLimitExceededException`, which no retry can fix: ask for fewer rows
+or columns (`limit`, a `LIMIT` in the statement, a narrower `SELECT`), stream it with `Accept: application/x-ndjson`, or raise the setting when the heap allows.
+* A stream holds one row at a time and is charged for that row only, so the number of rows it carries does not matter.
+* Setting `arcadedb.queryMaxHeapRAM` to `0` or a negative value disables the budget, and with it this accounting.
+
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
