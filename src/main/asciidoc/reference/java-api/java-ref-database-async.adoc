@@ -361,7 +361,10 @@ written with, never under the new one.
 ====== Batch commit conflicts
 
 Each async worker thread batches its writes and commits them together every `arcadedb.asyncTxBatchSize` operations
-(see <<arcadedb-settings,Settings>>). If that periodic commit conflicts with another worker writing the same data, it
+(see <<arcadedb-settings,Settings>>). A worker that has had nothing to run for half a second commits the batch it holds,
+whatever its size, so the last operations of a load do not wait for the next one. _(Since v26.12.1; before, they stayed
+uncommitted until the batch filled, `waitCompletion()` was called or the database closed.)_ A worker that keeps receiving work
+never goes idle and keeps batching. If a batch commit conflicts with another worker writing the same data, it
 is now retried automatically (up to `arcadedb.txRetries` attempts) instead of being silently dropped. _Since v26.11.1_
 the retry covers the whole `NeedRetryException` family, such as a `LockTimeoutException` from the commit's file locks, and a
 `DuplicatedKeyException` once, like `db.transaction()`; before, only a `ConcurrentModificationException` was retried. A
@@ -465,7 +468,7 @@ database.async().deleteRecord(vertex,
 [[asynconok]]
 ====== onOk( okCallback )
 
-Registers a global callback that fires every time a worker's batch transaction has committed: at each `setCommitEvery()` boundary, when a durability setting (<<asyncdurability,`setTransactionUseWAL()` and `setTransactionSync()`>>) changes mid-batch, and when `waitCompletion()` commits the pending batches. This is the durability signal for `createRecord()`, `updateRecord()` and `deleteRecord()`: their own callbacks fire as soon as the write is applied to the worker's current batch, which a later failure in the same batch can still roll back.
+Registers a global callback that fires every time a worker's batch transaction has committed: at each `setCommitEvery()` boundary, when a durability setting (<<asyncdurability,`setTransactionUseWAL()` and `setTransactionSync()`>>) changes mid-batch, when a worker that has had nothing to run for half a second commits its open batch _(since v26.12.1)_, and when `waitCompletion()` commits the pending batches. This is the durability signal for `createRecord()`, `updateRecord()` and `deleteRecord()`: their own callbacks fire as soon as the write is applied to the worker's current batch, which a later failure in the same batch can still roll back.
 
 Syntax:
 
