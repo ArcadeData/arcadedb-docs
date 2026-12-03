@@ -73,6 +73,8 @@ RETURN a, b
 
 NOTE: A relationship variable that an earlier `MATCH` bound and a later pattern names again denotes that same relationship: the later pattern keeps only the rows whose relationship is the bound one, in the direction and with the endpoint labels it declares _(since v26.12.1, issue #14044)_. `MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) RETURN r` answers each relationship that leaves `x` towards a `:A` vertex once, and a `SET r.seen = true` or `DELETE r` after the pair touches that relationship once. Before, the cost-based optimizer planned the second hop as a new expansion that set `r` again: the row came out twice, a relationship pointing the other way was accepted, and the write ran on the wrong relationship. A statement that names the same fixed-length relationship variable in two hops now runs on the step-based plan instead of the cost-based one (`EXPLAIN` does not print `Using Cost-Based Query Optimizer`); with two different relationship variables, or with a variable-length hop (see <<cypher-bound-relationship-list>>), the cost-based plan is kept.
 
+NOTE: In the inline property map of a node or relationship pattern of a read clause (`MATCH`, `OPTIONAL MATCH`, a pattern predicate or a pattern comprehension), every entry is a predicate, so a key written twice is a conjunction _(since v26.12.1, issue #14038)_: `MATCH (b:B {id: 1, id: 2}) RETURN b` matches nothing, as `WHERE b.id = 1 AND b.id = 2` does, and `MATCH (b:B {id: a.id, id: a.ci})` keeps the nodes that satisfy both. Up to 26.11.1 only the last entry counted and the node with `id = 2` was returned. A `CREATE` or `MERGE` keeps the last value of a repeated key, as before.
+
 ---
 
 [[cypher-path-mode]]
@@ -1887,6 +1889,10 @@ RETURN root.name AS name
 * FOREACH is useful for batch operations and creating multiple elements from lists
 * What a FOREACH body writes is subject to <<cypher-reads-and-writes,Reads and Writes in the Same Query>>
   like any other write
+* _(Since v26.12.1, issue #14476)_ A FOREACH whose body only runs `SET` and `REMOVE` (nested FOREACH of those included),
+  when no later clause reads what it writes, runs the rows one at a time, in order, as a `SET` does: with two FOREACH
+  clauses that write the same property of the same node, the first FOREACH of a later row no longer runs before the second
+  FOREACH of an earlier row, also with a `WITH` or an `UNWIND` between the two clauses, which is the order Neo4j gives.
 
 ---
 
@@ -2143,8 +2149,8 @@ A record left behind that way is not lost track of: it is, by definition, a reco
 | `STRING`, `VARCHAR`                            | `STRING`   |
 | `INT8`, `INTEGER8`                             | `BYTE`     | 8-bit signed integer
 | `INT16`, `INTEGER16`                           | `SHORT`    | 16-bit signed integer
-| `INT`, `INT32`, `INTEGER32`                    | `INTEGER`  | 32-bit signed integer (`INT` is the alias for `INT32`)
-| `INTEGER`, `INT64`, `INTEGER64`, `SIGNED INTEGER` | `LONG`  | 64-bit signed integer (`INTEGER` is the generic integer type)
+| `INT32`, `INTEGER32`                           | `INTEGER`  | 32-bit signed integer
+| `INTEGER`, `INT`, `INT64`, `INTEGER64`, `SIGNED INTEGER` | `LONG`  | 64-bit signed integer (`INTEGER` is the generic integer type, `INT` is its synonym)
 | `FLOAT32`                                      | `FLOAT`    | 32-bit IEEE 754 floating point
 | `FLOAT`, `FLOAT64`                             | `DOUBLE`   | 64-bit IEEE 754 floating point
 | `DATE`                                         | `DATE`     |
@@ -2183,7 +2189,7 @@ When the property is already declared with another type, `IS TYPED <type>` (or `
 
 Otherwise the statement is refused with an error naming each attribute that blocks it, and the declaration is left unchanged: remove or change the attribute with `ALTER PROPERTY` first. The stored records are then checked against the new declaration, as <<sql-create-property,`CREATE PROPERTY`>> checks them: if a record holds a value of another type, or breaks a kept `NOT NULL`, `MANDATORY`, `REGEXP`, `MIN` or `MAX`, the constraint is refused and the previous declaration is put back.
 
-NOTE: Following Cypher 25 / GQL, `INTEGER` is the 64-bit generic integer type while `INT` is the alias for the 32-bit `INT32`. A property declared `IS TYPED INT` therefore holds 32-bit values; use `IS TYPED INTEGER` (or `INT64`) for 64-bit values.
+NOTE: `INTEGER` is the 64-bit generic integer type and `INT` is a synonym of it, as in Neo4j: `1 IS :: INT` is true and a property declared `IS TYPED INT` holds 64-bit values. Use `INT32` (or `INTEGER32`) for a 32-bit property. _(Since v26.12.1, issue #14314; up to 26.11.1 `INT` was read as `INT32`, so `x IS :: INT` was false for every integer an expression produces, and a constraint declared with it created a 32-bit property that an earlier release keeps.)_ The coordinate type of a vector is the exception: `VECTOR<INT>(n)` and `vector(list, n, INT)` stay the 32-bit `INT32` vector.
 
 [NOTE]
 ====
