@@ -558,6 +558,15 @@ _(Since v26.10.2: the leader still accepted the entry and committed it on every 
 the database on every member and then failed on the removed node, and a security change was in force everywhere except
 on the node that answered the request.)_
 
+[[ha-read-consistency-startup]]
+_(Since v26.12.1.)_ A node that is starting is in a similar position until its HA plugin has started Raft and wrapped every database: its HTTP server already answers, but its databases are plain copies, as the crash recovery left them on disk, that the Raft log has not been replayed over.
+Over HTTP, a read that needs the Raft log (`linearizable`, or `read_your_writes` with an `X-ArcadeDB-Read-After` bookmark) is refused during that window with `503` and `Retry-After: 1`, and so is a `linearizable` read that arrives after the databases are wrapped but before the Raft client of the node exists.
+`eventual` reads, and `read_your_writes` reads without a bookmark, are served as before. The Bolt and Postgres wire protocols and gRPC do not have this refusal yet.
+_(Before v26.12.1: such a `linearizable` read was served from the plain copy and could miss acknowledged writes, and a later one failed with a `NullPointerException` and `500`.)_
+
+A request without an `X-ArcadeDB-Read-Consistency` header is served at the level of `arcadedb.ha.readConsistency`, read from the configuration of the server (the configuration file, `SET SERVER SETTING`, a system property or an environment variable).
+_(Since v26.12.1: HTTP read it from the configuration of the database, which a configuration file or `SET SERVER SETTING` value never reaches, so a cluster configured with `linearizable` served header-less reads as `read_your_writes`. A system property or an environment variable always worked.)_
+
 Clients communicate the consistency contract through three HTTP headers:
 
 [%header,cols="30%,12%,58%"]
