@@ -770,6 +770,13 @@ new type inherits from a label, or a `UNIQUE` index on a relationship type, does
 created or updated earlier in the same transaction. _(Since v26.12.1; up to 26.11.1 such a label change failed with a
 `DuplicatedKeyException` on the index of the multi-label type, issue #13477.)_
 
+Two transactions that change a label of the same node of a type with a `UNIQUE` constraint at the same time conflict: the one
+that commits second fails with the retryable `ConcurrentModificationException` (HTTP `503`), not with a `DuplicatedKeyException`,
+because the key it claims is the one the other transaction gave to the new record of the node. A key that a record of another
+node holds is still a `DuplicatedKeyException`. `database.transaction(...)` and a single-request command over HTTP retry the
+conflict, and the retry runs against the new state. _(Since v26.12.1, issue #14071; before, the second commit failed with a
+`DuplicatedKeyException`, HTTP `409`, which a client cannot tell from a real duplicate.)_
+
 A `SET` updates each matched node once, even when it writes the indexed property the `MATCH` reads its nodes by:
 `MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000` with an index on `A.k` reads the range of the index first, then
 updates. Only the record addresses are held, a few bytes per node. Before v26.11.1 such a statement met the nodes it had
@@ -2185,7 +2192,11 @@ MERGE (n:Record {id: $id}) SET n.orgId = $orgId RETURN n
 
 Any clause of the same statement may supply the property. A statement that ends without supplying it fails, and the incomplete record is removed.
 
-Only `CREATE`/`MERGE` pattern writes are deferred this way. Every other constraint (`IS TYPED`, `min`, `max`, regular expressions, read-only) is still checked at the moment of the write, as are writes issued from SQL, the Java API and `CALL` procedures.
+A label item of a `SET` clause is deferred the same way. It moves the node under the type of the new label, and the items that follow it may supply the property that type requires: `SET n:Record, n.orgId = 1` is accepted like `SET n.orgId = 1, n:Record`. The constraints of the new label are checked once the clause has applied every item. A clause that leaves one unmet, such as `SET n:Record` alone, is refused and the node stays as it was. _(Since v26.12.1, issue #14509; before, the label item checked the constraints at once, so `SET n:Record, n.orgId = 1` was refused with `Constraint violated (MANDATORY)` while the same items in the other order were accepted.)_
+
+Only `CREATE`/`MERGE` pattern writes and the label item of a `SET` are deferred this way. Every other constraint (`IS TYPED`, `min`, `max`, regular expressions, read-only) is still checked at the moment of the write, as are writes issued from SQL, the Java API and `CALL` procedures.
+
+A `READONLY` property (SQL <<sql-create-property,`CREATE PROPERTY`>>) of a node or relationship that the statement itself creates can be given its value by a `SET` or an `ON CREATE SET` of that statement, whichever form the `SET` takes (a value that reads the new node, a second `SET` clause, a relationship), as an SQL `INSERT ... SET` and the map form `CREATE (v:V {r: 'x'})` do. A record that existed before the statement, and a later statement even of the same transaction, still cannot alter it. _(Since v26.12.1, issue #14551; before, `CREATE (v:V {k: 'a'}) SET v.r = v.k` was refused with `The property 'V.r' is immutable` while `SET v.r = 'x'` was accepted.)_
 
 CAUTION: Between the pattern creating the record and the statement ending, another connection can briefly read a record that does not yet satisfy its existence constraints. If the server stops in that window, the incomplete record is left behind.
 
