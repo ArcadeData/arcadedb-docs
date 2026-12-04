@@ -613,7 +613,12 @@ An `InsertBidirectional` stream is a `Start`, the chunks, then a `Commit`, and t
 `chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` is below 1, an unset one included (the proto3 default is 0), is
 refused with `INVALID_ARGUMENT`, the session is rolled back and the call ends. Before, such a chunk was taken for a replay of
 a chunk already applied: its rows were dropped, and the stream answered `received = 0` and `inserted = 0` with status OK
-(issue #14529). `InsertStream` does not check `chunk_seq`. A stream that is half-closed without a `Commit` commits nothing,
+(issue #14529). `InsertStream` does not check `chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` skips ahead of the
+next one due, which is the one after the last chunk the stream answered (applied or failed), is refused the same way, with
+`INVALID_ARGUMENT`, the session is rolled back and the call ends: chunk 3 sent before chunk 2 is an error, so the session never
+commits OK with a chunk missing. A chunk replayed at or below a sequence already applied is still acknowledged without being
+applied again. Before, chunk 3 was applied and moved the replay mark to 3, and chunk 2 sent next was taken for a replay of it:
+its rows were dropped while the stream answered OK (issue #15236). A stream that is half-closed without a `Commit` commits nothing,
 and its call now ends: with `FAILED_PRECONDITION` when a session was open (what the stream had not committed yet is rolled
 back), and with OK when none was. A stream that wrote into a client transaction (`Start.transaction`) neither commits nor
 rolls it back on a half-close, its owner ends it, and the status text says so. Before, the rollback happened but the call
