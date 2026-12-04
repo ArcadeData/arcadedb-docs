@@ -346,6 +346,30 @@ runs longer than that leaves concurrent writers racing the schema entry. A long 
 so this is not new, but batching makes long sessions more common. Keep DDL scripts to schema definition, run data loads
 separately, or set `arcadedb.schemaBulkDDLScript=false` to go back to one entry per statement.
 
+_(Since v26.12.1.)_ A leader does not acknowledge a client DDL statement that it judged against a schema change the cluster has
+not published (issue #14576). A schema change is in the leader's own schema from the moment its session ends, before the
+cluster has accepted its entry. If the entry is then refused (for instance because the leader is stepping down for a leadership
+transfer), the database is <<ha-quarantine,quarantined>> on the leader and the resync discards the change. A
+`CREATE ... IF NOT EXISTS` or `DROP ... IF EXISTS` retried in that window used to find the unpublished object, run no session
+and answer success, and the resync then removed what the client had been told exists. Now:
+
+* while the leader holds an unpublished schema change, client DDL (a SQL script that contains DDL included) is refused with a
+retryable error, and the retry goes to the leader that follows. Reads, record writes and the server's own internal calls are not
+affected, and neither is a follower, which forwards DDL to the leader;
+* a DDL statement that returns while a schema change of the same database is still being published waits for it, up to
+`arcadedb.ha.quorumTimeout`, and is refused with a retryable error if that change was not published or the wait gave up. A DDL
+that opens a session of its own already waits on the same bound. A SQL script containing DDL waits before it runs. When the
+refusal comes after the script ran, it is a non-retryable `CommandExecutionException`, so the statements it already committed
+are not run again: check what it did before running it again;
+* the wait costs latency only for a DDL that overlaps another schema change of the same database. It is logged at HA `DETAILED`
+level with its duration, and at `BASIC` when it gives up.
+
+A statement that did publish its change can still be refused when an unrelated schema change of the same database failed to
+publish while it ran. The client then retries, and a retry without `IF NOT EXISTS` fails with "already exists" although the
+change is there. Known limits, tracked upstream: the Java schema API on the leader and the implicit label types of openCypher
+still act on the unpublished schema (#15256), and a statement that starts after a schema entry timed out once dispatched, whose
+commit is not known, is not refused (#15257).
+
 On the follower, a DDL entry is applied incrementally: only the components for the files the entry created
 are instantiated, instead of every component in the database being rebuilt (`arcadedb.ha.schemaIncrementalApply`, on by
 default). Building a large schema used to cost time quadratic in the number of types.
@@ -890,7 +914,9 @@ stands the node:
 `details.divergedDatabases` and `details.divergenceCauses` name the database and the cause;
 * refuses reads that need linearizability on that database instead of serving them stale, and does not checkpoint its Raft
 log;
-* keeps the quarantine across restarts: it is recorded in `.raft/applied-index`.
+* keeps the quarantine across restarts: it is recorded in `.raft/applied-index`;
+* _(Since v26.12.1.)_ when it is the leader and the cause is a schema change that was never published, refuses client DDL with a
+retryable error, so that no DDL is answered from a schema the cluster does not hold (see <<ha-schema-replication>>).
 
 Since v26.11.1 an index compaction on the leader is quarantined too when the cluster cannot say whether it accepted the
 compaction: the publication timed out and, after waiting up to the quorum timeout, the outcome is still unknown, or the entry
