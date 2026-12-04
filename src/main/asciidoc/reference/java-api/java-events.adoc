@@ -61,6 +61,16 @@ An asynchronous create (`database.async().createRecord()`, `newEdge()`) of a rec
 callback nor its error callback, because nothing failed and nothing was created: an application that waits on the callback to learn
 the outcome must expect that silence for a refused record.
 
+NOTE: A `BeforeRecordDeleteListener` that refuses the delete of an edge also refuses the delete of the vertex that edge belongs to,
+with a `RecordVetoedException`, because the vertex cannot go while an edge record still points to it. This applies to every path
+that deletes a vertex with its edges: `vertex.delete()`, SQL `DELETE` and `DELETE VERTEX`, `MOVE VERTEX` and openCypher
+`DETACH DELETE`. The vertex delete cannot be skipped silently, as a refused delete of a single record is, because the edges
+deleted before the refused one are already gone when the refusal comes. A SQL or openCypher statement fails with the exception and is
+taken back, so the vertex and all its edges stay. A direct `vertex.delete()` inside your own transaction raises the exception and
+makes the transaction rollback-only: its commit is refused with a `TransactionException`, so roll it back and retry without the vertex.
+_(Since v26.12.1, issue #14696: the vertex was deleted anyway, and the refused edge stayed in the database pointing to a vertex that
+no longer existed, so a traversal failed with `RecordNotFoundException` and `CHECK DATABASE` reported a corrupted record.)_
+
 NOTE: A full scan of a type or bucket (`iterateType()`, `iterateBucket()`, or a query that scans a type) fires the read listeners when it reads each record, once per record, even for records your code then never reads. A record a before-read or after-read listener filters out is not returned by the scan.
 
 NOTE: A read listener runs while the database holds its shared lock, and a schema change (creating or altering a type, a property
