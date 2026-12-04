@@ -2007,13 +2007,15 @@ JSON has no native type for binary data, links, exact decimals or dates, so HTTP
 | `{"$date": "2024-01-15"}` | `LocalDate` (DATE) from an ISO-8601 date.
 | `{"$rid": "#12:0"}` | a link to the record (LINK), rather than its text. _(Since v26.12.1)_
 | `{"$decimal": "0.10"}` | `BigDecimal` (DECIMAL) from its text, scale kept, rather than a double. The text is held to the limits of a JSON number (1000 characters, an exponent up to 1000). _(Since v26.12.1)_
-| `{"$datetime": 1700000000123}` | `java.util.Date` (DATETIME) from epoch milliseconds, as a JSON integer. _(Since v26.12.1)_
+| `{"$datetime": 1700000000123}` | `java.util.Date` (DATETIME) from epoch milliseconds, as a JSON integer. The Java remote client sends a `java.util.Calendar` as this marker too. _(Since v26.12.1)_
 | `{"$localDateTime": "2024-02-29T13:14:15"}` | `LocalDateTime` (DATETIME) from ISO-8601 text, nanoseconds kept. _(Since v26.12.1)_
 | `{"$instant": "2023-11-14T22:13:20.123Z"}` | `Instant` (DATETIME) from ISO-8601 text. _(Since v26.12.1)_
 | `{"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"}` | `ZonedDateTime` (ZONED_DATETIME) from ISO-8601 text, zone kept. _(Since v26.12.1)_
+| `{"$localTime": "10:15:30"}` | `LocalTime` (LOCAL_TIME) from ISO-8601 text. _(Since v26.12.1)_
+| `{"$offsetTime": "10:15:30+02:00"}` | `OffsetTime` (OFFSET_TIME) from ISO-8601 text, offset kept. _(Since v26.12.1)_
 |===
 
-The Java remote client sends its parameters, and the values of a record it saves, with these markers. A server older than a marker receives it as a one-key map.
+The Java remote client sends its parameters, the values of a record it saves, and the property values of a bulk load through `RemoteGraphBatch` (see <<http-batch,Batch import>>), with these markers. A server older than a marker receives it as a one-key map.
 
 A single-key map whose key is one of these is decoded; multi-key maps that happen to contain such a key are passed through unchanged so user data with leading-`$` keys is not silently transformed. The decoder also recurses into nested arrays and maps, so a list of typed markers (e.g. a batch of int8 vectors as a single parameter) works.
 
@@ -2449,6 +2451,15 @@ the same under `$float`, alone or as an item of a list or a map. The Java driver
 value is any other text is refused with `400`, naming the line, and a map that holds `$double` next to other keys is data, left as it is
 _(since v26.12.1; before, such a value was stored as the string `"NaN"` on an undeclared property, and a `float[]` holding a `NaN` failed the
 whole load with `400`)_.
+
+The same goes for the other <<vector-http-typed-markers,typed markers>> (`$datetime`, `$localDateTime`, `$instant`, `$zonedDateTime`, `$date`,
+`$localTime`, `$offsetTime`, `$decimal`, `$rid`, `$bytes`, `$int8`): a property whose value is one of them, alone or as an item of a list or a map,
+is decoded into the value it stands for, as it is in a query parameter, so `{"@type":"vertex","@class":"Event","at":{"$datetime":1709212455123}}`
+stores a DATETIME. The Java driver's `RemoteGraphBatch` sends a `java.util.Date`, `Calendar`, `LocalDateTime`, `Instant`, `ZonedDateTime`,
+`OffsetDateTime`, `LocalDate`, `LocalTime`, `OffsetTime`, `BigDecimal` and `RID` this way automatically. A marker that does not decode is refused
+with `400`, naming the property and the line. A map that holds a marker key next to other keys is data, left as it is, but a map whose only key is
+a marker name is decoded _(since v26.12.1; before, a date-time sent as text was refused by a DATETIME property and failed the whole load, and was
+stored as a STRING by an undeclared one)_.
 
 IMPORTANT: A control key sent on the kind of line that cannot use it is refused with `400`, naming the line:
 `@id` on an edge, `@from` or `@to` on a vertex.

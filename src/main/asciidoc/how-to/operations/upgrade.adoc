@@ -648,6 +648,15 @@ The remote Java client sent query parameters and the values of a saved record as
 *Action:* upgrade the server before, or together with, the client. See <<java-api-remote,Java Remote API>>.
 
 [discrete]
+====== 26.12.1 - The remote Java clients keep the type of a bulk-loaded date-time, a `Calendar` and a time of day
+
+`RemoteDatabase.batch()` wrote a `java.util.Date`, `LocalDateTime`, `Instant` or `LocalDate` as its `toString()`: a DATETIME property refused a `Date` and failed the whole load with HTTP 400, and an undeclared property stored the others as a STRING. A `BigDecimal` went as a JSON number, read back as a double. A `java.util.Calendar` was bound as a LONG over HTTP and as the text `GregorianCalendar[time=...]` over gRPC, and a `LocalTime` or `OffsetTime` was bound as a STRING over HTTP. The HTTP client now sends these values as <<vector-http-typed-markers,typed markers>>, with the new `$localTime` and `$offsetTime` next to the existing ones, the batch endpoint decodes them, and the gRPC client sends a `Calendar` as the DATETIME a `Date` travels as (issues #13936, #13937).
+
+*Impact:* a server older than this change reads `$localTime` and `$offsetTime` as a one-key map, and its batch endpoint decodes only the `$double` and `$float` markers, so a batch loaded by the new client into an older server stores a map where it stored a text. On the batch endpoint, a property whose value is a map with the single key of a marker (`$datetime`, `$rid`, ...) is now decoded instead of stored as a map; a map with other keys next to it is unchanged.
+
+*Action:* upgrade the server before, or together with, the client. See <<http-batch,Batch import>>.
+
+[discrete]
 ====== 26.12.1 - The remote Java clients read a link back as a `RID`
 
 A link stored in a property the schema does not declare was read back by the HTTP client (`RemoteDatabase`) as its rid text, such as `"#1:0"`, and a list or map of links as a list or map of strings, while a projection of the same single link answered a `RID`. The gRPC client (`RemoteGrpcDatabase`) answered the rid text for every link, in records and projections. `(Identifiable) doc.get("friend")` threw `ClassCastException`. Both clients now answer a `RID`, and a list or map of `RID`s, as the embedded API does. For HTTP the server marks those properties in the record it sends; a string that only looks like a RID, such as `'#1:0'` stored as text, still reads back as a string (issue #12195). The HTTP client reads the links in a property declared as a bare `LIST` or `MAP`, without `OF LINK`, as `RID`s too, and a `NaN` or infinite number in such a collection as a `Double` (issue #12598).
