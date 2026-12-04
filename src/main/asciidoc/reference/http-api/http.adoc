@@ -456,9 +456,11 @@ time, so a client that lost the answer to a write, a restore or an import can si
   an NDJSON stream, a response larger than `arcadedb.ha.idempotencyCacheMaxBodyBytes` bytes, and the bulk-load route
   `POST /api/v1/batch/{database}`, whose body is streamed rather than buffered and so cannot be part of the key.
 
-Every response carries the header `X-ArcadeDB-Replay-Protection: true`, which tells a client that this server answers a
-repeated id from that cache. The remote Java driver (`RemoteDatabase`, `RemoteServer`) sends one `X-Request-Id` per
-`command` call, outside a transaction, and once it has seen that header it sends the same call again, with the same id,
+Every response carries the header `X-ArcadeDB-Replay-Protection`, whose value is the id of the server process that
+answered (a UUID). Its presence tells a client that this server answers a repeated id from that cache; its value is the
+one a retry sends back in `X-ArcadeDB-Replay-Instance`, so that a server which restarted can tell that the answer it
+would replay died with the process that took the first request. The remote Java driver (`RemoteDatabase`,
+`RemoteServer`) sends one `X-Request-Id` per `command` call, outside a transaction, and once it has seen that header it sends the same call again, with the same id,
 to the same server when the response was lost, instead of failing with "the server may already have applied it".
 The retry names the server process in `X-ArcadeDB-Replay-Instance`: a server that restarted, or that no longer holds the answer (too large to keep, expired or evicted), answers `412` and does not run the request again.
 
@@ -676,7 +678,7 @@ Responses:
 * https://httpstatuses.io/404[`404`] the command names a database this server does not have
 * https://httpstatuses.io/503[`503`] the database is there and cannot serve the command now: closed by `close database`, being restored, being dropped, or being recovered by HA (see <<http-unavailable-database,a database that is not available>>)
 * https://httpstatuses.io/409[`409`] the name is taken: `create database` on an existing database (`"error": "Database already exists"`) or `create user` on an existing user (`"error": "User already exists"`) _(Since v26.10.2)_
-* https://httpstatuses.io/400[`500`] invalid JSON request body
+* https://httpstatuses.io/400[`400`] invalid JSON request body
 
 NOTE: A command naming a database that does not exist - `open database nosuchdb`, for example -
 answers `404` instead of `500`. Naming a database the server has not got is a mistake in the request, not a
@@ -1549,13 +1551,9 @@ is the query language used, between "sql", "sqlscript", "graphql", "cypher", "gr
 
 When using the `GET` variant the query needs to be URL encoded.
 
-NOTE: Due to security reasons (encoded) slashes `/` (`%2F`) which are used for divisions or block comments, cannot be used in queries via the GET method with the `query/` endpoint.
+_(Since v26.12.1)_ the command is decoded exactly once, so every percent-encoded character means what it says and the `GET` variant answers the same rows as the `POST` one: an encoded slash (`%2F`, for a division or a string such as `'a/b'`), an encoded backslash (`%5C`) and an encoded question mark (`%3F`) reach the query as `/`, `\` and `?`. A `+` stays a plus sign; encode a space as `%20`. An unencoded `/` in the command is still answered with `404`, because the command is a single path segment. Before v26.12.1, `%2F` and `%5C` reached the query still encoded (`select 'a/b'` answered `a%2Fb`) and a `?` cut the command short.
 
-NOTE: Question marks (`?`) cause the server to stop reading the query string when sent via GET.
-To use question marks (inside strings) one can use `format('%c',63)`; in this case make sure to replace all percent symbols (`%`) in the format string with `%%`.
-
-These restrictions do not apply to the `POST` variant, where the `language` and `command`
-are send in the body.
+The `POST` variant, where the `language` and `command` are sent in the body, needs no encoding.
 
 NOTE: Even though a `POST` method is used, the query in `command` has to be idempotent.
 
@@ -1994,7 +1992,7 @@ NOTE: _(since v26.11.1)_ Before, a surplus value was silently dropped (`"params"
 `where name in ?` answered only the `English` rows) and a missing value was bound to `null`.
 
 [[vector-http-typed-markers]]
-===== Typed parameter markers (`$bytes`, `$int8`, `$rid`, `$decimal`, dates)
+===== Typed parameter markers (`$bytes`, `$int8`, `$rid`, `$decimal`, `$double`, dates)
 
 JSON has no native type for binary data, links, exact decimals or dates, so HTTP/JSON clients cannot send these parameters with the standard scalar/array shapes: a record id would arrive as a string, a decimal as a double and a date as a number. The `query` and `command` endpoints recognise reserved single-key marker objects in any parameter value (named or positional) and decode them to the Java type before the parameter binder sees them. One use case is sending an INT8-encoded vector to a `LSM_VECTOR` index without the float32 round trip -- see <<vector-encoding,Vector Encoding>>.
 
@@ -2011,7 +2009,10 @@ JSON has no native type for binary data, links, exact decimals or dates, so HTTP
 | `{"$localDateTime": "2024-02-29T13:14:15"}` | `LocalDateTime` (DATETIME) from ISO-8601 text, nanoseconds kept. _(Since v26.12.1)_
 | `{"$instant": "2023-11-14T22:13:20.123Z"}` | `Instant` (DATETIME) from ISO-8601 text. _(Since v26.12.1)_
 | `{"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"}` | `ZonedDateTime` (ZONED_DATETIME) from ISO-8601 text, zone kept. _(Since v26.12.1)_
+| `{"$double": "NaN"}`, `{"$float": "PosInfinity"}` | `Double` (DOUBLE) or `Float` (FLOAT) for the three values JSON cannot write: `NaN`, `PosInfinity` and `NegInfinity`, the spellings the server uses when it returns them. Any other text is refused. _(Since v26.12.1)_
 |===
+
+The Java remote clients (HTTP and gRPC) send a `java.time.OffsetDateTime` parameter as `$zonedDateTime` with its offset (for example `2024-02-29T13:14:15.123456789+02:00`), so it binds as the datetime of the same instant and offset, not as a number or a string. _(Since v26.12.1)_
 
 The Java remote client sends its parameters, and the values of a record it saves, with these markers. A server older than a marker receives it as a one-key map.
 
@@ -2046,7 +2047,7 @@ curl -X POST http://localhost:2480/api/v1/query/mydb \
      }'
 ----
 
-Malformed markers (invalid base64, non-numeric `$int8` element, value out of `[-128, 127]`, a `$rid` that is not a record id, a `$decimal` that is not a number or is too large, a date that is not valid ISO-8601, `null` payload) return `400 Bad Request` with a message naming the marker and the offending value, before the statement runs.
+Malformed markers (invalid base64, non-numeric `$int8` element, value out of `[-128, 127]`, a `$rid` that is not a record id, a `$decimal` that is not a number or is too large, a `$double` or `$float` that is not `NaN`, `PosInfinity` or `NegInfinity`, a date that is not valid ISO-8601, `null` payload) return `400 Bad Request` with a message naming the marker and the offending value, before the statement runs.
 
 [[http-vector-search]]
 ===== Vector search (POST)
@@ -2275,7 +2276,10 @@ Responses:
 * https://httpstatuses.io/400[`400`] invalid `isolationLevel` value, or a body that is not a valid JSON object
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/409[`409`] transaction already started
-* https://httpstatuses.io/500[`500`] invalid database
+* https://httpstatuses.io/404[`404`] the database does not exist (`Database not found`)
+
+NOTE: A database the server does not have is a mistake in the request, not a server fault, so it answers `404`
+like the query and command routes do.
 
 Example:
 
@@ -2364,18 +2368,22 @@ Where:
 - `database` is the database name
 
 Set the session id returned from the <<http-begin,/begin>> command in the request header.
-If the session (and therefore the server side transaction) is expired, then an internal server error is returned.
 
 The commit ends the session, whether it succeeds or fails: a commit that fails rolls the transaction back, and the
 answer carries the header `arcadedb-session-closed: true`, so there is no need to send a <<http-rollback,/rollback>>
 afterwards.
+
+A rollback is idempotent, so it answers `204` whatever it found: a request that names a session the server does not
+hold any more, or that carries no session at all, rolls nothing back and says so with the same `204` a rollback of a
+live transaction answers. Nothing was lost, because there was nothing to roll back. The only exception is a session
+begun on another database, which answers `404` (see below). The <<http-commit,/commit>> route cannot answer the same
+way, and answers `404` for a session it does not hold.
 
 Response:
 
 * https://httpstatuses.io/204[`204`] OK
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/404[`404`] _(since v26.12.1)_ the session was begun on another database: the request does nothing and that session is left as it was
-* https://httpstatuses.io/500[`500`] transaction expired, not found, not begun
 
 Example:
 
