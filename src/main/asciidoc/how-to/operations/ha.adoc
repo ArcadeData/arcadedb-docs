@@ -249,6 +249,8 @@ Size the Raft storage volume for the log, not only for the databases. If the vol
 Any read (query) can execute on any server in the cluster.
 All writes must go through the leader: a replica that receives a write transparently forwards it to the current leader via HTTP.
 
+_(Since v26.12.1.)_ Once the leader has answered a forwarded write, the replica waits until it has applied that write itself before it answers the client, so the records the answer returns (for example the vertex a `sqlscript` created) are there to read. The wait is bounded by `arcadedb.ha.quorumTimeout`. A write the leader has already committed is also never run a second time by the replica's own retries (`arcadedb.txRetries`, `COMMIT RETRY`): a conflict raised on the replica after that point is returned to the client instead of re-sending the write.
+
 .Read request executed on a replica
 ++++
 <svg class="dgm-svg" viewBox="0 0 1200 240"
@@ -589,6 +591,8 @@ Clients communicate the consistency contract through three HTTP headers:
 NOTE: Older clients that sent `X-ArcadeDB-Commit-Index` on requests are still accepted as a backward-compatible fallback.
 
 The bookmark is a lower bound: it says the server had applied *at least* that index when it answered.
+The one exception is a write a follower forwarded to the leader: its bookmark is the index the leader answered with, which covers the write even when the follower has not applied it yet, so a `read_your_writes` read that sends it back waits for the write on any node _(since v26.12.1: it was the follower's own applied index, which could stand below the write, so such a read could miss it)_.
+The follower answers without waiting to apply that index itself.
 That holds on a refused request too, so a client can keep its read-your-writes barrier after an error instead of falling back to a stale one.
 
 The bookmark is the index of the last entry the node applied (a transaction, a schema change or a security change), not counting the bookkeeping entries Raft appends on its own after every write.
@@ -604,6 +608,32 @@ Since v26.10.2 a replica relays such a streamed load to the leader in both direc
 a replica receives the leader's `progress` lines while it is still uploading, as it does on the leader. A body that grows
 past `arcadedb.server.httpBodyContentMaxSize` after the leader started answering ends the stream with an `error` line
 carrying status `413` during the upload too.
+
+[[ha-read-consistency-grpc]]
+gRPC clients use the same contract through call metadata, with the same names in lower case:
+
+[%header,cols="30%,12%,58%"]
+|===
+| Metadata key | Direction | Purpose
+
+| `x-arcadedb-read-consistency`
+| request
+| Overrides the server default for this call. Accepts `eventual`, `read_your_writes`, or `linearizable`.
+
+| `x-arcadedb-read-after`
+| request
+| The Raft commit index the replica must have applied before serving the call.
+
+| `x-arcadedb-commit-index`
+| response
+| The applied commit index of the database the call reached. It is sent in the response headers, or in the trailers when the call ends without headers (an error).
+|===
+
+A commit answers the bookmark that covers it, so a client can send it back as `x-arcadedb-read-after` on a read sent to a replica.
+The consistency applies to every statement the call runs: unary and streamed queries, and statements of an open transaction.
+A call without metadata uses the server's `arcadedb.ha.readConsistency`, as an HTTP request without headers does.
+A value that is not a number, or not one of the three levels, is refused with `INVALID_ARGUMENT`.
+_(Since v26.12.1: gRPC calls answered no bookmark, ignored both request keys, and did not apply `arcadedb.ha.readConsistency`, so a read on a replica right after a commit could miss it.)_
 
 ===== Load Shedding and Backpressure
 
@@ -890,7 +920,7 @@ stands the node:
 `details.divergedDatabases` and `details.divergenceCauses` name the database and the cause;
 * refuses reads that need linearizability on that database instead of serving them stale, and does not checkpoint its Raft
 log;
-* keeps the quarantine across restarts: it is recorded in `.raft/applied-index`.
+* keeps the quarantine across restarts: it is recorded in `.raft/applied-index`. _(Since v26.12.1)_ The writes of that file that a restart depends on (while a quarantine or a read floor stands, the write that lifts it, a snapshot install, a resync) are flushed to disk with their directory, so a power loss cannot leave the file empty and lose the quarantine.
 
 Since v26.11.1 an index compaction on the leader is quarantined too when the cluster cannot say whether it accepted the
 compaction: the publication timed out and, after waiting up to the quorum timeout, the outcome is still unknown, or the entry
@@ -899,17 +929,18 @@ so a leader that crashes in between restarts on the same files as every other se
 alone and the old leader's index could silently miss entries written by the next leader.
 
 [[ha-power-loss]]
-*After a power loss.* _(Since v26.11.1)_ In production mode, the crash recovery of a database can abort on a gap in its write-ahead log. Before, the database opened anyway and the node served wrong property values and missing index data. Now a database whose crash recovery did not complete is quarantined under the cause `LOCAL_RECOVERY_INCOMPLETE`, and a database that opens with an unavailable unique index under `UNAVAILABLE_UNIQUE_INDEX`. _(Since v26.12.1)_ The same cause covers a unique index whose compacted part could not be loaded (the log says `Invalid sub-index ... File with id N was not found`), which only enforced its constraint on part of the keys. The node refuses readiness, hands leadership off and resyncs the database from the leader, as for any other quarantine. A node that is the only voter has no leader to resync from and only logs a SEVERE message.
+*After a power loss.* _(Since v26.11.1)_ In production mode, the crash recovery of a database can abort on a gap in its write-ahead log. Before, the database opened anyway and the node served wrong property values and missing index data. Now a database whose crash recovery did not complete is quarantined under the cause `LOCAL_RECOVERY_INCOMPLETE`, and a database that opens with an unavailable unique index under `UNAVAILABLE_UNIQUE_INDEX`. _(Since v26.12.1)_ The same cause covers a unique index whose compacted part could not be loaded (the log says `Invalid sub-index ... File with id N was not found`), which only enforced its constraint on part of the keys. The node refuses readiness, hands leadership off and resyncs the database from the leader, as for any other quarantine. A node that is the only voter has no leader to resync from and only logs a SEVERE message. _(Since v26.12.1)_ The unavailable unique index and the emptied dictionary are checked not only when the node starts, but also after a replicated schema change reloads the schema, whenever the database is opened again while the node runs (after an idle close, or a lazy open), and on a copy installed from a snapshot, which is rolled back instead of published if it opens damaged.
 Known limits, tracked upstream:
 
 * a recovery that throws on a torn page (a `SerializationException` while replaying the WAL) stops the node from starting on every restart instead of quarantining the database (#11280);
 * a quarantined database may still answer reads until its resync completes (#11281, not yet confirmed);
-* a first or header page lost after fsync, and a torn page with no WAL history, are not covered yet (#11258); the second one needs a per-page checksum (#11157);
-* an index that becomes unavailable after a later schema reload is not rechecked.
+* a first or header page lost after fsync, and a torn page with no WAL history, are not covered yet (#11258); the second one needs a per-page checksum (#11157).
 
 The way out is a resync, which reinstalls the database from a peer and lifts the quarantine. The node starts one itself;
 to force it, run `POST /api/v1/cluster/resync/{database}` on that node. A leader cannot resync from itself: transfer
 leadership first (`POST /api/v1/cluster/leader`).
+
+_(Since v26.12.1.)_ A node that restarts with the database directory missing replays its Raft log before it knows the leader, so the resync is refused at first. Errors raised while no leader is known, or while a resync download is running, no longer count towards the limit of 100 swallowed errors that halts a node that can never resync. Before, the node halted within a second of the restart and halted again on every start (issue #14270). A node that has a leader and still cannot resync halts as before.
 
 [[ha-accept-diverged]]
 A node that is the only voter of its cluster has no peer to resync from, so a quarantine restored from disk, or raised while
@@ -1570,6 +1601,8 @@ A node that cannot complete the reinstall -- no leader reachable yet, for exampl
 While the leader runs a schema change (for example `CREATE INDEX` on a large type), or drops or reinstalls a database, it refuses write transactions that other nodes send for that database with a retryable error, and accepts them again as soon as the operation ends. Retry the write; a long index build means retries for as long as it runs.
 
 A write on a replica is also refused with a retryable error when its transaction began before the replica had applied a schema change the leader has already applied (for example a new index), so that it cannot leave a record out of that index. The retry waits for the schema change to be applied locally and then succeeds. Callers that do not retry see a `ConcurrentModificationException` during DDL bursts; set transaction retries accordingly. One peer that is older, not yet probed or offline turns this protection off for every writer, and it is best-effort across a leader restart. Set `arcadedb.ha.txSchemaCheck=false` on the writing nodes to switch it off.
+
+Likewise, while a replica applies a replicated `COMPACT INDEX` of a vector index (typically one to two seconds), a vector search on that replica that has to read the files of a sub-index that was just retired fails with a retryable `ConcurrentModificationException` instead of answering without that sub-index's records. A search whose index is already fully loaded in memory is answered normally. Retry the search; it succeeds once the schema change is applied.
 
 A node whose Raft state machine is closed, or is being restarted in place, refuses every commit at once with a retryable
 `NeedRetryException`: `Database '<name>' cannot commit on this server: its Raft state machine is closed and has not been
