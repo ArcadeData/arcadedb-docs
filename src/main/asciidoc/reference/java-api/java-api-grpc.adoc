@@ -87,19 +87,69 @@ RemoteGrpcServer server = new RemoteGrpcServer(
     50051,                 // gRPC port (default: 50051)
     "root",                // Username
     "password",            // Password
-    false,                 // Use TLS/SSL (false for development)
-    List.of()              // Additional channel credentials (if needed)
+    true,                  // plaintext: true = no TLS, false = TLS
+    List.of()              // Client interceptors (none)
 );
 ----
 
 The constructor parameters are:
 
-* `hostname`: The server hostname or IP address
+* `host`: The server hostname or IP address
 * `port`: The gRPC port (typically 50051)
-* `username`: Database user credentials
-* `password`: User password
-* `useTls`: Whether to use TLS/SSL encryption
-* `channelCredentials`: Optional additional credentials for advanced security configurations
+* `user`: Database user name
+* `pass`: User password
+* `plaintext`: `true` opens a cleartext channel, `false` opens a TLS channel. The flag says "plaintext", not "use TLS": passing `false` to a server that does not have `grpc.tls.enabled=true` fails the TLS handshake
+* `interceptors`: gRPC `ClientInterceptor` instances added to every call, for example for tracing or custom metadata. Pass `List.of()` when you need none
+
+Two longer constructors add these parameters:
+
+* `defaultTimeoutMs`: The deadline for each call, in milliseconds. Default `30000`
+* `allowInsecureCredentials`: Allow sending the user name and password over a cleartext channel to a host that is not the loopback interface. Default `false`
+
+[[grpc-client-transport-security]]
+===== Transport Security
+
+Every call carries the user name and password. To keep them off the network in cleartext, the client refuses to send them over a `plaintext=true` channel to any host other than the loopback interface (`localhost`, `127.0.0.1`, `::1`). The first call throws:
+
+----
+java.lang.SecurityException: Refusing to send credentials over a plaintext gRPC channel to non-loopback host 'db.example.com'. Enable TLS, or explicitly opt in with allowInsecureCredentials=true.
+----
+
+You have two ways to fix it:
+
+* *Enable TLS (recommended).* Start the server with `grpc.tls.enabled=true`, `grpc.tls.cert` and `grpc.tls.key` (see <<grpc-settings,gRPC settings>>), and connect with `plaintext=false`:
++
+[source,java]
+----
+RemoteGrpcServer server = new RemoteGrpcServer(
+    "db.example.com", 50051, "root", "password",
+    false,        // TLS
+    List.of());
+----
++
+The client verifies the server certificate against the trust store of its JVM; it has no option yet to name a CA file or a client certificate (see https://github.com/ArcadeData/arcadedb/issues/14401[issue #14401]). The certificate must therefore be signed by a CA that this trust store holds, and its Subject Alternative Name must match the host name the client dials. For a self-signed or private-CA certificate, import the CA into a trust store and point the JVM at it:
++
+[source,shell]
+----
+keytool -importcert -alias arcadedb-ca -file ca.crt -keystore truststore.p12 -storetype PKCS12 -storepass changeit
+java -Djavax.net.ssl.trustStore=truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit -jar my-app.jar
+----
++
+`javax.net.ssl.trustStore` replaces the JVM default trust store for the whole process, so add any public CAs the application still needs to the same file.
+
+* *Opt in to cleartext credentials.* Only on a network you trust, for example a private network between containers, use the eight-argument constructor:
++
+[source,java]
+----
+RemoteGrpcServer server = new RemoteGrpcServer(
+    "arcadedb", 50051, "root", "password",
+    true,         // plaintext
+    List.of(),
+    30_000,       // defaultTimeoutMs
+    true);        // allowInsecureCredentials: the password crosses the network in cleartext
+----
+
+A client on the server machine itself can use `plaintext=true` with `localhost` without either step.
 
 Before creating or accessing a database, you can check if it exists:
 
@@ -610,7 +660,7 @@ To get the best performance from the gRPC API:
 4. **Use sqlscript**: For multiple statements, use `sqlscript` to execute them in a single transaction
 5. **Close Resources**: Ensure proper cleanup of database instances, especially in multi-threaded environments
 6. **Stream Results**: For large result sets, process results as you iterate rather than loading everything into memory
-7. **Enable TLS in Production**: Use TLS/SSL in production for security without significant performance impact
+7. **Enable TLS in Production**: Use TLS/SSL in production for security without significant performance impact (see <<grpc-client-transport-security,Transport Security>>)
 
 ==== Complete Example
 
@@ -631,7 +681,7 @@ public class ArcadeDBGrpcExample {
     public static void main(String[] args) {
         // Connect to gRPC server
         try (RemoteGrpcServer server = new RemoteGrpcServer(
-            "localhost", 50051, "root", "password", false, List.of()
+            "localhost", 50051, "root", "password", true /* plaintext */, List.of()
         )) {
             // Create database if it doesn't exist
             if (!server.exists("mydb")) {
