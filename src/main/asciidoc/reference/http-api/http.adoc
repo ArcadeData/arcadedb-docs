@@ -32,7 +32,7 @@
 | Parameter     | Type     | Values
 | language      | Required | `sql`, `sqlscript`, `graphql`, `cypher`, `gremlin`, `mongo`, and others
 | command       | Required | encoded command string
-| awaitResponse | Optional | set synchronous (`true`, default) or asynchronous (`false`) command
+| awaitResponse | Optional | set synchronous (`true`, default) or asynchronous (`false`) command. `/api/v1/query` refuses `false` _(since v26.12.1)_
 | limit         | Optional | maximum number of results
 | params        | Optional | map of parameters
 | serializer    | Optional | `graph`, `record`, `studio`
@@ -1559,6 +1559,8 @@ are send in the body.
 
 NOTE: Even though a `POST` method is used, the query in `command` has to be idempotent.
 
+_(Since v26.12.1.)_ `/api/v1/query` does not accept `"awaitResponse": false`, whatever the statement: the request is refused with `400` before anything runs, because nobody would receive the rows of an asynchronous query. Before, such a request answered `202` and ran the statement even when it was a write or a schema change (issue #14680). For a fire-and-forget statement send it to <<http-executecommand,`/api/v1/command`>>.
+
 _(Since v26.12.1.)_ A language that has no read-only mode, such as `js` or `java`, is refused by `/api/v1/query` with `400` (the query is not idempotent, `Use command instead`); it answered `500` before (issue #12904). Send it to <<http-executecommand,`/api/v1/command`>>.
 
 _(Since v26.10.2.)_ A SQL statement is classified by everything it runs, not only by its outermost statement. A write
@@ -1596,7 +1598,7 @@ or columns (`limit`, a `LIMIT` in the statement, a narrower `SELECT`), stream it
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
-* https://httpstatuses.io/400[`400`] invalid language, invalid query
+* https://httpstatuses.io/400[`400`] invalid language, invalid query, `"awaitResponse": false` _(since v26.12.1)_
 * https://httpstatuses.io/400[`400`] _(since v26.12.1)_ the statement ran out of its time limit: its `TIMEOUT` clause, the `readTimeout` of the user's <<groups,group>> or `arcadedb.command.timeout`. `error` is `"Timeout"` and `exception` is `com.arcadedb.exception.TimeoutException`; the label is generic because the same exception also reports a lock or compaction wait that ran out. Not a server fault: the same request with a larger limit, or a narrower query, can succeed. Before v26.12.1 this answered `500`. It is not `408`, because a browser resends a `408` by itself, and not `504`, which says the outcome is unknown. A `COMMIT RETRY` block that committed part of its work before the deadline still answers `500`, and a timeout that comes with another classified failure (a conflict, a duplicated key, an unknown outcome) is not reported as a timeout: it keeps the answer it had
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/404[`404`] database does not exist (`Database not found`)
