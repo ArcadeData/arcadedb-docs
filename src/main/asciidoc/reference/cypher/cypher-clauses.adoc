@@ -798,12 +798,6 @@ node holds is still a `DuplicatedKeyException`. `database.transaction(...)` and 
 conflict, and the retry runs against the new state. _(Since v26.12.1, issue #14071; before, the second commit failed with a
 `DuplicatedKeyException`, HTTP `409`, which a client cannot tell from a real duplicate.)_
 
-_(Since v26.12.1)_ A node or relationship that a row keeps past an aggregation (for example inside `collect()`), an
-`ORDER BY` or an eager barrier reads the properties a later row of the same statement wrote to it, as in Neo4j. So
-`UNWIND ns AS m WITH m, last(ns) AS h SET m.v = -2 * m.v WITH head(collect(h)) AS first RETURN first.v` returns the
-value the last row wrote. A row that streams straight from one clause to the next still reads the record as it was when
-the row was produced. Up to 26.11.1 a held record kept the values it had when its row was produced (issue #12565).
-
 A `SET` updates each matched node once, even when it writes the indexed property the `MATCH` reads its nodes by:
 `MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000` with an index on `A.k` reads the range of the index first, then
 updates. Only the record addresses are held, a few bytes per node. Before v26.11.1 such a statement met the nodes it had
@@ -1104,8 +1098,9 @@ NOTE: Up to 26.10.2 the rows were projected in batches of 100, so the rows after
 return the new value; adding a `WITH *` changed the result (issue #11005).
 
 The other way round, a clause after a write reads the write of every row, as in Neo4j. _(Since v26.12.1)_ A `SET`, a
-`REMOVE` or a `MERGE` with `ON CREATE SET` / `ON MATCH SET` that another clause follows runs for every row before it
-hands the first row on, so when several rows hold the same node they all read the value the last row wrote:
+`REMOVE`, a `MERGE` with `ON CREATE SET` / `ON MATCH SET`, or a `FOREACH` that another clause follows (a `RETURN`, a
+`WITH` or a read) runs for every row before it hands the first row on, so when several rows hold the same node they all
+read the value the last row wrote:
 
 [source,cypher]
 ----
@@ -1119,10 +1114,21 @@ RETURN i, n.v
 The rows are held in memory meanwhile and count against `queryMaxHeapElementsAllowedPerOp`, so such a write over more
 rows than that limit (500,000 by default) now fails. A write that ends the query, with no clause after it, and a
 `MERGE` without actions keep streaming, so a bulk `UNWIND $rows AS row MATCH (n {id: row.id}) SET n += row` is not
-affected. Up to 26.11.1 the rows were handed on in batches of 100, so the first 100 rows of the example returned 100,
-and the rows of a
-pattern `MERGE ... ON MATCH SET` that created the pattern kept the value they held before a later row wrote it
-(issue #12656).
+affected. For a `FOREACH`, setting `opencypher.foreachEagerRead` to `false` restores streaming, at the price of a later
+clause seeing a partly applied `FOREACH`. Up to 26.11.1 the rows were handed on in batches of 100, so the first 100 rows
+of the example returned 100, the rows of a pattern `MERGE ... ON MATCH SET` that created the pattern kept the value they
+held before a later row wrote it, and a `FOREACH` followed by a `RETURN` or a `WITH` streamed its rows (issues #12656
+and #13141).
+
+A write is also seen through every other binding of the written node or relationship. _(Since v26.12.1)_ A list or a
+map that holds it, and an outer variable whose node a `FOREACH` body wrote through a `MERGE` alias, read the new value:
+`WITH collect(a) AS ns FOREACH (n IN ns | SET n.v = 1) UNWIND ns AS m RETURN m.v` returns the new value. A node or
+relationship that a row keeps past an aggregation (for example inside `collect()`), an `ORDER BY` or an eager barrier
+reads the properties a later row of the same statement wrote to it, so
+`UNWIND ns AS m WITH m, last(ns) AS h SET m.v = -2 * m.v WITH head(collect(h)) AS first RETURN first.v` returns the
+value the last row wrote. A row that streams straight from one clause to the next still reads the record as it was when
+the row was produced. Up to 26.11.1 a list, a map or a `MERGE` alias kept the value from before a `FOREACH` wrote it
+(issue #11684), and a held record kept the values it had when its row was produced (issue #12565).
 
 A `MATCH` filter also sees the graph as it was before a later write of the property it filters on. _(Since v26.11.1)_ A `SET`, `REMOVE`, `SET +=` with a map literal, `MERGE ... ON CREATE` or `ON MATCH SET`, `FOREACH` or writing subquery that names the property read by an earlier `MATCH` pattern or `WHERE` plants an eager barrier before the write, so the query holds its input in memory. A query that read its own later write now returns the pre-write answer, and `UNWIND ... MATCH (n {id: row.id}) SET n.id = ...` costs memory.
 An opaque map write that can rewrite a lookup key plants the barrier too: `MATCH (n {id: row.id}) SET n += <anything but row>` over several input rows used to answer duplicate lookups with the rewritten key (150 duplicate lookups answered 100 rows), and now holds the rows in memory, as Neo4j does. The exception is a map taken from the same variable the key is read from (an inline `{id: row.id}`, `WHERE n.id = row.id`, or a key projected by `WITH row, row.id AS id`), which writes back the value the node was found by, so `LOAD CSV` and `UNWIND` upserts keep streaming. A `WITH` rename drops that pairing, and a subquery body with an opaque write is weighed as well.
@@ -1947,13 +1953,13 @@ CALL {
 
 NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `begin()`): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException`, answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead.
 
-NOTE: _(Since v26.12.1, issue #13913)_ A Bolt `BEGIN` whose extra map carries `tx_type: "IMPLICIT"` opens the auto-commit transaction of a single statement, not a transaction you manage, so `IN TRANSACTIONS` runs in it. The neo4j JDBC driver 6.x sends this `BEGIN` for every statement of a connection in auto-commit mode. A `BEGIN` without that type is still refused as described above.
+_(Since v26.12.1, issue #13913)_ A Bolt `BEGIN` whose extra map carries `tx_type: "IMPLICIT"` opens the auto-commit transaction of a single statement, not a transaction you manage, so `IN TRANSACTIONS` runs in it. The neo4j JDBC driver 6.x sends this `BEGIN` for every statement of a connection in auto-commit mode. A `BEGIN` without that type is still refused as described above.
 
-_(Since v26.12.1)_ The same holds over the PostgreSQL wire protocol for a pipeline: if an earlier statement of the pipeline (before its Sync) has already written something, a following `IN TRANSACTIONS` statement is refused with SQLSTATE `25001`, because committing its batches would also commit those earlier writes. Send a Sync (or `COMMIT`) before the statement. A pipeline that has only read, or whose earlier statements wrote nothing, is not affected.
+_(Since v26.12.1, issue #13222)_ The same holds over the PostgreSQL wire protocol for a pipeline: if an earlier statement of the pipeline (before its Sync) has already written something, a following `IN TRANSACTIONS` statement is refused with SQLSTATE `25001`, because committing its batches would also commit those earlier writes. Send a Sync (or `COMMIT`) before the statement. A pipeline that has only read, or whose earlier statements wrote nothing, is not affected.
 
-NOTE: As an auto-commit statement, it also commits what the statement wrote before the `CALL` (for example `SET n:Label`) before each batch, so every batch sees those writes. Those writes stay even if a later batch fails.
+_(Since v26.12.1, issue #13172)_ As an auto-commit statement, it also commits what the statement wrote before the `CALL` (for example `SET n:Label`) before each batch, so every batch sees those writes. Those writes stay even if a later batch fails. Existence constraints are checked right before each of these commits, see <<cypher-constraint-when-checked,when existence constraints are checked>>.
 
-NOTE: Once a batch has committed something, the server does not retry the request on a retryable conflict (HTTP, gRPC and MCP otherwise retry an auto-committed request by themselves), because the retry would apply the already committed batches a second time. The conflict is returned to the caller instead.
+_(Since v26.12.1, issue #13223)_ Once a batch, or the writes before the `CALL`, has committed something, the server does not retry the request on a conflict (HTTP, gRPC and MCP otherwise retry an auto-committed request by themselves), because the retry would apply the already committed batches a second time. The conflict is returned to the caller as a non-retryable error instead, see <<partially-committed-blocks,blocks that committed part of their work>>.
 
 _(Since v26.12.1)_ The rows a batch receives see what the earlier batches committed, even when those rows were produced before the commits (for example by a `WITH ... ORDER BY` in front of the `CALL`): a record an earlier batch wrote is read again before it is used, so writing it again no longer fails with a `ConcurrentModificationException`. To do this, a body that writes keeps the identities of the records it wrote, about 16 bytes each, until the statement ends.
 
@@ -2021,14 +2027,10 @@ RETURN root.name AS name
 * FOREACH is useful for batch operations and creating multiple elements from lists
 * What a FOREACH body writes is subject to <<cypher-reads-and-writes,Reads and Writes in the Same Query>>
   like any other write
-* A write in the body is visible to the rest of the statement through every binding of the written node: the
-  variable that names it, a list or a map that holds it (`WITH collect(a) AS ns FOREACH (n IN ns | SET n.v = 1)
-  UNWIND ns AS m RETURN m.v` returns the new value), and an outer variable whose node the body wrote through a
-  `MERGE` alias. _(Since v26.12.1; before, a list, a map or a `MERGE` alias kept the value from before the write.)_
-* _(Since v26.12.1)_ When a clause follows the FOREACH (a `RETURN`, a `WITH` or a read), the FOREACH runs for every input row
-  before the first row is handed on, so a node written for only some of the rows is read with its written value on all of
-  them. A FOREACH that ends the query keeps streaming. The input rows are held in memory meanwhile, within
-  `queryMaxHeapElementsAllowedPerOp`; set `opencypher.foreachEagerRead` to `false` to stream instead (issue #13141)
+* _(Since v26.12.1)_ When a clause follows the FOREACH, the FOREACH runs for every input row before the first row is
+  handed on, and its writes are seen through every binding of the written node (a list, a map, a `MERGE` alias), as
+  described in <<cypher-reads-and-writes,Reads and Writes in the Same Query>>. A FOREACH that ends the query keeps
+  streaming, and `opencypher.foreachEagerRead` set to `false` streams in every case
 * _(Since v26.12.1, issue #14476)_ A FOREACH whose body only runs `SET` and `REMOVE` (nested FOREACH of those included),
   when no later clause reads what it writes, runs the rows one at a time, in order, as a `SET` does: with two FOREACH
   clauses that write the same property of the same node, the first FOREACH of a later row no longer runs before the second
