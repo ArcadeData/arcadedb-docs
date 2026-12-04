@@ -170,6 +170,10 @@ In ArcadeDB SQL the following are reserved words (since v26.11.1 a reserved word
 - WHERE
 - WHILE
 
+The words that start a clause (`WHERE`, `LIMIT`, `SKIP`, `OFFSET`, `FETCH`, `WHILE`, `RETURNING`, `AS`, and a lone `ORDER` or `GROUP`) are not
+accepted as the alias of a target, of a projection item or of an `UNWIND` item unless written with `AS` or in backticks, so a clause that lost
+its body is a syntax error instead of being read as an alias _(since v26.12.1, issue #13439)_. See <<sql-select,SELECT>>.
+
 [[sql-base-types]]
 **Base types**
 
@@ -295,18 +299,18 @@ Integer and Long numbers can be represented in base 10 (decimal), 8 (octal) or 1
 - octal: `["-"] "0" ("0"-"7")+ ["l"|"L"]`, eg.
   - `01`, `01L` (equivalent to decimal 1)
   - `010`, `010L` (equivalent to decimal 8)
-  - `-065`, `-065L` (equivalent to decimal 53)
+  - `-065`, `-065L` (equivalent to decimal -53)
 - hexadecimal: `["-"] "0" ("x"|"X") ("0"-"9"," a"-"f", "A"-"F")+ ["l"|"L"]`, eg.
   - `0x1`, `0X1`, `0x1L` (equivalent to 1 decimal)
   - `0x10` (equivalent to decimal 16)
   - `0xff`, `0xFF` (equivalent to decimal 255)
   - `-0xff`, `-0xFF` (equivalent to decimal -255)
 
+NOTE: an unquoted number written with a leading zero is octal wherever SQL reads a numeric value: in expressions, in the values written by `INSERT` and `UPDATE`, in `LIMIT` and `SKIP`, and in ranges such as `list[01..010]`. So `SET code = 010` stores 8 and `LIMIT 010` returns 8 records. Write the number without the leading zero, or quote it as a string, to keep it decimal. Numbers that name or size something stay decimal whatever their spelling: bucket ids (`bucket:010` is bucket 10), the parts of a RID (`#12:010` is `#12:10`), the `$N` parameters and the counts and sizes of DDL statements (`BUCKETS 010` creates 10 buckets). Before version 26.12.1 a leading zero was ignored and every such number was read as decimal.
+
 **Float** numbers are represented in SQL as `[-][<number>].<number>F` (F can be uppercase or lowercase), eg. valid Float values are `1.5f`, `-1567.0F`, `.556767F`. If the number represented exceeds the Float maximum size (see Java java.lang.Float `MAX_VALUE` and `MIN_VALUE`), then the result is infinity.
 
 **Double** numbers are represented in SQL as `[-][<number>].<number>[D]` (D can be uppercase or lowercase and is optional), eg. valid Double values are `1.5`, `-1567.0`, `.556767`, `1.5d`, `-1567.0D`, `.556767D`. A floating point literal written without a suffix is a Double: this is what `0.05` means in a comparison against a `DOUBLE` or `DECIMAL` property, and writing it as a single precision Float instead would move it to 0.05000000074505806 and silently exclude every record holding exactly 0.05. If the number represented exceeds the Double maximum size (see Java java.lang.Double `MAX_VALUE` and `MIN_VALUE`), then the result is `NULL`
-
-NOTE: before v26.10.1 a floating point literal with no suffix was parsed as a single precision Float, so `WHERE discount >= 0.05` on a `DOUBLE` property returned the same records as `WHERE discount > 0.05`. Add the `F` suffix to any literal that has to keep the old single precision meaning.
 
 NOTE: a suffix-less literal with 18 or more significant digits that a Double cannot hold exactly (for example `12345678901234567890.123456789012345678`) is kept as an exact `DECIMAL` value, so it is stored and compared without losing digits. Up to 17 digits it stays a Double. A comparison between a `DOUBLE` property and such a literal is exact, and the result of `doubleProp * <long literal>` is a `DECIMAL`. Add the `D` suffix to force a Double.
 
@@ -368,6 +372,8 @@ Eg.
 an Integer operation that exceeds the Integer range is promoted to Long (`2147483647 + 1` returns `2147483648`, where Java would wrap around), while a Long operation that exceeds the Long range fails with an `ArithmeticErrorException: long overflow` (Java would wrap around silently).
 
 The conversion of a string to BigDecimal can be done explicitly, using the `asDecimal()` method, eg. `'124.4'.asDecimal()`
+
+The `+`, `-`, `%` and `/` operators bring two decimals to a common scale before they calculate, so they accept two decimals only when their scales are at most 4000 apart. Beyond that the statement fails with an `ArithmeticErrorException`. `*` is not limited. _(Since v26.12.1)_
 
 [[sql-collections]]
 **Collections**
@@ -476,8 +482,7 @@ Colon prefixed curly braces can be used to project maps or JSON documents.
 
 As for projections in the `SELECT` statement, nested projection consist of a comma separated list of projections.
 A prefix wildcard takes no alias, since one alias cannot name several properties, and it goes only after a plain property
-name: `+{se* AS k}+` and `+{a.b*}+` (or `+{!a.b*}+`) fail with a parsing error. _(Since v26.10.2; in v26.10.1 and earlier
-they parsed and answered a `null` column or nothing.)_ See <<sql-projections,Projections>> for examples.
+name: `+{se* AS k}+` and `+{a.b*}+` (or `+{!a.b*}+`) fail with a parsing error. _(Since v26.10.2)_ See <<sql-projections,Projections>> for examples.
 
 **Conditions**
 
@@ -487,7 +492,7 @@ An expression that returns something different from a boolean value is always ev
 
 **Comparison Operators**
 
-- **`=`  (equals)**: If used in an expression, it is the boolean equals (eg. `select from Foo where name = 'John'`. If used in an SET section of INSERT/UPDATE statements or on a LET statement, it represents a variable assignment (eg. `insert into Foo set name = 'John'`). A list on the right side is compared as a whole, so `name = ['a', 'b']` does not match a `name` of `'a'`; use `IN` to match any of several values _(since v26.10.2; in v26.10.1 and earlier an index lookup expanded the list like `IN`)_
+- **`=`  (equals)**: If used in an expression, it is the boolean equals (eg. `select from Foo where name = 'John'`. If used in an SET section of INSERT/UPDATE statements or on a LET statement, it represents a variable assignment (eg. `insert into Foo set name = 'John'`). A list on the right side is compared as a whole, so `name = ['a', 'b']` does not match a `name` of `'a'`; use `IN` to match any of several values _(since v26.10.2)_
 - **`==` (equals)**: same as `=`
 - **`+<=>+` (null-safe equals)**
 - **`!=` (not equals)**: inequality operator.
@@ -618,4 +623,4 @@ To add null values to a collection, you have to explicitly wrap them in another 
 - **`IS NOT DEFINED`** (unary): returns TRUE is a field is not defined in a document
 - **`BETWEEN - AND`** (ternary): returns TRUE is a value is between two values, eg. `5 BETWEEN 1 AND 10`
 - **`MATCHES`**: checks if a string matches a regular expression
-- **`INSTANCEOF`**: checks the type of a value, the right operand has to be the a String representing a type name, eg. `father INSTANCEOF 'Person'`
+- **`INSTANCEOF`**: checks the type of a record, the right operand has to be a String representing a type name, eg. `father INSTANCEOF 'Person'`. The left operand is evaluated and has to be a record (or a link to one): a sub-type, or a type alias, matches too. A value that is not a record, a string included, is not an instance of any type. `@this`, `$this` and `@type` stand for the current record. _(Since v26.12.1, issue #14532. Before, the left operand was ignored and the current record was always tested.)_

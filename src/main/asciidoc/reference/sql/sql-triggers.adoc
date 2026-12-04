@@ -39,11 +39,17 @@ NOTE: Re-pointing an edge (`UPDATE ... SET @in = ...` / `@out = ...`, or `set("@
 `BEFORE DELETE` does not fire, because a veto there would leave both edges in place.
 _(Since v26.10.2: only the replacement's `AFTER CREATE` fired, so a listener keeping derived state, such as a graph analytical view, kept the old edge too.)_
 
+NOTE: A `BEFORE DELETE` trigger on an edge type that vetoes the delete of an edge also stops the delete of the vertex the edge belongs to: the statement fails with a `RecordVetoedException` (HTTP 400, "Cannot delete vertex ...: a listener vetoed the delete of its edge ..."), and the vertex and all its edges stay. It cannot be a silent skip, because the edges deleted before the refused one are already gone when the veto comes. The statement is taken back, or the transaction it runs in is refused its commit; see <<java-events,Events>>.
+_(Since v26.12.1, issue #14696: the vertex was deleted anyway and the vetoed edge stayed, pointing to a vertex that no longer existed.)_
+
 NOTE: Creating or deleting an edge fires the edge's triggers only. The vertices it connects keep a pointer to their edge list, which the database rewrites when a vertex gets its first edge of a direction or its edge list grows a new segment; that is internal bookkeeping, not an update of the vertex, so it fires no `UPDATE` trigger on the vertex and a `BEFORE UPDATE` trigger cannot veto it.
 _(Since v26.11.1: the rewrite fired the vertex's `UPDATE` triggers on some edge creations and not on others, and a `BEFORE UPDATE` trigger that vetoed it left the new edge unreachable from the vertex.)_
 
 NOTE: `INSERT INTO <type> FROM SELECT ...` fires `CREATE` triggers once per inserted row, like any other `INSERT`.
 _(Since v26.11.1: it also fired the `UPDATE` triggers of every inserted row.)_
+
+NOTE: An openCypher `SET` fires the `UPDATE` triggers of a record once per group of items, not once per item: `SET n.a = 2, n.b = 2, n.c = 2` fires them once, on the final state, like an SQL `UPDATE` with the same assignments (see <<cypher-set,`SET`>>).
+_(Since v26.12.1, issue #12824: up to 26.11.1 it fired them once per item, on a record that had only some of the items applied.)_
 
 [[sql-triggers-subtypes]]
 ===== Subtypes
@@ -71,6 +77,9 @@ _(Since v26.11.1: a trigger fired only for the records of its exact type, so the
 NOTE: `DROP TYPE` drops the triggers declared on the type, as it drops its indexes. The subtypes of a dropped type are linked to its super types, so they keep firing the triggers of those.
 _(Since v26.11.1: the trigger stayed in the schema, naming a type that no longer existed, and a type created later under the same name took it over at the next open.)_
 
+NOTE: The body of a `SQL` trigger can name other types, for example `INSERT INTO AuditLog SET ...`. `DROP TYPE` of such a type is refused, naming the trigger: drop the trigger first with `DROP TRIGGER <name>`. `ALTER TYPE ... NAME` of it rewrites the name in the body (a name inside a string literal or a comment is left alone), or is refused, naming the trigger, when that cannot be done with certainty. The body of a `JAVASCRIPT` or `JAVA` trigger is not analysed. See <<sql-drop-type,`DROP TYPE`>> and <<sql-alter-type,`ALTER TYPE`>>.
+_(Since v26.12.1, issue #12941: both statements were accepted, and every later write to the trigger's own type failed with `500` and `SQL trigger '<name>' failed: Type with name '<type>' was not found`.)_
+
 ===== SQL Triggers
 
 SQL triggers execute SQL statements. They have access to the current record through context variables.
@@ -80,6 +89,10 @@ SQL triggers execute SQL statements. They have access to the current record thro
 * `$record` - The current record being operated on. Supports property and attribute navigation, e.g. `$record.name` or `$record.@rid`
 * `$oldRecord` - The original record (for UPDATE operations), not set otherwise
 * `$rid` - For `BEFORE READ` only: the identity of the record about to be read. `BEFORE READ` fires before the record exists, so `$record` is not set for this timing - see <<sql-triggers-before-read,BEFORE READ triggers>> below
+
+[[sql-triggers-old-record]]
+NOTE: In a `BEFORE UPDATE` or `AFTER UPDATE` trigger, `$oldRecord` (`oldRecord` in a JavaScript trigger, the third argument of `JavaTrigger.execute()`) is the record as it was read before the update, so an audit trigger can store the previous value, e.g. `$oldRecord.name`. It is null for the other events, and for a record that holds no content to compare with, such as one overwritten through its identity. The update of a transaction is written when the transaction commits, so a record updated more than once in the same transaction gives the content stored before the transaction every time, not the result of the first update.
+_(Since v26.12.1, issue #14378: `$oldRecord` was never set. It was null in a SQL trigger, undefined in a JavaScript trigger and `null` as the argument of a Java trigger.)_
 
 [[sql-triggers-sql-return-value]]
 ====== Return Value
@@ -186,12 +199,21 @@ GraalVM, so a trigger caught in an endless loop does not hold the statement fore
 ====== Context Variables
 
 * `record` or `$record` - The current record being operated on
-* `oldRecord` or `$oldRecord` - The original record (for UPDATE operations), null otherwise
+* `oldRecord` or `$oldRecord` - The original record (for UPDATE operations), null otherwise, see <<sql-triggers-old-record,`$oldRecord`>>
 * `database` - The database instance
+
+Since v26.12.1 a trigger script works with the database through `database.command()`, `database.query()` and the record, schema and transaction API. Objects meant for Java code, such as query engine instances and thread or file handles, cannot be called from a script (see <<user-functions,User Functions>>).
 
 ====== Return Value
 
 JavaScript triggers can return `false` to abort the operation (for BEFORE triggers only).
+
+[[sql-triggers-javascript-concurrency]]
+====== Concurrent Firings
+
+Since v26.12.1 each JavaScript trigger runs one firing at a time: threads that fire the same trigger take turns, while different triggers can run in parallel. A script that writes a record of its own type fires the trigger again right away, on the same thread. On a type used by many threads, keep the script short, because its duration limits how many firings per second the trigger can serve.
+
+A script can also fire another JavaScript trigger, for example by writing a record of another type. If that trigger is busy on another thread, the script waits for it up to <<arcadedb-settings,`commitLockTimeout`>> milliseconds (default `5000`, `0` or less for no limit), then the operation fails with an error reporting `Timeout of 5000ms waiting for the script of trigger '<name>', busy with another firing`. An operation that does not come from inside a JavaScript trigger script waits for its turn as long as it takes.
 
 ====== Example: Data Validation
 
@@ -580,6 +602,8 @@ Be careful not to create circular trigger dependencies:
 -- DANGER: This could create an infinite loop if not careful
 -- Trigger A updates Type B, which triggers B updates Type A, etc.
 ----
+
+Triggers (and <<user-functions,user functions>>) that run inside one another are counted on the thread. Past `arcadedb.userCodeMaxNesting` levels (default 32) the statement is refused with a `CommandSemanticException` (HTTP 400) and its transaction rolls back, instead of overflowing the thread stack with a `StackOverflowError` (HTTP 500). A trigger whose body writes a record of its own type, or two triggers that write to each other's types, now end with that clean error. A trigger that nests legitimately deeper than the limit needs the setting raised, together with the thread stack size (`-Xss`). See <<setting-database,the database settings>>. _(Since v26.12.1)_
 
 ====== 5. Test Thoroughly
 

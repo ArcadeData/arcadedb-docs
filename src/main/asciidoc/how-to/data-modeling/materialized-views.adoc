@@ -29,8 +29,9 @@ The refresh is:
 
 * *Transactionally safe*: runs after the source transaction commits successfully; rolled-back transactions do not trigger a refresh
 * *Batched per transaction*: multiple record changes in a single transaction result in one refresh, not one per record
-* *Per record* for a view whose rows map one to one to source records (see below): only the rows of the source records the transaction changed are refreshed
-* A *full refresh* for every other view (aggregates, `GROUP BY`, `ORDER BY`, and so on)
+* *Per record* for a view whose rows map one to one to source records (see <<refresh-mode-incremental-per-record,per-record views>>): only the rows of the source records the transaction changed are refreshed
+* *Per group* for a <<refresh-mode-incremental-grouped,grouped view>> that qualifies: only the groups the commit changed are updated
+* A *full refresh* for every other view (for example with `ORDER BY`, `LIMIT` or `DISTINCT`)
 
 If the refresh fails, the view is marked `STALE` and a warning is logged.
 A manual refresh can recover it.
@@ -91,7 +92,26 @@ until the rebuild ends:
 In a highly available cluster, a database that the new leader opens only after the election (for example after it was
 closed for inactivity) gets the same rebuild when it opens (issue #11555).
 
+[[refresh-mode-incremental-grouped]]
+*Grouped views.* _(Since v26.12.1, issue #11937. Before, every commit ran the whole defining query again, so a single-row insert into a source of 320,000 rows took about 138 ms, against under 2 ms with no view.)_ A `REFRESH INCREMENTAL` view that groups one source type by plain properties and projects `count(*)`, `count(<property>)`, `sum(<property>)`, `avg(<property>)`, `min(<property>)` and `max(<property>)` of plain properties is maintained from the changes of each commit: the commit creates, updates or deletes only the rows of the groups it touched, and a group that loses its last record loses its row. The cost of a commit follows what it changed, not the size of the source. The `WHERE` may read only properties of the record (no function, method, subquery or context variable). The view keeps a small state per group in memory; nothing is added to the backing type.
+
+[source,sql]
+----
+CREATE MATERIALIZED VIEW OrdersByStatus
+  AS SELECT status, count(*) AS orders, sum(quantity) AS units FROM Orders GROUP BY status
+  REFRESH INCREMENTAL
+----
+
+* *Other shapes keep the full pass.* A query with no `GROUP BY`, or with `ORDER BY`, `LIMIT`, `SKIP`, `LET`, `UNWIND` or `DISTINCT`, `count(DISTINCT ...)`, more than one source type, an expression or a function in the `GROUP BY` or in an aggregate, a column that is neither a `GROUP BY` property nor an aggregate, or a `GROUP BY` that names the alias of another expression, is refreshed as a whole after every commit, as before.
+* *Values that cannot be applied exactly keep the full pass.* The view also stays on the full pass, until its next `REFRESH MATERIALIZED VIEW`, when its values would make the result depend on the order they are read in: a `sum` or `avg` over anything but `Integer` and `Long` values (a floating-point total depends on the order of the additions), an `Integer` total that leaves the `int` range or a `Long` total close to overflow, `min` or `max` over anything but `Integer`, `Long` and `String` values, a `GROUP BY` property that is not a `String`, `Integer`, `Long`, `Boolean` or null, numerically equal keys of different classes in one group, or more groups than the state may hold in memory (a thirty-second of the heap per view, and never less than 10,000 groups).
+* *When the view is rebuilt from its source.* A pass that scans the whole source and rewrites every row replaces the delta: on the first commit after the database opens, on `REFRESH MATERIALIZED VIEW`, after a failed refresh or an unclean shutdown, when the property types or buckets of the source type change, when a commit changes more records or more groups than `arcadedb.materializedViewPerRecordMaxDelta` (default 10000), and when a deleted or updated record may have held the `min` or `max` of its group, since the new extreme cannot be known without looking at the other records of the group.
+* *High availability.* On a server with HA enabled the view keeps the full pass after every commit, because its state lives in the memory of one node. The speed-up does not apply in a cluster.
+
+*After a crash.* A process killed between a commit and its post-commit refresh leaves the source change committed and the view without it. After such an unclean shutdown, every `INCREMENTAL` view gets a full refresh in the background when the database opens: the view reports `STALE` from the moment the open returns until that refresh ends, so it never reports `VALID` while it may lack a commit. After a clean shutdown only the views saved with a status other than `VALID` get that refresh. In a highly available cluster the same refresh runs on the node that becomes the leader, and followers leave it to the leader. `MANUAL` and `PERIODIC` views are not refreshed at open. _(Since v26.12.1, issue #12220. Before, only a view maintained record by record got this refresh: a view refreshed as a whole, such as a `GROUP BY` with an `ORDER BY`, kept its old rows, often reporting `VALID`, until the next commit on a source type.)_
+
 *Which types are tracked.* An `INCREMENTAL` view is refreshed when a transaction changes a record of any type its query names, anywhere in the query: the top-level `FROM`, a subquery in `FROM`, and a subquery in `WHERE`, in the projection or in `LET`, at any depth. Each of these types is tracked together with all its subtypes, including subtypes created after the view. They are listed in the `sourceTypes` column of `schema:materializedViews`, and `DROP TYPE` on any of them is refused while the view exists.
+
+*Changing the subtypes of a source type.* When a type that holds records is attached below a source type, or a type above it, or detached from it (`ALTER TYPE <type> SUPERTYPE +<source>` or `SUPERTYPE -<source>`, or the same change from the Java API), every `INCREMENTAL` view reading that source type is refreshed as part of the schema change: the rows of the attached records are added and the rows of the detached ones removed. Attaching or detaching a type without records, such as a newly created one, refreshes nothing. The `ALTER TYPE` takes as long as that refresh. If the refresh fails, the schema change still applies and the view is marked `STALE`. `MANUAL` and `EVERY` views are left to their own refresh. _(Since v26.12.1, issue #12031. Before, the view kept the rows of a detached subtype and lacked the rows of an attached type while reporting `VALID`, until a manual `REFRESH MATERIALIZED VIEW`.)_
 
 *Sources that cannot be tracked.* `REFRESH INCREMENTAL` is refused with an error, on `CREATE MATERIALIZED VIEW` and on `ALTER MATERIALIZED VIEW ... REFRESH INCREMENTAL`, when the query reads a source that no type's record events report: a `TRAVERSE`, a `MATCH`, a function call in `FROM`, a bucket (`FROM bucket:...`), an index, schema metadata (`FROM schema:...`), record ids or parameters in `FROM`. Use `REFRESH MANUAL` or `REFRESH EVERY` for such a view.
 
@@ -136,6 +156,8 @@ Each view tracks a `status` field that reflects its current state:
 |===
 
 If the database crashes while a view is `BUILDING`, the status is reset to `STALE` on the next startup to signal that the data may be incomplete.
+
+`BUILDING` during a refresh is reported only by the server running that refresh: the schema keeps saving the status the view had before the refresh started, so a schema change made meanwhile (another DDL statement, for example) does not store `BUILDING`. A reopen, and a follower of a highly available cluster, therefore report that status, not `STALE`. The `BUILDING` of a view whose first build has not completed yet is still saved, so a crash during that build reopens the view `STALE`. The same applies to the status of a continuous aggregate. _(Since v26.12.1, issue #12252. Before, such a schema save stored `BUILDING`, and followers reported a view `STALE` that the leader reported `VALID` over the same rows.)_
 
 ===== Querying a Materialized View
 
@@ -219,9 +241,7 @@ database.getSchema().alterMaterializedView("ActiveUsers", MaterializedViewRefres
 `alterMaterializedView()` is the Java form of `ALTER MATERIALIZED VIEW ... REFRESH`. _(Since v26.10.2)_ it works on a
 remote database too, where it is sent as that SQL statement, and the embedded and remote calls refuse the same
 arguments: a `null` mode or a negative interval (`IllegalArgumentException`) and an interval on a `MANUAL` or
-`INCREMENTAL` view (`SchemaException`). A remote `PERIODIC` interval must be a whole number of seconds, as in SQL. In
-v26.10.1 and earlier the remote call threw `UnsupportedOperationException`, and the embedded one stored an interval on a
-`MANUAL` or `INCREMENTAL` view, where nothing used it.
+`INCREMENTAL` view (`SchemaException`). A remote `PERIODIC` interval must be a whole number of seconds, as in SQL.
 
 *Inspecting a view*
 
@@ -261,7 +281,7 @@ view.getBackingType();      // the underlying DocumentType
 
 ===== Limitations
 
-* Only `REFRESH INCREMENTAL` views that qualify as <<refresh-mode-incremental-per-record,per-record>> refresh individual rows. Every other refresh (manual, periodic, or an incremental view with aggregates, `GROUP BY`, `ORDER BY` and so on) rebuilds the whole view.
+* Apart from the `INCREMENTAL` views maintained from the changes of each commit (<<refresh-mode-incremental-grouped,grouped views>> and <<refresh-mode-incremental-per-record,per-record views>>), a refresh performs a full truncate-and-reload.
 * No support for cross-database queries in the defining query.
 * Server replication: materialized view data lives in the local backing type and is replicated like any other document type in an HA cluster, but refresh triggering is local to the node that executes the write.
 

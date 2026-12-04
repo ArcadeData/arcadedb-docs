@@ -33,7 +33,7 @@ GraphAnalyticalView gav = GraphAnalyticalView.builder(database)
 ----
 
 Named views are persisted in `schema.json` and automatically restored on database restart.
-As of ArcadeDB v26.9.1, a `READY` view's CSR snapshot itself can also be persisted to disk at a clean database close and reused on the next open without rescanning the graph; see <<gav-csr-persistence,CSR Persistence>>.
+A `READY` view's CSR snapshot itself can also be persisted to disk at a clean database close and reused on the next open without rescanning the graph; see <<gav-csr-persistence,CSR Persistence>>.
 
 ==== SQL
 
@@ -63,7 +63,6 @@ a list of names prefixed with `!`, quoted with backticks, copies every property 
 
 _(Since v26.10.2)_ an empty list, `PROPERTIES ()`, copies no vertex property: the view holds only the graph's structure,
 which is all that algorithms such as `algo.pagerank()` or `algo.wcc()` need, and it builds faster and takes less memory.
-In v26.10.1 and earlier `PROPERTIES ()` was a parsing error.
 
 [source,sql]
 ----
@@ -94,6 +93,17 @@ CREATE GRAPH ANALYTICAL VIEW weighted
   COMPACTION THRESHOLD 50000
 ----
 
+An edge property is materialized only when the schema declares it on at least one of the view's edge types, with a type a column can hold (`INTEGER`, `SHORT`, `BYTE`, `LONG`, `FLOAT`, `DOUBLE` or `STRING`) and the same column type on every edge type that declares it (`INTEGER`, `SHORT` and `BYTE` share one, as do `FLOAT` and `DOUBLE`). Declare it before creating the view:
+
+[source,sql]
+----
+CREATE PROPERTY ROAD.distance DOUBLE
+----
+
+Since v26.12.1 `CREATE GRAPH ANALYTICAL VIEW` (and the builder's `build()` and `buildAsync()`) refuses a definition whose `EDGE PROPERTIES` or `CCH` weights name a property that would get no column, and the error names the property and the `CREATE PROPERTY` to run. Before, the view was created and listed the property in `edgePropertyFilter`, but held no value of it, so every algorithm weighted by it read the edge records and ran no faster than without a view (issue #12177). A saved view whose property has no column (created by an earlier release, or after a `DROP PROPERTY`) is still restored as it was defined when the database opens, with the same message logged as a warning: declare the property, then `REBUILD GRAPH ANALYTICAL VIEW`.
+
+An edge type of the view may not declare the property at all, while another one does: the column takes its type from the types that declare it. Since v26.12.1, when an edge of a type that does not declare it holds a value the column cannot give back as it is (a `2.5` or a `NaN` in an `INTEGER` or `LONG` column, a `LONG` past the `INTEGER` range, a number in a `STRING` column), the view keeps no column of that property for that edge type, and a warning names the property and the type. A weighted call reads the edge records of that type, so it answers the same with and without the view; the other edge types keep their columns. A value that is not a number is not affected: it weighs the default weight, as the record does. Before, the value was converted into the column's type, and a weighted call read `2.0` where the edge held `2.5` (issue #13188). A view saved by an earlier release is not reused, it is rebuilt. To keep the fast path for such a type, declare the property with the same type on every edge type the view covers.
+
 Add `CCH (...)` to keep a <<gav-cch,Customizable Contraction Hierarchy>> per weight property, for fast point-to-point shortest paths. A weight listed there is materialized as an edge property even when `EDGE PROPERTIES` does not name it:
 
 [source,sql]
@@ -114,7 +124,13 @@ Since v26.11.1 listing a vertex type in `VERTEX TYPES` also holds the vertices o
 
 A type that already holds vertices and is attached to a listed type later (`ALTER TYPE Y SUPERTYPE +V`) holds vertices the view never read: the view does not use them until it is rebuilt, which it does by itself in *SYNCHRONOUS* and *ASYNCHRONOUS* mode, while an *OFF* view turns STALE.
 
+The reverse is handled the same way since v26.12.1: when a vertex sub-type the view holds leaves the listed types, because it is dropped (`DROP TYPE W UNSAFE`), detached (`ALTER TYPE W SUPERTYPE -V`), renamed (`ALTER TYPE W NAME W2`) or dropped and created again under the same name, the view is not used for any query until it has rebuilt, which it does by itself in *SYNCHRONOUS* and *ASYNCHRONOUS* mode, while an *OFF* view turns STALE and is not used even with `useWhenStale`. In the meantime queries read the records, and `schema:graphAnalyticalViews` reports the view STALE. Before, the view stayed READY after a `DROP TYPE ... UNSAFE` and `algo.wcc()`, the other `algo.*` procedures and the whole-graph counts it answered still included the vertices of the dropped sub-type until a restart (issue #12549).
+
 The same holds for an edge type attached to a listed edge type later (`ALTER TYPE G SUPERTYPE +E`) when it already held edges between the view's vertices, lightweight ones included: a hop on `E` reads the edges of its sub-types, so the view is not used for any query until it has rebuilt (an *OFF* view turns STALE and is not used even with `useWhenStale`). An edge type that already existed when the view was built or restored is held only once a scan has read it, even when it looks empty, because a transaction open at that moment may still commit edges of it: attaching it rebuilds the view once. An edge type created after that, and not written while it was not covered, is used at once, as is a sub-type created after the build. Before v26.11.1 such a view answered hops on `E` without the edges of `G` (issue #10214).
+
+The reverse is handled the same way since v26.12.1: when an edge sub-type the view holds leaves the listed types, because it is dropped (`DROP TYPE G UNSAFE`), detached (`ALTER TYPE G SUPERTYPE -E`) or renamed (`ALTER TYPE G NAME G2`), the view is not used for any query until it has rebuilt, which it does by itself in *SYNCHRONOUS* and *ASYNCHRONOUS* mode, while an *OFF* view turns STALE and is not used even with `useWhenStale`. In the meantime queries read the records, and `schema:graphAnalyticalViews` reports the view STALE. Before, the view stayed READY with the old `edgeCount`: an openCypher `count(*)` on `E` could still count the edges of a dropped or detached sub-type, and a hop on a renamed sub-type found none of its edges until a restart (issues #12032 and #12039).
+
+Since v26.12.1 the view tells a sub-type by the buckets it owned when the view read it, not by its name alone, so the same holds when another type takes the name before the view is read again: a type dropped and created again under the same name (`DROP TYPE G UNSAFE; CREATE EDGE TYPE G EXTENDS E`) or a rename swap (`ALTER TYPE G NAME G_old; ALTER TYPE H NAME G`). A sub-type detached, written to and attached again (`ALTER TYPE G SUPERTYPE -E`, a `CREATE EDGE G`, `ALTER TYPE G SUPERTYPE +E`) also rebuilds the view, since the view never heard the edge written while `G` was detached. Adding a bucket to a sub-type (`ALTER TYPE G BUCKET +...`) does not. Before, with no read of the view between the statements, the view stayed READY and answered from the slice of the old type (issue #12507). A CSR persisted by v26.11.x is rebuilt once on the first open.
 
 *Altering a view*
 
@@ -162,6 +178,11 @@ Before v26.11.1 both were accepted. The view kept serving a CSR that no longer m
 SELECT FROM schema:graphAnalyticalViews
 ----
 
+_(Since v26.12.1)_ Every view is listed, but its figures are reported only to a user who may read everything the view
+holds (see <<gav-permissions,Read permissions>>). For any other user `nodeCount`, `edgeCount`, `memoryUsageBytes` and
+`buildDurationMs` are `0`, and `buildTimestamp` and `contractionHierarchies` are left empty. The openCypher procedure
+`db.analyticalView.list()` reports the same figures.
+
 ==== Builder Options
 
 [%header,cols="3,5,2"]
@@ -171,7 +192,7 @@ SELECT FROM schema:graphAnalyticalViews
 | `withVertexTypes(String...)` | Filter to specific vertex types | all
 | `withEdgeTypes(String...)` | Filter to specific edge types | all
 | `withProperties(String...)` | Materialize specific vertex properties (names prefixed with `!` are excluded instead); an empty array materializes none | all
-| `withEdgeProperties(String...)` | Materialize edge properties (e.g., weights) | none
+| `withEdgeProperties(String...)` | Materialize edge properties (e.g., weights); each must be declared in the schema on at least one of the view's edge types, or the build is refused | none
 | `withUpdateMode(UpdateMode)` | OFF, SYNCHRONOUS, or ASYNCHRONOUS | OFF
 | `withCompactionThreshold(int)` | Rebuild CSR after N accumulated delta edges | 10,000
 | `withContractionHierarchy(String, String...)` | Keep a <<gav-cch,contraction hierarchy>> for a weight property, over the given edge types (all of the view's when none) | none
@@ -241,16 +262,24 @@ or a lightweight edge that stayed counted; issues #10340 and #10339), a transact
 `CREATE GRAPH ANALYTICAL VIEW` (issue #10338), and a vertex property that was removed, which kept its old value
 (issue #10335). Rebuild a view with `REBUILD GRAPH ANALYTICAL VIEW` if it served such commits on an earlier version.
 
+*In a cluster.* A transaction that reaches a node through replication (a follower applying the leader's commits, or the
+leader applying a commit made in a transaction opened on a follower) carries no change set the view can merge. Since
+v26.12.1 such a commit makes the view on that node STALE, so queries read the records and see it. A *SYNCHRONOUS* or
+*ASYNCHRONOUS* view then rebuilds in the background when a query asks for it, at most once a second (or once per twice its last build time), waiting longer
+(up to 30 seconds) while new commits keep overtaking the rebuilds; a view nobody queries is not rebuilt. An *OFF* view
+stays STALE until `REBUILD GRAPH ANALYTICAL VIEW`. Before, a view a node loaded when it opened its database (after a
+restart, for example) stayed READY and kept answering SQL `out()`/`in()` and openCypher traversals from the graph as
+of that open, also after the node became leader (issue #12250). A node that has not reopened its database since the
+view was created has no view (`NOT_BUILT`) and answers from the records.
+
 In *SYNCHRONOUS* and *ASYNCHRONOUS* modes the view being rebuilt keeps serving queries, and keeps absorbing commits, until the rebuild
-publishes its new CSR: only the caller of `REBUILD GRAPH ANALYTICAL VIEW` (or of `build()`) waits for the scan. Since
-v26.10.1 the scan no longer runs while holding the view's lock, so neither a committing transaction nor a status check
+publishes its new CSR: only the caller of `REBUILD GRAPH ANALYTICAL VIEW` (or of `build()`) waits for the scan. The scan no longer runs while holding the view's lock, so neither a committing transaction nor a status check
 waits behind it (issue #8403); before, the view served during a blocking rebuild lagged the commits until the rebuild
 finished. A rebuild superseded by a newer one while it scans waits for the newer one and reports its outcome (success
 or error); a rebuild interrupted by the database closing fails with an error rather than reporting success.
 
-NOTE: Before 26.10.1, a transaction committed while a view was building could be missing from the view permanently,
-with the view still reporting itself READY and not stale (issue #8378). Rebuild a view created on an earlier version
-while writes were running if its answers must match the graph exactly.
+NOTE: A view created by an earlier version while writes were running can be missing transactions committed during
+its build (issue #8378): rebuild it if its answers must match the graph exactly.
 When the overlay accumulates too many changes (configurable threshold, default 10,000 edges), a background compaction rebuilds the full CSR.
 
 Until then the overlay costs whole-graph reads (the Cypher count operators, the `algo.*` procedures) one copy of the adjacency per committed change, made on the first read after the change: the overlay applied to the base CSR, kept with that snapshot for every later read. Before v26.11.1 a view with any overlay sent those reads down the per-vertex path instead (a 2-hop count measured about a quarter slower), from the first committed edge until the compaction (issue #10411).
@@ -277,16 +306,14 @@ nothing else left an *OFF* view READY (issue #9572). Rebuild a view on such a gr
 [[gav-csr-persistence]]
 ==== CSR Persistence
 
-NOTE: Available since ArcadeDB v26.9.1.
+NOTE: Available.
 
-Before v26.9.1, a named view's CSR was never itself persisted: only its definition (types, properties, update mode) was, in `schema.json`. Every database open therefore rebuilt the CSR from a full graph scan, and because `shutdown()` waits for any in-flight rebuild, the cost of that scan landed on `close()` rather than `open()` - at 1M vertices, closing a database with a view took over 4 seconds even for a session that ran no query at all.
-
-A `READY` view (with no pending overlay changes) now writes its CSR to disk at a clean database close, alongside a freshness certificate: the database's last committed transaction id at the time the CSR was built. On the next open, if a persisted file plausibly applies (see arcadedb.gavPersistCsr below), the view is marked `READY` immediately, but the file itself is not read yet - see <<gav-csr-lazy-restore,Lazy Restore>>. That deferred read either:
+A `READY` view (with no pending overlay changes) writes its CSR to disk at a clean database close, alongside a freshness certificate: the database's last committed transaction id at the time the CSR was built. On the next open, if a persisted file plausibly applies (see arcadedb.gavPersistCsr below), the view is marked `READY` immediately, but the file itself is not read yet - see <<gav-csr-lazy-restore,Lazy Restore>>. That deferred read either:
 
 * finds the database's current last committed transaction id still matches the certificate - nothing was committed to the database in between, so the persisted CSR is loaded from disk as-is instead of being rebuilt; or
-* finds a mismatch - anything was committed in between, to any type, not only the ones the view covers - and falls back to the previous behavior: an async rebuild.
+* finds a mismatch - anything was committed in between, to any type, not only the ones the view covers - and falls back to an async rebuild.
 
-This means the speedup only applies to reopening a database that was **not written to** since its last clean close. A database that receives writes between every session still pays the rebuild on every open, exactly as before v26.9.1.
+This means the speedup only applies to reopening a database that was **not written to** since its last clean close. A database that receives writes between every session still pays the rebuild on every open.
 
 Persistence is controlled by the `arcadedb.gavPersistCsr` <<arcadedb-settings,database-level setting>> (default `true`). Set it to `false` to skip writing the CSR file, for example to avoid its disk footprint or the extra write at close.
 
@@ -295,7 +322,7 @@ Serving queries against a stale CSR while a delta is applied in the background (
 [[gav-csr-lazy-restore]]
 ===== Lazy Restore
 
-NOTE: Available since ArcadeDB v26.9.1.
+NOTE: Available.
 
 A persisted CSR that plausibly applies is not read from disk during `open()`. Reading and deserializing it is a real, if bounded, cost - up to roughly a second at 10M vertices - and a session that opens a database and never queries the view got nothing for paying it. Instead, `open()` marks the view `READY` immediately without touching the file, and the actual read is deferred to whichever of these happens first:
 
@@ -339,16 +366,20 @@ a number in a string one) is not stored in it: a read of that vertex's property 
 record, so queries answer with the value the record holds. Until v26.10.2 it was converted into the column's type, and
 a query over the view could read `2` where the record held `2.5` (issue #10255).
 
+A property that the view's types declare with different column types (`A.p INTEGER` and `B.p DOUBLE`; `INTEGER`, `SHORT`
+and `BYTE` share one column type, as do `FLOAT` and `DOUBLE`) gets no column at all, and a warning names it: every read
+of it through the view goes to the records. Since v26.12.1 this holds whatever the order of the types and however many
+declare it, and the build no longer samples such a property back into a column. Before, a later type declaring it again
+(`C.p INTEGER`), or the sampling of undeclared properties, gave it an `INT` column that held no value for the `B`
+vertices (issue #12229).
+
 [[gav-edge-properties-pending-changes]]
 ===== Edge Properties and Pending Changes
-
-NOTE: Behavior changed in ArcadeDB v26.9.1.
 
 Edge property columns (`EDGE PROPERTIES (...)`, used as weights by the shortest-path and spanning-tree algorithms) are laid out in the order the graph had when the view was built.
 In `SYNCHRONOUS` mode a commit is absorbed into a pending-changes overlay rather than rebuilding, so from that moment the neighbour list and the columns describe two different orderings.
 
-Before v26.9.1 the view resolved this by reporting no edge properties at all as soon as an overlay existed, and every weighted algorithm silently went back to reading edge records - after every single commit.
-The view now reconciles the two instead: an edge already in the base graph keeps answering from its column, and an edge the overlay added answers from the value recorded when it was committed.
+The view reconciles the two: an edge already in the base graph keeps answering from its column, and an edge the overlay added answers from the value recorded when it was committed.
 Weighted algorithms therefore keep the fast columnar path while a view is being updated.
 
 Two cases remain that the view cannot answer, and for those the algorithm reads the edge records directly - exact, only slower:
@@ -417,17 +448,10 @@ int[] distances = algos.bfs(gav, sourceNodeId);
 
 ===== Algorithms and Pending Changes
 
-NOTE: Behavior changed in ArcadeDB v26.9.1.
-
 In `SYNCHRONOUS` mode a committed change is absorbed into a pending-changes overlay rather than rebuilding the view.
 The overlay keeps the slot of a deleted vertex and numbers an added vertex above the base graph, so from that moment the view's vertex count and the range of its internal vertex numbers stop being the same figure.
 
-Before v26.9.1 the `algo.*` procedures took them for one and the same, with two consequences:
-
-* a vertex added after the view was built could be missing from the answer of every procedure, with no error to say so;
-* once the additions outnumbered the deletions, the CSR-accelerated procedures (`algo.wcc`, `algo.pagerank`, `algo.labelpropagation`, `algo.localClusteringCoefficient`, `algo.bfs`) failed with an `ArrayIndexOutOfBoundsException` - one added vertex was enough.
-
-Both are fixed. The vertices a view holds are renumbered onto a gapless range before any algorithm sees them, so every `algo.*` procedure answers for exactly the vertices that are live at the time of the call - the added ones included, the deleted ones excluded.
+The vertices a view holds are renumbered onto a gapless range before any algorithm sees them, so every `algo.*` procedure answers for exactly the vertices that are live at the time of the call - the added ones included, the deleted ones excluded.
 
 While a view is holding pending changes the whole-graph procedures also stop using the parallel kernels listed above, which read the base CSR arrays directly and know nothing of the overlay: they would otherwise answer for the graph as it stood at the last build.
 Those calls still run off the view's adjacency, single-threaded rather than parallel, and the compaction that folds the overlay back into the base graph (by default after 10,000 pending edges) restores the parallel path.
@@ -502,9 +526,18 @@ The Cypher query planner automatically detects ready GAVs and substitutes OLTP t
 
 No query changes are needed — the optimizer transparently accelerates matching traversal patterns.
 
+[[gav-permissions]]
+*Read permissions.* _(Since v26.12.1)_ A view serves a user only when the user's <<groups,group>> grants `readRecord` on
+every vertex and edge type the view holds, sub-types included, even if the query touches only some of them. A view with
+no `VERTEX TYPES` clause holds every vertex type, and one with no `EDGE TYPES` clause every edge type. For any other user,
+queries, shortest paths and the `algo.*` procedures read the records as if the view did not exist, with the same results
+and the same permission checks. Another view whose types the user can all read still serves that user, within the usual
+coverage rules (see _Views over some of the vertex types_ below). Embedded use with no user bound to the database is not
+affected.
+
 *Relationship uniqueness.* Cypher binds a relationship at most once per `MATCH` clause, so
 `MATCH (a)-[:KNOWS]-(b)-[:KNOWS]-(c)` never walks back to `a` over the edge it just took. A view holds adjacency, not
-edge records, so since v26.10.1 a hop that could reuse a relationship of another hop in its clause - they share an edge
+edge records, so a hop that could reuse a relationship of another hop in its clause - they share an edge
 type, or either is untyped - is walked one edge type and direction at a time and remembers which relationship it took,
 and `EXPLAIN` marks it `unique relationships`. Such a clause is served from the view when every one of those hops is
 anonymous and has a fixed length; a named relationship variable or a variable-length relationship among them sends all
@@ -512,9 +545,6 @@ of them to the records instead. Hops that cannot collide - `(a)-[:KNOWS]->(b)-[:
 Since v26.11.1 this also holds for an edge type with sub-types: a hop on `KNOWS` with `KNOWS_WELL EXTENDS KNOWS` walks
 the slice of each concrete type on its own and names a relationship after the type it actually has, so a hop on the
 parent and a hop on the sub-type recognize the same edge. Before, such a clause walked the edge records (issue #10213).
-Before v26.10.1 a view answered such patterns without the rule, counting for example every friend-of-a-friend path that
-returns to its start over the same edge, and every path that took a self-loop twice (issue #8394). An undirected chain
-of several hops also counted each self-loop once per adjacency list it sits in, even across separate `MATCH` clauses.
 
 *Views over some of the vertex types.* A view built with `VERTEX TYPES (...)` holds only the vertices of those types, so
 the edges that leave them are missing from its adjacency. Edge types do not declare which vertex types they connect, so
@@ -529,11 +559,10 @@ the types still serves a one-hop Cypher scan whose labels it holds. To accelerat
 vertex type that holds vertices.
 
 *Stale views.* A view that is STALE (in `OFF` mode after a commit, in `ASYNCHRONOUS` mode until a commit is merged,
-or after a failed rebuild) is not used by the
+in a cluster after a replicated commit until it rebuilds, or after a failed rebuild) is not used by the
 planner unless `arcadedb.gavUseWhenStale` is `true`, in which case queries read the snapshot as of its last build.
 The setting is per database, and applies to every view of that database immediately, including views already built
-and views restored at open (since v26.10.1; before, only the JVM-wide `-Darcadedb.gavUseWhenStale` had any effect,
-issue #7875):
+and views restored at open:
 
 [source,sql]
 ----
@@ -552,7 +581,7 @@ WHERE p.city = f.city
 RETURN p.city AS city, avg(f.age) AS avgAge, count(*) AS n
 ----
 
-is read entirely from the view since v26.10.1: the sources are the view's nodes carrying the source label, both
+is read entirely from the view: the sources are the view's nodes carrying the source label, both
 endpoints read their properties from the view's columns, and every edge reaches the aggregation as a lightweight row
 rather than a copied record. `EXPLAIN` shows it as `GAV ONE-HOP SCAN`. This applies when the statement is a single
 `MATCH` of one fixed-length relationship feeding an aggregating `RETURN`, with no relationship or path variable and no
@@ -606,6 +635,33 @@ on the property values (two equal values, a null, or values of two types such as
 triangle), and without a `WHERE` the six walks of every triangle and the walks over self loops are counted. The hops
 must be undirected, anonymous and of one type, and the three variables carry one label or none; `EXPLAIN` shows
 `COUNT TRIANGLES (CSR sorted intersection)` with the order it counts.
+
+Since v26.12.1 a chain count with an end pinned by a UNIQUE key, such as `MATCH (c:Chunk)-[:OF_RECORD]->(r:Record
+{external_id: $id}) RETURN count(c)`, looks that vertex up through the index and counts only its own paths, whichever end
+the key is written on (inline or in `WHERE`, as a literal or a parameter). Its cost no longer grows with the size of the
+labels; `EXPLAIN` shows `seeded anchor: unique key Record[external_id] = [...]` (issue #11594).
+
+Since v26.12.1 any other count anchored by an index lookup (a non-unique key, an `IN` list or a range such as
+`WHERE p.id < 500`) runs as that index seek plus the expansion from what it finds when the lookup finds few vertices of
+the label, and as the push-down otherwise. The push-down walks the whole label, while the seek costs only what it finds,
+so the index entries the lookup finds are counted with the parameters of the execution, without reading a record, up to
+a cap: a key or an `IN` list is seeked when it finds fewer than one vertex in a hundred of the label, a range when it
+finds fewer than one in four (issues #11680, #11889). `EXPLAIN` then shows the index seek instead of `COUNT CHAIN PATHS`
+or `COUNT STAR JOIN`. Both plans return the same count; only the time differs.
+
+Since v26.12.1 a one-hop pattern asked once per row - `COUNT { (p)-[:K]->() }` (with or without `MATCH`),
+`EXISTS { (p)-[:K]->() }`, the pattern predicate `WHERE (p)-[:K]->()` and `WHERE NOT (p)-[:K]->()`, and
+`size([(p)-[:K]->(q) | q])` - is answered from the edge list of the vertex the row binds, instead of planning and running
+a subquery for every row (issue #11891). `COUNT { }` reads the degree and `EXISTS { }` stops at the first edge, which runs
+two to three times faster than before; the predicate and `size()` also check that each relationship record is there, so
+they gain less. It applies to one fixed-length hop with no relationship variable, path variable or property map, where
+one end (either) is a vertex bound by the row with no label, any type list is allowed, and the other end is anonymous or
+a variable the row does not bind. A label on the far end still filters. The body of a `COUNT { }` or `EXISTS { }` has to
+be that `MATCH` alone, with no `WHERE`, `RETURN`, `ORDER BY`, `SKIP` or `LIMIT`; a pattern comprehension has to have no
+`WHERE` and project a variable or a literal. Anything else, a variable-length hop (`[:K*1..1]` included) too, keeps the
+general path. The answer is the one the general path gives, read permissions included: edges created or deleted earlier in
+the transaction are counted, a self loop of an undirected hop is one relationship, and a Graph Analytical View is not
+used, the edge list is read.
 
 *Multi-hop chains on the view.* A chain of labeled hops such as `MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)` is walked on the
 view (`EXPLAIN` shows `GAVFusedChain`). Since v26.10.2 a `+count(*)+`, or `count(x)` of a variable of the chain, is counted

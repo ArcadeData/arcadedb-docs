@@ -66,6 +66,8 @@ NOTE: A `CREATE INDEX ... LSM_VECTOR`, a Cypher `CREATE VECTOR INDEX` or a `REBU
 | **EUCLIDEAN** | Working with spatial data, sensor readings, or continuous measurements. | Comparing text embeddings of different lengths.
 |===
 
+NOTE: A vector the similarity function cannot score is kept on its record but never returned by a vector search. Under `COSINE` that is an all-zero vector or one whose squared norm is below 2^-63^ or above 2^63^ (a nearly zero or a huge vector, typically an unnormalized or corrupt embedding); under `DOT_PRODUCT` it is an all-zero vector; `EUCLIDEAN` scores every vector. A `COSINE` query vector outside that range is refused with an error. Since v26.12.1 this also holds for a vector written after the index graph was built, for a search inside the transaction that wrote it and for an index with `BINARY` quantization: before, such a vector could be returned first, at distance `-Infinity`, or make the search fail. _(Issues #13118, #13143.)_
+
 ===== Quantization Trade-offs
 
 Use INT8 quantization for most use cases. It provides 4x memory savings with minimal accuracy loss and usually lower search latency (see <<quantization-performance>>):
@@ -205,7 +207,7 @@ SELECT @rid, distance FROM (SELECT expand(vector.neighbors('Doc[embedding]', :qu
 SELECT @rid, title, distance FROM (SELECT expand(vector.neighbors('Doc[embedding]', :queryVector, 10)))
 ----
 
-The record is still read as the row is made, as before, when a `groupBy` is given, when a read listener or trigger is registered on the database or on the type, and when the calling transaction has written to the index.
+The record is still read as the row is made, as before, when a `groupBy` is given, when a read listener or trigger is registered on the database or on the type, and when the calling transaction has written to the index. Since v26.12.1 it is also read for a neighbour whose vector another transaction has just put in the index (an insert or an update) and has not finished committing: the vector can be found a moment before its record can be read, and a record that cannot be read yet is left out of the answer instead of coming back as a row with no property (issue #13323). The same holds on a node that applies the changes of another one (an HA follower) while it applies a change that touches the index: the vector can be found before its record is written or after it is removed, and such a neighbour is read and left out too (issue #13369). A neighbour with no commit or replicated change in flight keeps the faster path.
 
 [NOTE]
 ====
@@ -261,6 +263,9 @@ SELECT expand(vector.neighbors('EmbeddingImage[vector]', :q, 10))
 ----
 
 The same rule applies to `vector.sparseNeighbors`, the Cypher procedure `db.index.vector.queryNodes` and the Java Select API `select().fromType(..).nearestTo(..)`.
+
+[[vector-search-permissions]]
+_(Since v26.12.1)_ Vector search follows the same per-type read rule as a query of the type: `vector.neighbors`, `vector.sparseNeighbors`, `vector.recommend`, `vector.discover`, the Cypher procedure `db.index.vector.queryNodes` and the Cypher <<cypher-search,`SEARCH`>> clause need the `readRecord` permission of the user's <<groups,group>> on every type they search. Searching a super type therefore needs read access to its sub-types as well, while a sub-type spec needs it only on that sub-type and its own sub-types. A user who lacks it on one of the searched types is refused with a security error. The search routes, MCP tools and gRPC RPCs also apply <<http-search-index-permissions,type permissions on index names>>: there, the index of a type the user may not read is answered like a name that matches no index.
 
 ===== Hybrid Search: Dense + Sparse + Full-Text
 
@@ -329,7 +334,7 @@ COMMIT
 
 TIP: For a large load through SQL or the record API, increase `mutationsBeforeRebuild` and `inactivityRebuildTimeoutMs` so the graph is not rebuilt part-way (a pause longer than `inactivityRebuildTimeoutMs`, 15 seconds by default, can trigger a rebuild whatever `mutationsBeforeRebuild` is), then run <<sql-rebuild-index,`REBUILD INDEX`>> once the load is finished, for example `+REBUILD INDEX `Document[embedding]`+`. `GraphBatch` loads need neither.
 
-NOTE: Since v26.10.1 a bulk load through `GraphBatch` - which is what `GraphImporter`, the `arcadedb-integration`
+NOTE: A bulk load through `GraphBatch` - which is what `GraphImporter`, the `arcadedb-integration`
 importers and the HTTP batch endpoint use - needs none of that tuning. ArcadeDB holds the automatic graph rebuild off
 for the whole load and runs it once at the end. Before that, the rebuild was triggered by the index going quiet, which
 during a load means the loader paused for an index compaction or a garbage collection rather than that it had finished:
@@ -340,7 +345,9 @@ index finish in the same time as one without.
 
 NOTE: When vectors are inserted below the rebuild threshold, an inactivity timer ensures the graph is still rebuilt after a period of no new mutations (default: 15 seconds). On a small graph (under 1,000 vectors) this rebuild is cheap and fires for any number of pending mutations, so buffered vectors never sit in the brute-force delta buffer for long during low-volume ingestion. On a larger graph a rebuild re-indexes the whole graph, so the timer only fires once pending mutations reach at least 10% of the effective rebuild threshold - a single stray insert into a large, otherwise-settled index no longer costs a full graph rebuild on the next quiet period. "How large" is measured against the vectors the index actually holds, not against the part of the graph the current session has loaded: the graph loads lazily on the first query, so a process that reopens a database, writes and then goes idle without ever querying it is gated exactly like one that queried first. Configure the timer via `inactivityRebuildTimeoutMs` (per-index metadata or `arcadedb.vectorIndex.inactivityRebuildTimeoutMs` globally); set to 0 to disable it.
 
-NOTE: Since v26.10.1 the same thresholds also decide what happens on the *first search after reopening a database*.
+NOTE: A search waits for the same threshold before it rebuilds a small graph (under 1,000 vectors). Since v26.12.1 a write below `mutationsBeforeRebuild` no longer makes the next search rebuild the graph first: the new vectors are answered exactly from the delta buffer until the threshold is reached, and the next search after that rebuilds the graph as before. Previously every search after any write rebuilt a small graph, and the other searches of that index queued behind the rebuild. The 1,000 is the size of the graph of one bucket and a type has one graph per bucket, so a type with 16 buckets and 15,000 vectors has 16 small graphs, which under a steady trickle of writes were rebuilt over and over. An index that has no graph yet is still built by its first search.
+
+NOTE: The same thresholds also decide what happens on the *first search after reopening a database*.
 Vectors written since the graph was last persisted are read back into the delta buffer and answered from there, and the
 rebuild that folds them into the graph is scheduled only once they reach the threshold, or once the delta scan they cause
 grows expensive (see `maxDeltaScanRatio`). Previously that first search always started a full rebuild however small the
@@ -356,7 +363,7 @@ in distance order, so a search never returns a corpus older than the last write.
 buffer, which is what `mutationsBeforeRebuild`, `rebuildGraphRatio` and the inactivity timer between them decide.
 
 A graph build also occasionally leaves a vector with no incoming edges, which no search can reach at any `efSearch`
-however close it is to the query. Those are served from the delta buffer too, and since v26.10.1 the list of them is
+however close it is to the query. Those are served from the delta buffer too, and the list of them is
 stored next to the graph, so they stay findable after a restart. `unreachableGraphNodes` reports how many the current
 graph has, readable straight after a reopen and before the first query:
 
@@ -367,16 +374,7 @@ graph has, readable straight after a reopen and before the first query:
 SELECT unreachableGraphNodes, deltaVectorsCount FROM (SELECT expand(stats) FROM schema:indexes WHERE name = 'Document[embedding]')
 ----
 
-WARNING: Before v26.10.1 that list lived only in the memory of the session that built the graph. After a restart those
-vectors were absent from every search while the index still counted them, and since a query still returned `k` results
-there was nothing to indicate it.
-
-WARNING: Before v26.9.1 this was true of every query *except* a grouped one. Adding `groupBy` routed the search down a
-path that read the graph only, so it answered from the corpus as of the last rebuild while the same query without
-`groupBy`, on the same index at the same instant, returned the newer rows - with no error, no warning and nothing in
-the statistics to say so. On default settings the invisible window was as wide as `rebuildGraphRatio` allows the buffer
-to grow, and stayed open for as long as writes kept arriving. If you worked around this by dropping `groupBy` and
-grouping in the application, that workaround is no longer needed.
+A grouped search (one using `groupBy`) scores the delta buffer and merges it in the same way.
 
 The `groupedSearchesMergingDelta` counter reports how many grouped searches actually took rows out of the buffer:
 
@@ -393,19 +391,19 @@ extra rebuilds cost.
 
 ===== Rebuild Memory and Deferred Rebuilds
 
-A graph rebuild is the most memory-hungry thing a vector index does, and an _online_ rebuild - one triggered by the mutation threshold or the inactivity timer while the index keeps serving queries - is the most expensive kind. The graph being replaced stays resident so searches keep working, and the new build pays for its own working set on top of it (the build cache, the graph under construction, the ordinal map). Measured on a 50,000 x 128 corpus built and rebuilt inside one session, that is roughly 1.7x the peak of building the same index from nothing. It is much less after a reopen, where the graph being replaced is served from pages rather than from the heap: since v26.10.1 the gate measures what that graph actually costs instead of assuming a second copy of it in memory.
+A graph rebuild is the most memory-hungry thing a vector index does, and an _online_ rebuild - one triggered by the mutation threshold or the inactivity timer while the index keeps serving queries - is the most expensive kind. The graph being replaced stays resident so searches keep working, and the new build pays for its own working set on top of it (the build cache, the graph under construction, the ordinal map). Measured on a 50,000 x 128 corpus built and rebuilt inside one session, that is roughly 1.7x the peak of building the same index from nothing. It is much less after a reopen, where the graph being replaced is served from pages rather than from the heap: the gate measures what that graph actually costs instead of assuming a second copy of it in memory.
 
-Two behaviours follow from that, both new in v26.9.1:
+Two behaviours follow from that:
 
-* **The auto-sized search cache budgets against available heap, not total heap.** `searchCacheMaxHeapPercent` is a share of the heap actually free at the time, so a rebuild holding the old graph resident asks for a smaller cache instead of the same one. Previously it was a share of `-Xmx`, which meant a larger heap grew the cache proportionally and a rebuild that did not fit still did not fit after raising it.
+* **The auto-sized search cache budgets against available heap, not total heap.** `searchCacheMaxHeapPercent` is a share of the heap actually free at the time, so a rebuild holding the old graph resident asks for a smaller cache instead of the same one. Since v26.12.1 that share is one budget for all the search caches of the database, not one per index: with a vector index per bucket, the first caches to grow take the room, and an index that finds none left has no cache and reads its vectors from the pages.
 * **A rebuild that will not fit is deferred instead of attempted.** Before starting, the estimated peak is compared against `arcadedb.vectorIndex.rebuildMaxHeapPercent` (default 90) of the available heap. If it does not fit, the cycle is skipped rather than run into an `OutOfMemoryError`. Nothing is lost: the pending vectors remain fully searchable through the in-memory delta buffer, so the cost is a longer brute-force scan per query until a later rebuild succeeds. Since v26.10.2, before deferring, the rebuild first tries to keep the old graph on disk instead of in memory (the persisted copy is read from pages while the new graph builds), which usually makes it fit. Searches are somewhat slower until the new graph is published; this is counted as `residentGraphDemotions` in the index statistics, and a deferral warning is logged only once until a rebuild gets through.
 
-Since v26.10.1 both sides of that comparison are more accurate, and a large index in a tight heap that used to log deferrals indefinitely may now rebuild:
+Both sides of that comparison are more accurate, and a large index in a tight heap that used to log deferrals indefinitely may now rebuild:
 
 * **What keeping the old graph resident costs is measured, not assumed.** After a reopen the graph being replaced lives in pages, so it retains a fraction of what a freshly built one does. Charging it as a second in-memory graph could refuse a rebuild that fitted comfortably - and one no larger than the rebuild the close path runs without asking.
 * **The page cache counts as reclaimable, because it is.** Available heap is measured after the last collection, and cached pages count as used even though the engine can drop any of them and read them back from disk. When a rebuild fits only by giving some of that up, exactly the shortfall is evicted first - oldest pages, across every open database, since the cache is shared - and if the cache cannot actually hand those bytes over the rebuild is still deferred rather than run on heap it was not given. Expect a few slower queries afterwards while the evicted pages are read back.
 
-Since v26.10.1 the graph-build cache is sized differently from the search cache, and the difference matters when you are planning a large ingest:
+The graph-build cache is sized differently from the search cache, and the difference matters when you are planning a large ingest:
 
 * **`graphBuildCacheMaxHeapPercent` is a share of `-Xmx`, capped at 90% of the heap currently available.** Taking the percentage of free heap made the same corpus build very differently depending on how the data got in. A server that has just ingested the corpus over HTTP holds it in its own heap, so the free-heap reading is small and the default paid for a fraction of the corpus; an embedded build of the identical data, held outside the JVM until the build, saw almost the whole heap free and cached everything. On a 10M x 96-dim corpus with the same `-Xmx` that was a 3.4x difference in build time from the same default, and two identical runs could differ 4x between themselves depending on when the JVM had last collected. Taking the percentage of the ceiling makes the choice a property of your configuration rather than of the moment; the available-heap cap is what still shrinks the cache when an online rebuild is genuinely holding the old graph.
 * **The percentage now applies to inline-quantized (`INT8`, `BINARY`) indexes too.** It previously did nothing for them: their build cache was pinned at 100,000 vectors whatever the setting said, and only an explicit `graphBuildCacheSize` moved it. Note the consequence for a tight heap - an `INT8` index that used to hold ~45 MB of build cache at 96 dimensions will now use up to its share of `-Xmx`, because the cache holds decoded `float` vectors regardless of how they are stored (from v26.11.1 this holds only while the cache covers the corpus: past that the same budget is spent on quantized rows, see below). Set `graphBuildCacheMaxHeapPercent` lower, or pin `graphBuildCacheSize`, if that share is not available to you.

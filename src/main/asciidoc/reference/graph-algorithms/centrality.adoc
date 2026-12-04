@@ -33,7 +33,7 @@ YIELD node, score
 | `dampingFactor` | Double | No | `0.85` | Probability of following an edge vs. teleporting
 | `maxIterations` | Integer | No | `20` | Maximum number of power-iteration steps
 | `tolerance` | Double | No | `0.0001` | Convergence threshold (max score change)
-| `weightProperty` | String | No | `null` | Edge property for weighted PageRank
+| `weightProperty` | String | No | `null` | Edge property for weighted PageRank. Every weight must be finite and non-negative
 | `direction` | String | No | `OUT` | Direction rank is pushed along: `OUT`, `IN` or `BOTH`
 |===
 
@@ -49,15 +49,13 @@ YIELD node, score
 
 *Description*
 
-Computes the PageRank centrality score for every vertex using the power-iteration method. Dangling nodes (no edges in the direction rank is pushed along) contribute their rank to all nodes proportionally via the teleportation mechanism. When `weightProperty` is specified, edge weights are used as transition probabilities (normalized per node).
+Computes the PageRank centrality score for every vertex using the power-iteration method. Dangling nodes (no edges in the direction rank is pushed along) contribute their rank to all nodes proportionally via the teleportation mechanism. When `weightProperty` is specified, edge weights are used as transition probabilities (normalized per node). A weight that is negative, NaN or infinite is refused with HTTP 400 and a message naming the property and the value, such as `algo.pagerank(): the edge weights of 'w' must be finite and non-negative, got NaN`, like `algo.personalizedPageRank`. A weight of `0` or `-0.0` is accepted. A call without `weightProperty` never reads the property, so bad values in it do not matter. _(Since v26.12.1, issue #12957; before, one such weight made every score NaN without an error)_
 
 `direction` selects which way rank flows, and unlike most algorithms it defaults to `OUT`:
 
 - `OUT`: rank is pushed along the stored edges, so a vertex is important when important vertices point at it. This is classic PageRank.
 - `IN`: rank is pushed along the reverse of every edge, which is PageRank over the reversed graph without building a reversed copy. Use it to rank the sources rather than the sinks, for example the papers that cite the most influential work in a citation graph. Under `IN` a dangling node is one with no incoming edges.
 - `BOTH`: rank is pushed both ways, treating the graph as undirected. A dangling node is one with no edges at all.
-
-Before v26.9.1 `IN` was not honored and returned the same scores as `OUT`.
 
 Unweighted PageRank uses a Graph Analytical View when one covers the graph. Weighted PageRank (`weightProperty` set) always runs on the slower OLTP path, even when such a view exists. `direction` and `tolerance` work the same on both paths, so the scores do not depend on whether a view exists.
 
@@ -270,6 +268,8 @@ YIELD node, inDegree, outDegree, degree, score
 *Description*
 
 Efficiently counts in-degree, out-degree, and total degree for every vertex using `vertex.countEdges()` to avoid materializing edge objects. The normalized score divides total degree by `(n-1)`, representing the fraction of all possible connections.
+
+A type's degree includes the edges of its subtypes, and each edge is counted once whichever of the listed types it matches: with `E1 EXTENDS E0`, `algo.degree()`, `algo.degree('E0')` and `algo.degree(['E0', 'E1'])` all count an `E1` edge once, with or without a <<graph-olap,Graph Analytical View>>. _Since v26.12.1_; earlier versions counted the subtype's edges twice when a Graph Analytical View answered a call over several types (or over all types).
 
 *Use Cases*
 
@@ -613,6 +613,10 @@ YIELD nodeId, rank
 *Description*
 
 Identifies the most influential spreaders in a network using an iterative election process. In each round, the node with the highest accumulated votes is selected as a spreader. After selection, each of its neighbors has its voting ability reduced by `1/degree`. This suppression mechanism ensures that the selected spreaders are structurally diverse rather than clustered together.
+
+Since 26.12.1 an election recomputes only the scores within two hops of the elected vertex and the next one comes from a priority queue, with the same ranking as before. Before 26.12.1 every election rescanned all the vertices and recomputed every score, so the default call, which elects until no vertex has votes left, took over 90 seconds at 160,000 vertices of average degree 6.
+
+A negative `topK` is the caller's error: HTTP 400 with a message naming the argument, `algo.voteRank(): topK must not be negative, got -1`. `0` returns no rows. _(Since v26.12.1, issue #12927; before, it was answered as an internal error, HTTP 500)_
 
 *Use Cases*
 

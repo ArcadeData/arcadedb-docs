@@ -76,7 +76,7 @@ _(Since v26.10.2)_ An edge type with an `EXTERNAL` property, declared on the typ
 
 | `withBatchSize(int)`
 | 100,000
-| Maximum edges buffered before auto-flush. Overrides auto-tuning if both are set.
+| Maximum edges buffered before auto-flush. Overrides auto-tuning if both are set. The buffers grow as edges arrive, up to this size _(since v26.12.1)_. The <<http-batch,HTTP>> and <<grpc-graph-batch-load,gRPC>> batch loads accept at most 5000000 and lower a larger value to it; an embedded application can ask for more.
 
 | `withLightEdges(boolean)`
 | `false`
@@ -84,7 +84,7 @@ _(Since v26.10.2)_ An edge type with an `EXTERNAL` property, declared on the typ
 
 | `withBidirectional(boolean)`
 | `true`
-| If true, incoming edges are connected for the edge types declared bidirectional; an edge type declared `UNIDIRECTIONAL` never gets them, whatever this flag says. Set to false to load only unidirectional edge types: `newEdge()` then refuses an edge of a bidirectional type with an `IllegalArgumentException` (since 26.10.1; before, the batch silently skipped the incoming side, and a query walking those edges from their target found nothing).
+| If true, incoming edges are connected for the edge types declared bidirectional; an edge type declared `UNIDIRECTIONAL` never gets them, whatever this flag says. Set to false to load only unidirectional edge types: `newEdge()` then refuses an edge of a bidirectional type with an `IllegalArgumentException`.
 
 | `withWAL(boolean)`
 | `false`
@@ -132,6 +132,8 @@ The `withExpectedEdgeCount()` method automatically selects the optimal batch siz
 | ~1GB
 |===
 
+The edge buffers grow as edges arrive, up to the batch size _(since v26.12.1)_, so a load that receives fewer edges than its batch size uses less memory than the table shows.
+
 You can always override with `withBatchSize()` if you know your workload characteristics.
 
 ==== Key Methods
@@ -169,6 +171,18 @@ The batch manages its own transactions: every flush is several durable steps, co
 Commit or roll back your own transaction first. If `close()` is refused, the batch stays open with its pending work, and calling `close()` again outside the transaction writes it.
 
 The batch's relaxed WAL settings apply only to the batch's own transactions, never to the ones you run between batch calls.
+
+When a step of `close()` fails part-way, the batch rolls back the transaction it began and throws the failure, so your thread is left without an open transaction and the next batch on the same database starts normally. _Since v26.12.1_
+
+==== Grants
+
+When the database runs with security, every `newEdge()` call checks the `createRecord` grant of the edge type, whether the edge is a light edge or a record-backed one, and a flush checks it again before it writes the buffered edges. A user without the grant gets a `SecurityException` and nothing of the refused edge is written. See <<groups,Groups>>. _Since v26.12.1_
+
+A batch also needs the `updateRecord` grant on the vertex types it connects, as an edge created one at a time does: on the type of the source vertex and, for a bidirectional edge type, on the type of the destination vertex. `newEdge()` checks it before it buffers the edge, and `flush()` and `close()` check it again, for the user bound to the thread at that moment, before they connect the buffered edges. A user without the grant gets a `SecurityException`. _Since v26.12.1_
+
+==== One Batch at a Time
+
+A database grants one batch at a time, because two overlapping batches silently lose edges. Building a second batch while another one is open throws a `DatabaseOperationException` and nothing of the second load runs: build it again once the first batch is closed. _Since v26.12.1_ the exception is the subtype `GraphBatchInProgressException`, so code that catches `DatabaseOperationException` keeps working. Over HTTP the same refusal answers `409`, see <<http-batch,HTTP Batch Import>>.
 
 ==== Recovering an Interrupted Batch
 
@@ -226,6 +240,12 @@ try (GraphBatch batch = db.batch()
 GraphBatch is also available over HTTP for non-Java clients.
 The <<http-batch,POST /api/v1/batch>> endpoint accepts JSONL or CSV input and uses GraphBatch under the hood, with all builder options exposed as query parameters.
 See <<http-batch,HTTP Batch Import>> for full details and examples in curl, Python, and JavaScript.
+
+A Java application connected over HTTP with `RemoteDatabase` loads through the same endpoint with `database.batch().build()`, which returns a `RemoteGraphBatch`. Its `createVertex(typeName, name, value, ...)` and `createEdge(edgeTypeName, from, to, name, value, ...)` buffer the records on the client and send them in chunks.
+
+With this HTTP loader a property name is a string that does not start with `@`. A call with any other name, or with an odd number of property arguments, throws an `IllegalArgumentException` and adds nothing to the batch, which stays usable for the next record. _Since v26.12.1_
+
+A property value keeps its type on the way: a `java.util.Date`, `Calendar`, `LocalDateTime`, `Instant`, `ZonedDateTime`, `OffsetDateTime`, `LocalDate`, `LocalTime`, `OffsetTime`, `BigDecimal` or `RID` is sent as a <<vector-http-typed-markers,typed marker>> and stored with the type the embedded `GraphBatch` gives it (DATETIME, DATE, ZONED_DATETIME, LOCAL_TIME, OFFSET_TIME, DECIMAL, LINK). Any other value without a JSON form is sent as its text. A value that cannot be written, such as a non-lenient `Calendar` holding an impossible date, throws and adds nothing to the batch, which stays usable. _Since v26.12.1; before, a date-time was sent as its `toString()`, so a `java.util.Date` was refused by a DATETIME property and failed the whole load, and a `LocalDateTime`, `Instant` or `LocalDate` was stored as a STRING by an undeclared one_
 
 ==== Relationship with GraphImporter
 

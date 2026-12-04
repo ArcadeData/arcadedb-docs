@@ -8,12 +8,17 @@ You can refine the set of records that it removes using the <<filtering,`WHERE`>
 
 [source,sql]
 ----
-DELETE FROM <Type>|BUCKET:<bucket>|INDEX:<index> [RETURN <returning>]
+DELETE [VERTEX] FROM <Type>|BUCKET:<bucket>|INDEX:<index> [RETURN <returning>]
   [WHERE <Condition>*] [LIMIT <MaxRecords>] [BATCH <batch-size>]
   [TIMEOUT <MilliSeconds>] [UNSAFE] [RETURNING <projection>]
 
 ----
 
+* *`VERTEX`* Deletes only vertices, each with its edges. A target type that is not a vertex type, or an `INDEX:` target, is
+refused before anything runs. A record that is not a vertex (reached through a RID, a bucket or a subquery) is not deleted:
+the statement fails on it, and the vertices it deleted before are rolled back with the statement, except the batches a
+`BATCH` already committed. Without it, `DELETE FROM` deletes any record, and a vertex is
+deleted with its edges all the same. _(Since v26.12.1, issue #11620: the keyword used to be accepted and ignored.)_
 * *`RETURN`* Defines what values the database returns.
 It takes one of the following values:
 ** `COUNT` Returns the number of deleted records.
@@ -27,6 +32,25 @@ This is the default option.
 * *`RETURNING`* PostgreSQL's trailing form: returns the deleted records as they were before the delete, projected by
 `<projection>` (`RETURNING *` for all their properties), where `RETURN BEFORE` returns each whole record. `RETURN` and
 `RETURNING` cannot be combined in the same statement. _(Since v26.12.1, issue #11392.)_
+
+On an `INDEX:` target `DELETE` removes entries of the index and leaves the records where they are. Its `WHERE` is a condition on `key` (`=`, `<`, `<=`, `>`, `>=` or `BETWEEN`), which can be followed by `AND rid = <rid>` to remove only the entry of that record under the key. A `LIMIT`, `UNSAFE`, `VERTEX`, an `OR`, a condition on anything else and a statement without a condition are refused, and the refusal names the condition it refuses. The `count` it answers is the number of entries removed. _(Since v26.12.1, issue #13018: with the `rid` condition the entry was removed but the `count` was 0, and the refusal of a condition named `null`.)_
+
+A clause keyword left without its body is a syntax error and nothing is deleted: `DELETE FROM Person WHERE`, `DELETE FROM Person LIMIT`
+and `DELETE VERTEX FROM Person WHERE` are refused, and so is a `RETURN` or `RETURNING` projection that is only such a word, as in
+`DELETE FROM Person RETURNING WHERE`. To use one of these words as an alias or as a property name, write `AS` before it or quote it with
+backticks. _(Since v26.12.1, issue #13439: the word was read as the alias of the target and the statement deleted every record.)_
+
+The statement deletes the set of records its source names, each once. A source that names one record in several rows, such as
+`DELETE VERTEX FROM (SELECT expand(out()) FROM V WHERE k = 0)` over two parallel edges to the same neighbour, a list of RIDs
+or a parameter, deletes, counts and returns that record once: the later rows naming it are skipped. Parallel lightweight edges
+share one RID but are distinct edges, so each is still deleted. _(Since v26.12.1, issue #12256: the second row naming a
+record failed the whole statement with a not-found error.)_
+
+When the source is a `SELECT` of records that carries the `@rid`, as in
+`DELETE FROM (SELECT @rid, claimed FROM Job WHERE id = :id) WHERE claimed IS NULL`, and a concurrent transaction committed a
+change to a record after the `SELECT` read it, the `WHERE` of the `SELECT` and the one of the `DELETE` are evaluated again on the
+record as committed, and a record they no longer select is not deleted. See <<conditional-updates,conditional updates>>.
+_(Since v26.12.1, issue #12593.)_
 
 [IMPORTANT]
 ====
@@ -61,6 +85,13 @@ ArcadeDB> DELETE FROM LargeDataset BATCH 20000
 [source,sql]
 ----
 ArcadeDB> DELETE FROM LogEntry WHERE createdAt < '2025-01-01' BATCH 10000
+----
+
+* Remove one entry of an index, the one of the record `#12:3` under the key `Jay`, leaving the record:
+
+[source,sql]
+----
+ArcadeDB> DELETE FROM INDEX:`Profile[name]` WHERE key = 'Jay' AND rid = #12:3
 ----
 
 * Delete the profiles with the surname `unknown` and return the Record ID and name each one had:

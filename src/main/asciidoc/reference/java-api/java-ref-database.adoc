@@ -206,6 +206,8 @@ db.async().query("sql", "select from User", new AsyncResultsetCallback() {
 });
 ----
 
+On a database that is closed or in the middle of closing, and that has not used the asynchronous API before, `async()` throws a `DatabaseIsClosedException` instead of starting a new pool of worker threads, or a `DatabaseIsReopeningException` (retryable) when the close is made for a reopen. An executor that already exists is still returned, so the asynchronous work a close is waiting for can finish. _Since v26.12.1_
+
 '''
 [[begin]]
 ====== begin()
@@ -280,6 +282,15 @@ try( Database db = new DatabaseFactory("/temp/mydb").open(); ) {
 Drops a database.
 The database will be completely removed from the filesystem.
 
+_(Since v26.12.1)_ If the delete leaves any file behind (a file owned by another user, a read-only entry, a volume that refuses the
+delete, on Windows a file held open by another program), or the database directory cannot be inspected afterwards, `drop()` throws a
+`DatabaseOperationException` ("Database '<path>' was closed but its files could not be deleted: ...", listing up to 10 of the entries
+left). The instance is closed and its path is released anyway, so once the cause is fixed the database can be opened again or dropped
+again. An empty directory left behind (for example a mount point) is not a failure: it holds no database and the path can be created
+again. Previously `drop()` only logged a warning and returned normally while the database was still on disk: `create()` of the same
+path was refused as "already exists" and `open()` brought the dropped data back. On the server, a failed drop no longer deregisters
+the database.
+
 Syntax:
 
 [source,java]
@@ -320,7 +331,7 @@ db.getSchema().createVertexType("Song");
 [[getsize-method]]
 ====== getSize()
 
-Returns the size of the database in bytes.
+Returns the size of the database in bytes: the total size of the files in the database directory. The directory is measured while the database is running, so a file that background work (for example a columnar segment replacement) removes during the measurement counts as 0 bytes instead of making the call fail. Symbolic links are not followed. The same value is reported as `size` by `SELECT FROM schema:database`.
 
 Syntax:
 
@@ -373,8 +384,7 @@ A statement is classified by everything it runs, not only by its first keyword. 
 projection, a `FROM` subquery, a `CASE`, a `RETURN` or a script block makes the whole statement a write, so
 `SELECT FROM (INSERT INTO T SET a = 1)` or `SELECT *, (DELETE FROM T) AS d FROM V` is refused here: run it with
 `command()`. `PROFILE` takes the classification of the statement it wraps, while `EXPLAIN` does not execute its
-statement and stays a read. _(Since v26.10.2; in v26.10.1 and earlier only the top-level statement was checked, so such
-a nested write ran through `query()`.)_
+statement and stays a read. _(Since v26.10.2)_
 
 Syntax:
 
@@ -435,7 +445,7 @@ while (resultset.hasNext()) {
 }
 ----
 
-TIP: To tell a property that is missing from one stored as `null`, use `Result.getPropertyIfPresent(name, absentValue)` (or `Document.getIfPresent(name, absentValue)` on a record). It returns the value, `null` included, when the property exists, and `absentValue` otherwise. It does in one lookup what `hasProperty()` followed by `getProperty()` does in two _(since v26.10.1)_.
+TIP: To tell a property that is missing from one stored as `null`, use `Result.getPropertyIfPresent(name, absentValue)` (or `Document.getIfPresent(name, absentValue)` on a record). It returns the value, `null` included, when the property exists, and `absentValue` otherwise. It does in one lookup what `hasProperty()` followed by `getProperty()` does in two.
 
 '''
 
@@ -741,7 +751,6 @@ It returns a `Cursor<RID>` (like an iterator).
 The properties must be covered by a key index (`LSM_TREE` or `HASH`). A full-text index matches words rather than whole
 values, so it cannot answer an exact lookup: `lookupByKey()` and `newEdgeByKeys()` throw an `IllegalArgumentException`
 when the only index on the properties is `FULL_TEXT`, as they do when there is no index at all.
-_(Since v26.10.1: before, a full-text index returned every record sharing a word with the key.)_
 
 Examples:
 
@@ -822,6 +831,26 @@ doc.set("surname", "Miner");
 doc.save();  // THE DOCUMENT IS SAVED IN THE DATABASE ONLY WHEN `.save()` IS CALLED
 ----
 
+NOTE: Inside a transaction the record is written at the commit, as it is then. A property assigned after the last
+`save()` and before the commit is therefore stored with the record and, since v26.12.1, also reaches the indexes, and a
+UNIQUE index refuses it at the commit when another record holds that value. Earlier versions kept the indexes on the
+values of the last `save()`, so a query by the new value did not find the record (issue #11751). Since v26.12.1 the
+commit also checks such a record against the constraints of its properties (`MANDATORY`, `NOTNULL`, `MIN`, `MAX`,
+`REGEXP`, `READONLY`, the type of an `EMBEDDED` or `LINK` property), as `save()` does: a value `save()` would refuse
+makes the commit fail with the same `ValidationException` and rolls the whole transaction back. This includes a value
+left on the record by a `save()` that was refused and handled. Earlier versions stored it without any check (issue
+#12612). The before-update listeners still run only at `save()`. A list, map or embedded document changed in place is
+not tracked: call `save()` again after changing it.
+
+NOTE: When an index refuses a `save()` (a vector of the wrong dimension, or with a NaN or an Infinity, a duplicate of a
+UNIQUE key, the change of the primary key of a partitioned type) the exception can be handled and the transaction goes
+on. Since v26.12.1, if the record was already saved earlier in the same transaction, the refused `save()` puts its
+indexed properties back to the values of its last accepted `save()`, so the transaction still commits with all its
+other writes (issue #13130). The non-indexed properties assigned before the refused `save()` stay on the record. When
+an indexed value cannot be put back (an index on a nested path of an embedded document or map), the commit is refused
+with the reason. Earlier versions left the refused value on the record, so the commit failed on it and the whole
+transaction was rolled back.
+
 NOTE: The metadata names `@rid`, `@type`, `@cat`, `@in`, `@out`, `@props` and `@this` are not properties. Since
 v26.10.2 the positional setters (`set(name, value)`, `set(n1, v1, n2, v2)`, `set(Object...)`) refuse them with an
 `IllegalArgumentException`, before assigning anything; earlier versions stored them as properties no reader could
@@ -883,9 +912,7 @@ while (it.hasNext())
     it.remove();
 ----
 
-_(Since v26.10.2)_ In 26.10.1 and earlier, an iterator over given edge types only unlinked the entry from the walked
-vertex, leaving the edge record and the other vertex's link behind, and an iterator over every edge type logged a refused
-delete and unlinked the entry anyway.
+_(Since v26.10.2)_
 
 '''
 
@@ -1136,8 +1163,7 @@ rules apply to <<async-transaction,`async().transaction()`>> and to SQL <<sql-sc
 NOTE: _(Since v26.10.2)_ A `NeedRetryException` whose `isRetryableOnThisNode()` returns `false` is rethrown on the first
 attempt. That is a refusal that would repeat on every attempt against this node: a `ServerIsNotTheLeaderException`
 raised by an HA follower that refuses leader-only work (a schema change, a security mutation) and names the leader to
-send it to. A refusal raised during an election, which names no leader, is still retried. In 26.10.1 and earlier such a
-refusal was retried `retries` times, with the retry delay between attempts, before reaching the caller.
+send it to. A refusal raised during an election, which names no leader, is still retried.
 
 NOTE: The retry is skipped if the block already committed part of its work before failing. This happens
 when the block runs a statement with an explicit batch boundary, such as `UPDATE ... BATCH n`,
@@ -1147,6 +1173,16 @@ second time. In that case the exception is propagated to the caller, who is the 
 to compensate for the part that already went through. `TRUNCATE TYPE` and `REBUILD TYPE` are not
 affected, because they skip their internal batching when they run inside a transaction opened by the
 caller.
+
+NOTE: _(Since v26.12.1)_ The retry is also skipped if the block changed the schema with a SQL statement (`CREATE TYPE`,
+`CREATE PROPERTY`, `ALTER ...`, `DROP ...` and the like). A rollback does not undo the schema, so replaying the block would
+run the statement again and fail on what the first run created (`Type already exists`), hiding the error that ended the first
+run. That error, such as the `DuplicatedKeyException`, is propagated instead. A statement that finds the schema as it wants it
+(`CREATE ... IF NOT EXISTS` of what exists) changes nothing, so its block is still retried. A schema change made through the Java
+API (`schema.createType(...)`) is not detected: its block is still retried.
+`DEFINE FUNCTION`, `DELETE FUNCTION` and the openCypher `CREATE INDEX`, `DROP INDEX`, `CREATE CONSTRAINT` and `DROP CONSTRAINT`
+count as schema statements too _(since v26.12.1, issue #15233; before, the block that ran one was replayed and failed with
+`Function ... already defined` or `An equivalent index already exists`)_.
 
 Syntax:
 

@@ -30,8 +30,18 @@ SELECT [ [DISTINCT] <Projections> ]
 ** When querying a type, for `&lt;target&gt;` use the type name.
 ** When querying a bucket, for `&lt;target&gt;` use `BUCKET:&lt;bucket-name&gt;` (eg. `BUCKET:person`) or `BUCKET:&lt;bucket-id&gt;` (
  eg. `BUCKET:12`). This causes the query to execute only on records in that bucket.
+ The bucket name can also come from an input parameter: `BUCKET::name` (named) or `BUCKET:?` (positional), as in
+ `SELECT FROM BUCKET::name` with `{"name": "person"}`. The same statement can be run with a different bucket each time
+ _(since v26.12.1, issue #12480: earlier versions kept reading the bucket of the first execution)_.
 ** When querying record ID's, you can specific one or a small set of records to query. This is useful when you need to specify a
- starting point in navigating graphs.
+ starting point in navigating graphs. An empty list (`SELECT FROM []`) is a target with no records: it returns no rows, and
+ `SELECT count(*) FROM []` returns one row with `0`. This helps when a client builds the list of RIDs at runtime and the list
+ can be empty _(since v26.12.1, issue #12733: earlier versions failed with a bare `UnsupportedOperationException`)_.
+ The list can also be an input parameter, as in `SELECT FROM :rids` with `{"rids": ["#12:0", "#12:1"]}`. Each element can be a
+ record or its RID written as a string, which is the only form a client can send over HTTP or gRPC. Any other element,
+ including a string that is not a RID, is refused with `Cannot use collection as target`. Binding the list keeps the statement
+ text the same for every list, so it is parsed once and takes one entry of the statement cache, instead of one per list
+ _(since v26.12.1, issue #11767: earlier versions refused a bound list of RID strings, though a single bound RID string worked)_.
 ** To query the schema you can use one of the read-only `schema:*` virtual types (see <<system-types,System Types>> for the full list and the fields each one returns):
 *** `select from schema:types` — defined types
 *** `select from schema:buckets` — physical buckets
@@ -55,6 +65,12 @@ The `schema:*` targets support `WHERE`, `ORDER BY`, `SKIP` and `LIMIT` like any 
  `SELECT FROM Person` return the same thing. Qualifying a property with the alias does not cost you an index:
  `SELECT FROM Person p WHERE p.name = 'Luke'` uses an index on `Person.name` exactly as the unqualified form does.
  When a projection gives a column the same name as the target alias, `ORDER BY` and `GROUP BY` mean the column.
+ A clause keyword (`WHERE`, `LIMIT`, `SKIP`, `OFFSET`, `FETCH`, `WHILE`, `RETURNING`, `AS`, and a lone `ORDER` or `GROUP`) is not
+ accepted as an alias written without `AS`: `FROM Person AS where` and `FROM Person pass:c[`where`]` are valid, `FROM Person where` is a
+ syntax error. The same holds for the alias of a projection item and of an `UNWIND` item.
+ _(Since v26.12.1, issue #13439: such a word was read as the alias, so `SELECT FROM Person WHERE` ignored the missing clause and
+ returned every record, and `DELETE FROM Person WHERE` deleted every record. A statement that really used one of these words as a
+ bare alias, such as `SELECT FROM Person where WHERE age = 20`, now needs `AS` or backticks.)_
 * *<<filtering,`WHERE`>>* Designates conditions to filter the result-set.
 * *<<sql-let,`LET`>>* Binds context variables to use in projections, conditions or sub-queries.
 * *`GROUP BY`* Designates field on which to group the result-set.
@@ -62,10 +78,12 @@ The `schema:*` targets support `WHERE`, `ORDER BY`, `SKIP` and `LIMIT` like any 
  direction of the order. The default is ascending. Additionally, if you are using a <<sql-projections,projection>>, you
  need to include the `ORDER BY` field in the projection. An aggregate function can be used in `ORDER BY` together with `GROUP BY`, for example `SELECT k, sum(v) FROM T GROUP BY k ORDER BY sum(v) DESC`, and the groups are sorted by the aggregate.
  An `ARRAY_OF_*` value (such as `ARRAY_OF_INTEGERS`) is ordered element by element, as a list is _(since v26.11.1; before, arrays were ordered by their identity text)_.
+ A record attribute (`@rid`, `@type`, `@cat`, `@in`, `@out`) can be ordered by without being projected, alone or with other keys, as in `SELECT k FROM P ORDER BY @rid DESC, k`, whatever the source (a type, a sub-query, an index-served `WHERE`) _(since v26.12.1; before, apart from a single `@rid` key over a type, it sorted as if every value were null)_. With `UNWIND` it is still not applied correctly (issue #14720).
+ The `ORDER BY` expressions are evaluated once for each row, when the row enters the sort, not at every comparison, so sorting a large type on a property no index serves costs a small multiple of the scan. An expression that is not deterministic, such as `ORDER BY randomInt(1000000)`, is drawn once per row and returns every row in a random order, where it used to fail with `Comparison method violates its general contract!`. The keys the sort holds count against the query heap budget (`queryMaxHeapRAM`) together with the rows _(since v26.12.1)_.
 * *`GROUP BY`* and *`ORDER BY`* may contain comments between the two words (`ORDER /* by id */ BY id`), like anywhere else in the statement.
 * *Integer literals* can be written in decimal or hexadecimal (`0xFF`, or `0xFFL` for a long). A hexadecimal value above `2147483647` is a long, it is not read as a negative number.
 * *<<sql-select-unwind,`UNWIND`>>* Designates the field on which to unwind the collection.
-* *`SKIP`* Defines the number of records you want to skip from the start of the result-set. You may find this useful in <<sql-pagination,Pagination>>, when using it in conjunction with `LIMIT`.
+* *`SKIP`* Defines the number of records you want to skip from the start of the result-set. You may find this useful in <<sql-pagination,Pagination>>, when using it in conjunction with `LIMIT`. A negative value (a literal, a parameter or an expression) raises a `CommandExecutionException` (`Cannot execute a query with a negative SKIP`) _(since v26.12.1; before, it was run as `SKIP 0`)_. `LIMIT -1` still means no limit.
 * *`LIMIT`* Defines the maximum number of records in the result-set. You may find this useful in <<sql-pagination,Pagination>>, when using it in conjunction with `SKIP`.
 * *`TIMEOUT`* Defines the maximum time in milliseconds for the query. By default, queries have no timeouts. If you don't specify a
  timeout strategy, it defaults to `EXCEPTION`. These are the available timeout strategies:
@@ -279,7 +297,7 @@ The `LET` block allows you to assign a context variable to the result of a sub-q
 [source,sql]
 ----
 ArcadeDB> SELECT FROM Document LET $temp = ( SELECT @rid, $depth FROM (TRAVERSE
-          V.OUT, E.IN FROM $parent.current ) WHERE @type = 'Concept' AND
+          V.OUT, E.IN FROM $parent.$current ) WHERE @type = 'Concept' AND
           ( id = 'first concept' OR id = 'second concept' )) WHERE $temp.SIZE() > 0
 ----
 
@@ -326,3 +344,5 @@ ArcadeDB> SELECT name, OUT("Friend").name AS friendName FROM Person UNWIND frien
 ----
 
 `UNWIND` works the same way on the array types (`SHORT[]`, `INTEGER[]`, `LONG[]`, `FLOAT[]`, `DOUBLE[]`), giving one record per element. A `BINARY` property is left untouched: it is an opaque blob, not a sequence of values, so it is never split into one record per byte.
+
+Since v26.12.1, `UNWIND` produces its records as they are read, instead of building every record of a collection before returning the first one. `SELECT id, l FROM T UNWIND l LIMIT 1` over a record holding a list of two million elements therefore returns at once, without creating a record per element. The records returned and their order are the same, with one or several fields (`UNWIND a, b`).

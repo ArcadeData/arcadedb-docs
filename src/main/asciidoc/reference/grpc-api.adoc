@@ -19,9 +19,8 @@ Enable it by adding the plugin to the `arcadedb.server.plugins` setting, then st
 
 The format is `<pluginName>:<pluginFullClass>` (comma-separated when registering several plugins). Once enabled, the server listens on port `50051` by default. Confirm it started by looking for a `gRPC server started` line in the server log, or with `grpcurl -plaintext localhost:50051 list`.
 
-Host, port, TLS, message size and the other gRPC options are the `+arcadedb.grpc.*+` settings - see <<grpc-settings,gRPC settings>> for the full list. Since v26.10.2 every one of them is a registered server setting, read like `arcadedb.server.plugins` from the server configuration file, from environment variables and from JVM system properties (`+-Darcadedb.grpc.*+`). In v26.10.1 and earlier only `arcadedb.grpc.port` was; the others were read as JVM system properties only, so a `grpc.tls.enabled` written in the configuration file was ignored.
-_(Since v26.10.2.)_ `arcadedb.grpc.host` binds the standard gRPC server to every local address the name resolves to (in v26.10.1 and earlier
-it was read but never applied, so the server listened on every interface); the xDS server (`grpc.mode` `xds` or
+Host, port, TLS, message size and the other gRPC options are the `+arcadedb.grpc.*+` settings - see <<grpc-settings,gRPC settings>> for the full list. Since v26.10.2 every one of them is a registered server setting, read like `arcadedb.server.plugins` from the server configuration file, from environment variables and from JVM system properties (`+-Darcadedb.grpc.*+`).
+_(Since v26.10.2.)_ `arcadedb.grpc.host` binds the standard gRPC server to every local address the name resolves to; the xDS server (`grpc.mode` `xds` or
 `both`) has no host setting and still listens on every interface.
 
 [[grpc-services]]
@@ -50,14 +49,27 @@ The main service for database operations: querying, record CRUD, bulk inserts, t
 | `CommitTransaction` | `CommitTransactionRequest` | `CommitTransactionResponse` | Commit the current transaction
 | `RollbackTransaction` | `RollbackTransactionRequest` | `RollbackTransactionResponse` | Roll back the current transaction
 | `GraphBatchLoad` | stream `GraphBatchChunk` | `GraphBatchResult` | Client-streaming bulk load of vertices and edges (see below)
-| `VectorSearch` | `VectorSearchRequest` | `VectorSearchResponse` | _Since 26.10.1._ k-nearest-neighbor search over a dense or sparse vector index
-| `HybridSearch` | `HybridSearchRequest` | `HybridSearchResponse` | _Since 26.10.1._ Fused vector, full-text, and graph-expansion search
-| `FullTextSearch` | `FullTextSearchRequest` | `FullTextSearchResponse` | _Since 26.10.1._ Lucene-syntax search over a `FULL_TEXT` index
-| `TimeSeriesWrite` | `TimeSeriesWriteRequest` | `TimeSeriesWriteSummary` | _Since 26.10.1._ Write a batch of time-series points
-| `TimeSeriesWriteStream` | stream `TimeSeriesWriteChunk` | `TimeSeriesWriteSummary` | _Since 26.10.1._ Client-streaming time-series ingest
-| `TimeSeriesQuery` | `TimeSeriesQueryRequest` | stream `TimeSeriesQueryResult` | _Since 26.10.1._ Range query, raw or aggregated into buckets, streamed back
-| `TimeSeriesLatest` | `TimeSeriesLatestRequest` | `TimeSeriesLatestResponse` | _Since 26.10.1._ Latest sample of a time-series type, optionally filtered by tags
+| `VectorSearch` | `VectorSearchRequest` | `VectorSearchResponse` | k-nearest-neighbor search over a dense or sparse vector index
+| `HybridSearch` | `HybridSearchRequest` | `HybridSearchResponse` | Fused vector, full-text, and graph-expansion search
+| `FullTextSearch` | `FullTextSearchRequest` | `FullTextSearchResponse` | Lucene-syntax search over a `FULL_TEXT` index
+| `TimeSeriesWrite` | `TimeSeriesWriteRequest` | `TimeSeriesWriteSummary` | Write a batch of time-series points
+| `TimeSeriesWriteStream` | stream `TimeSeriesWriteChunk` | `TimeSeriesWriteSummary` | Client-streaming time-series ingest
+| `TimeSeriesQuery` | `TimeSeriesQueryRequest` | stream `TimeSeriesQueryResult` | Range query, raw or aggregated into buckets, streamed back
+| `TimeSeriesLatest` | `TimeSeriesLatestRequest` | `TimeSeriesLatestResponse` | Latest sample of a time-series type, optionally filtered by tags
 |===
+
+The RPCs that accept an optional `transaction` (`ExecuteQuery`, `ExecuteCommand`, `CreateRecord`, `LookupByRid`, `StreamQuery` and the
+others) run inside a transaction only when its `transaction_id` names a live one, begun with `BeginTransaction`. A `transaction` with a
+blank `transaction_id`, for example one that carries only the `database`, names no transaction: the call runs as if it carried no
+`transaction` at all. A non-blank id the server does not know, because it never existed or the idle reaper rolled the transaction back,
+is refused with `FAILED_PRECONDITION` and the text `Unknown or expired transaction id`. _(Since v26.12.1.)_ Before, `ExecuteQuery` alone
+refused a blank `transaction_id` with that text and an empty id, while every other RPC ran the call.
+
+A SQL `BEGIN` or an openCypher `START TRANSACTION` sent as a command inside a client transaction does not open a second transaction: the
+statements after it keep running in the client transaction and see what it wrote before, and `CommitTransaction` publishes all the client
+wrote, or nothing, as over HTTP. A `sqlscript` that begins and ends its own block with `COMMIT` works as before. _(Since v26.12.1.)_
+Before, `CommitTransaction` committed only the transaction the `BEGIN` opened and answered `committed = true`, and the writes made before
+the `BEGIN` were lost.
 
 A record that a `BeforeRecordCreateListener` or a `BeforeRecordUpdateListener` vetoed was refused on purpose, and the replies say so
 instead of reporting it as written. The bulk inserts (`BulkInsert`, `InsertStream`, `InsertBidirectional`) count it as `ignored`, and a
@@ -74,9 +86,18 @@ of a vetoed edge failed with `INTERNAL` carrying the text of a `NullPointerExcep
 `GraphBatchLoad` streams `GraphBatchChunk` messages, each carrying `GraphBatchRecord` entries of kind `VERTEX` or
 `EDGE`. The first chunk must name the `database` and carry the `GraphBatchOptions` (batch size, light edges, WAL,
 commit frequency, `vertex_batch_size`, commit retries, and `return_id_mapping`); options on later chunks are ignored.
+A `vertex_batch_size` above 1000000 is lowered to it, and so is a `batch_size` above 5000000 _(since v26.12.1)_; the
+server logs a warning. The edge buffers grow as edges arrive, up to `batch_size`.
 Vertices declare a `temp_id`, and edges reference their endpoints by `temp_id` or by an existing RID (`#bucket:pos`)
-in `from_ref` / `to_ref`. All `VERTEX` records must precede every `EDGE` record across the whole stream: interleaving
-is an error. On a replicated cluster the load must run on the leader; a follower refuses it.
+in `from_ref` / `to_ref`. An endpoint given as a RID must be an existing vertex: a RID that does not exist, or that
+names a document or an edge, fails the load with `INVALID_ARGUMENT` naming the RID when the record is read (since
+26.12.1; before, it failed only at the end of the load with `NOT_FOUND` or `INTERNAL`). A `temp_id` names one vertex:
+a `VERTEX` record that declares a `temp_id` an earlier vertex record of the same load already declared fails the load
+with `INVALID_ARGUMENT` naming the `temp_id`, as the HTTP <<http-batch,batch endpoint>> does (since 26.12.1; before,
+the later vertex silently took the `temp_id` over and the edges naming it attached to it only). Vertices without a
+`temp_id` are not declarations, so any number of them is accepted. All `VERTEX` records must
+precede every `EDGE` record across the whole stream: interleaving is an error. On a replicated cluster the load must
+run on the leader; a follower refuses it.
 
 `GraphBatchResult` reports `vertices_created`, `edges_created`, `elapsed_ms` and, depending on `return_id_mapping`,
 the `temp_id` to RID map in `id_mapping` (when the map is not returned, `id_mapping_omitted` is set and
@@ -84,10 +105,14 @@ the `temp_id` to RID map in `id_mapping` (when the map is not returned, `id_mapp
 already durable at the point of failure travel in the `arcadedb-graph-batch-result-bin` trailer of the failed call,
 with `partial_commit` set.
 
+The load runs as the user the call is authenticated as when its first chunk arrives, with the permissions that the
+user's <<groups,groups>> grant on each type. If that user is deleted while the stream is open, the load ends with
+`UNAUTHENTICATED`.
+
 [[grpc-search]]
 ====== Vector, hybrid, and full-text search
 
-_Since 26.10.1._ These three unary RPCs run the same server-side implementation as the HTTP `/api/v1/vector/*`
+These three unary RPCs run the same server-side implementation as the HTTP `/api/v1/vector/*`
 routes and the MCP search tools, so a request that is legal on one protocol is legal on all of them and is rejected
 with the same message. Every hit is a `SearchHit` with `rid`, `record`, and either `distance` (dense index, lower is
 better) or `score` (sparse, full-text, or fused, higher is better); the response's `scoring` field says which.
@@ -121,7 +146,7 @@ transaction reads, including its uncommitted changes. A transaction id the serve
 [[grpc-timeseries]]
 ====== Time series
 
-_Since 26.10.1._ The time-series RPCs read and write `TIMESERIES` types (see <<timeseries,Time series>>).
+The time-series RPCs read and write `TIMESERIES` types (see <<timeseries,Time series>>).
 
 * *`TimeSeriesWrite` / `TimeSeriesWriteStream`*: each `TimeSeriesPoint` carries `type` (the measurement, defaulting to
 the request or chunk `type`), `timestamp`, and `tags` / `fields` maps of `GrpcValue`. `precision` defaults to
@@ -129,13 +154,19 @@ the request or chunk `type`), `timestamp`, and `tags` / `fields` maps of `GrpcVa
 variant needs `database` on the first chunk only and applies back-pressure, pulling one chunk at a time. A write is
 not atomic: each measurement's batch commits as it is appended. `TimeSeriesWriteSummary` reports `received`,
 `written`, and `dropped` (`written + dropped == received`), and lists dropped points' types under `unknown_types`,
-`non_time_series_types`, or `unavailable_types`. _(Since v26.10.2.)_ `undeclared_keys` (field 8) lists, as
-`<measurement>.<key> (tag|field)`, the tag or field keys a measurement's `TIMESERIES` type does not declare in that role:
-the points carrying them are dropped unless the database sets `arcadedb.timeSeriesUndeclaredKeys=ignore`.
+`non_time_series_types`, or `unavailable_types`. _(Since v26.12.1.)_ Each of these three lists names at most 100 types,
+over all the chunks of a `TimeSeriesWriteStream`, and a type name longer than 256 characters is cut and ends with `...`.
+_(Since v26.10.2.)_ `undeclared_keys` (field 8) lists, as `<measurement>.<key> (tag|field)`, the tag or field keys a
+measurement's `TIMESERIES` type does not declare in that role: the points carrying them are dropped unless the database
+sets `arcadedb.timeSeriesUndeclaredKeys=ignore`. _(Since v26.12.1.)_ A key longer than 256 characters is cut there and
+ends with `...`.
 `unreadable_values` (field 9) lists, as `<measurement>.<column> (tag|field): <reason>`, values a column cannot store.
 Both lists are capped at 100 entries, while `dropped` still counts every point. The HTTP line-protocol endpoint reports
 the same lists as `undeclaredKeys` and `unreadableValues` in its `400` partial-write body, described by the
 `TimeSeriesWriteError` schema of the <<http-openapi,OpenAPI definition>>.
+A `TimeSeriesWriteStream` runs as the user the call is authenticated as when its first chunk arrives, with the
+permissions that the user's <<groups,groups>> grant on each type. If that user is deleted while the stream is open, the
+next chunk ends the stream with `UNAUTHENTICATED`, and what earlier chunks appended stays.
 * *`TimeSeriesQuery`*: `type`, inclusive `from_timestamp` / `to_timestamp` (unset means unbounded), `fields`
 projection (an unknown name is refused with `INVALID_ARGUMENT`), `tags` (`TimeSeriesTagFilter`, a conjunction of
 equality predicates on TAG columns; a non-TAG name is refused with `INVALID_ARGUMENT`), `limit`, `batch_size`
@@ -162,6 +193,11 @@ and `Ready`, which are unauthenticated like `GET /api/v1/health` and `GET /api/v
 `ListDatabases`, `ExistsDatabase`, and `GetDatabaseInfo` need any valid account; `GetProgress` needs an account
 granted the named database; every other RPC requires the `root` user and otherwise fails with `PERMISSION_DENIED`.
 
+*Request size.* _(Since v26.12.1.)_ A request of the admin service, like one of the standard gRPC health-checking service
+and of the reflection service, may be at most 1 MB once decoded, whatever the compression on the wire. A larger request
+is answered `RESOURCE_EXHAUSTED` before the method runs. The limit is fixed and does not depend on
+`arcadedb.grpc.maxMessageSize` (100 MB by default), which applies to the data-plane service `ArcadeDbService`.
+
 *Leader routing.* On a replicated cluster, `CreateDatabase`, `DropDatabase`, `CreateUser`, `UpdateUser`,
 `DeleteUser`, `SaveGroup`, `DeleteGroup`, `CreateApiToken`, `DeleteApiToken`, `RestoreBackup`, `RestoreDatabase`,
 and `ImportDatabase` are refused on a follower with `FAILED_PRECONDITION` and the leader's address in the
@@ -183,11 +219,11 @@ report a write a follower refused differently: the refused row or commit comes b
 | `ExistsDatabase` | `ExistsDatabaseRequest` | `ExistsDatabaseResponse` | Check if a database exists
 | `CreateDatabase` | `CreateDatabaseRequest` | `CreateDatabaseResponse` | Create a new database (see below)
 | `DropDatabase` | `DropDatabaseRequest` | `DropDatabaseResponse` | Drop an existing database (see below)
-| `OpenDatabase` | `OpenDatabaseRequest` | `OpenDatabaseResponse` | _Since 26.10.1._ Open the named database
-| `CloseDatabase` | `CloseDatabaseRequest` | `CloseDatabaseResponse` | _Since 26.10.1._ Close the named database's open instance; the files stay, and a later request reopens it
-| `AlignDatabase` | `AlignDatabaseRequest` | `AlignDatabaseResponse` | _Since 26.10.1._ Run `ALIGN DATABASE` on the named database
+| `OpenDatabase` | `OpenDatabaseRequest` | `OpenDatabaseResponse` | Open the named database
+| `CloseDatabase` | `CloseDatabaseRequest` | `CloseDatabaseResponse` | Close the named database's open instance; the files stay, and a later request reopens it
+| `AlignDatabase` | `AlignDatabaseRequest` | `AlignDatabaseResponse` | Run `ALIGN DATABASE` on the named database
 | `GetDatabaseInfo` | `GetDatabaseInfoRequest` | `GetDatabaseInfoResponse` | Schema, types, and database statistics
-| `GetProgress` | `GetProgressRequest` | `GetProgressResponse` | _Since 26.10.1._ Long-running operations (CHECK DATABASE, REBUILD INDEX, backup, import, ...) running on the database, as `GET /api/v1/progress/{database}`. Empty when nothing runs
+| `GetProgress` | `GetProgressRequest` | `GetProgressResponse` | Long-running operations (CHECK DATABASE, REBUILD INDEX, backup, import, ...) running on the database, as `GET /api/v1/progress/{database}`. Empty when nothing runs
 |===
 
 `GetDatabaseInfoResponse.records` is the sum of the record counts of the database's types, read from the bucket counters
@@ -224,16 +260,16 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 |===
 | RPC | Request | Response | Description
 
-| `CreateUser` | `CreateUserRequest` | `CreateUserResponse` | Create a new user. A name already taken is `ALREADY_EXISTS` _(since 26.10.2; in 26.10.1 and earlier `PERMISSION_DENIED`, the status of an authorization refusal)_
-| `UpdateUser` | `UpdateUserRequest` | `UpdateUserResponse` | _Since 26.10.1._ Update a user's `password` and/or `databases` grants. Each field is optional and an absent one is left untouched; a present but empty `databases` clears the grants
-| `DeleteUser` | `DeleteUserRequest` | `DeleteUserResponse` | Delete a user
-| `ListUsers` | `ListUsersRequest` | `ListUsersResponse` | _Since 26.10.1._ List users with their per-database groups. Password hashes are never included
-| `ListGroups` | `ListGroupsRequest` | `ListGroupsResponse` | _Since 26.10.1._ The whole group document, as JSON in `groups_json`
-| `SaveGroup` | `SaveGroupRequest` | `SaveGroupResponse` | _Since 26.10.1._ Create or replace one group of a database (`*` for all) from `group_json`
-| `DeleteGroup` | `DeleteGroupRequest` | `DeleteGroupResponse` | _Since 26.10.1._ Delete one group of a database
-| `ListApiTokens` | `ListApiTokensRequest` | `ListApiTokensResponse` | _Since 26.10.1._ List API tokens as `ApiTokenInfo` (hash, last four characters, expiry, `expired` flag), never the token itself
-| `CreateApiToken` | `CreateApiTokenRequest` | `CreateApiTokenResponse` | _Since 26.10.1._ Mint an API token. The plaintext `token` is returned once only. Refused with `FAILED_PRECONDITION` unless the channel uses TLS or the client is on loopback; a duplicate name is `ALREADY_EXISTS`
-| `DeleteApiToken` | `DeleteApiTokenRequest` | `DeleteApiTokenResponse` | _Since 26.10.1._ Revoke a token by its `token_hash` (the plaintext token is not accepted)
+| `CreateUser` | `CreateUserRequest` | `CreateUserResponse` | Create a new user. A name already taken is `ALREADY_EXISTS` _(since 26.10.2)_
+| `UpdateUser` | `UpdateUserRequest` | `UpdateUserResponse` | Update a user's `password` and/or `databases` grants. Each field is optional and an absent one is left untouched; a present but empty `databases` clears the grants
+| `DeleteUser` | `DeleteUserRequest` | `DeleteUserResponse` | Delete a user. The `root` user cannot be deleted: `INVALID_ARGUMENT` with `Cannot delete the root user` _(since 26.12.1)_
+| `ListUsers` | `ListUsersRequest` | `ListUsersResponse` | List users with their per-database groups. Password hashes are never included
+| `ListGroups` | `ListGroupsRequest` | `ListGroupsResponse` | The whole group document, as JSON in `groups_json`
+| `SaveGroup` | `SaveGroupRequest` | `SaveGroupResponse` | Create or replace one group of a database (`*` for all) from `group_json`
+| `DeleteGroup` | `DeleteGroupRequest` | `DeleteGroupResponse` | Delete one group of a database
+| `ListApiTokens` | `ListApiTokensRequest` | `ListApiTokensResponse` | List API tokens as `ApiTokenInfo` (hash, last four characters, expiry, `expired` flag), never the token itself
+| `CreateApiToken` | `CreateApiTokenRequest` | `CreateApiTokenResponse` | Mint an API token. The plaintext `token` is returned once only. Refused with `FAILED_PRECONDITION` unless the channel uses TLS or the client is on loopback; a duplicate name is `ALREADY_EXISTS`
+| `DeleteApiToken` | `DeleteApiTokenRequest` | `DeleteApiTokenResponse` | Revoke a token by its `token_hash` (the plaintext token is not accepted)
 |===
 
 *Settings*
@@ -242,8 +278,8 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 |===
 | RPC | Request | Response | Description
 
-| `SetServerSetting` | `SetServerSettingRequest` | `SetServerSettingResponse` | _Since 26.10.1._ Set a server setting. `key` and `value` are separate fields, so a value with spaces needs no quoting
-| `SetDatabaseSetting` | `SetDatabaseSettingRequest` | `SetDatabaseSettingResponse` | _Since 26.10.1._ Set a setting of one database
+| `SetServerSetting` | `SetServerSettingRequest` | `SetServerSettingResponse` | Set a server setting. `key` and `value` are separate fields, so a value with spaces needs no quoting
+| `SetDatabaseSetting` | `SetDatabaseSettingRequest` | `SetDatabaseSettingResponse` | Set a setting of one database
 |===
 
 *Backup, restore, and import*
@@ -252,14 +288,14 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 |===
 | RPC | Request | Response | Description
 
-| `GetBackupConfig` | `GetBackupConfigRequest` | `GetBackupConfigResponse` | _Since 26.10.1._ Auto-backup configuration as JSON, and whether the auto-backup plugin is running
-| `SetBackupConfig` | `SetBackupConfigRequest` | `SetBackupConfigResponse` | _Since 26.10.1._ Save the auto-backup configuration from `config_json`
-| `ListBackups` | `ListBackupsRequest` | `ListBackupsResponse` | _Since 26.10.1._ Backup archives of a database, with retention totals
-| `TriggerBackup` | `TriggerBackupRequest` | `TriggerBackupResponse` | _Since 26.10.1._ Back up a database now; returns the archive path
-| `DeleteBackup` | `DeleteBackupRequest` | `DeleteBackupResponse` | _Since 26.10.1._ Delete one archive by plain file name (path separators and traversal are refused)
-| `RestoreBackup` | `RestoreBackupRequest` | stream `RestoreProgress` | _Since 26.10.1._ Restore a database's backup archive into `target_database`; `overwrite` replaces an existing target only after the restore succeeded
-| `RestoreDatabase` | `RestoreDatabaseRequest` | stream `RestoreProgress` | _Since 26.10.1._ Create a new database from an archive at a `url`
-| `ImportDatabase` | `ImportDatabaseRequest` | stream `ImportProgress` | _Since 26.10.1._ Create a new database and import the source at a `url` into it; progress carries importer lines and `parsed` / `vertices` / `edges` counters. A name already taken is `ALREADY_EXISTS` _(since 26.10.2; in 26.10.1 and earlier `INVALID_ARGUMENT`)_
+| `GetBackupConfig` | `GetBackupConfigRequest` | `GetBackupConfigResponse` | Auto-backup configuration as JSON, and whether the auto-backup plugin is running
+| `SetBackupConfig` | `SetBackupConfigRequest` | `SetBackupConfigResponse` | Save the auto-backup configuration from `config_json`
+| `ListBackups` | `ListBackupsRequest` | `ListBackupsResponse` | Backup archives of a database, with retention totals
+| `TriggerBackup` | `TriggerBackupRequest` | `TriggerBackupResponse` | Back up a database now; returns the archive path
+| `DeleteBackup` | `DeleteBackupRequest` | `DeleteBackupResponse` | Delete one archive by plain file name (path separators and traversal are refused)
+| `RestoreBackup` | `RestoreBackupRequest` | stream `RestoreProgress` | Restore a database's backup archive into `target_database`; `overwrite` replaces an existing target only after the restore succeeded
+| `RestoreDatabase` | `RestoreDatabaseRequest` | stream `RestoreProgress` | Create a new database from an archive at a `url`
+| `ImportDatabase` | `ImportDatabaseRequest` | stream `ImportProgress` | Create a new database and import the source at a `url` into it; progress carries importer lines and `parsed` / `vertices` / `edges` counters. A name already taken is `ALREADY_EXISTS` _(since 26.10.2)_
 |===
 
 The three restore and import RPCs are server-streaming: they send progress messages while the operation runs, then
@@ -274,12 +310,12 @@ hosts are accepted. See also <<backup,Backup>>.
 |===
 | RPC | Request | Response | Description
 
-| `ProfilerStart` | `ProfilerStartRequest` | `ProfilerStateResponse` | _Since 26.10.1._ Start recording. `timeout_seconds` of 0 or less applies the server default; the effective timeout is returned
-| `ProfilerStop` | `ProfilerStopRequest` | `ProfilerDocumentResponse` | _Since 26.10.1._ Stop recording and return the run as JSON
-| `ProfilerReset` | `ProfilerResetRequest` | `ProfilerStateResponse` | _Since 26.10.1._ Reset the profiler
-| `ProfilerResults` | `ProfilerResultsRequest` | `ProfilerDocumentResponse` | _Since 26.10.1._ Current profiler results as JSON, without stopping
-| `ProfilerList` | `ProfilerListRequest` | `ProfilerListResponse` | _Since 26.10.1._ Saved profiler runs on disk, newest first
-| `ProfilerLoad` | `ProfilerLoadRequest` | `ProfilerDocumentResponse` | _Since 26.10.1._ Load a saved run by file name
+| `ProfilerStart` | `ProfilerStartRequest` | `ProfilerStateResponse` | Start recording. `timeout_seconds` of 0 or less applies the server default; the effective timeout is returned
+| `ProfilerStop` | `ProfilerStopRequest` | `ProfilerDocumentResponse` | Stop recording and return the run as JSON
+| `ProfilerReset` | `ProfilerResetRequest` | `ProfilerStateResponse` | Reset the profiler
+| `ProfilerResults` | `ProfilerResultsRequest` | `ProfilerDocumentResponse` | Current profiler results as JSON, without stopping
+| `ProfilerList` | `ProfilerListRequest` | `ProfilerListResponse` | Saved profiler runs on disk, newest first
+| `ProfilerLoad` | `ProfilerLoadRequest` | `ProfilerDocumentResponse` | Load a saved run by file name
 |===
 
 *Server lifecycle and cluster*
@@ -288,13 +324,13 @@ hosts are accepted. See also <<backup,Backup>>.
 |===
 | RPC | Request | Response | Description
 
-| `GetServerEvents` | `GetServerEventsRequest` | `GetServerEventsResponse` | _Since 26.10.1._ Server events as a JSON array, from the current event file or a named one, plus the list of event files
-| `Shutdown` | `ShutdownRequest` | `ShutdownResponse` | _Since 26.10.1._ Shut down this server (empty `server_name`) or the named HA peer. The local shutdown is scheduled asynchronously, so the response arrives first
-| `DisconnectCluster` | `DisconnectClusterRequest` | `DisconnectClusterResponse` | _Since 26.10.1._ Disconnect this server from the cluster. `FAILED_PRECONDITION` when the server does not run HA
+| `GetServerEvents` | `GetServerEventsRequest` | `GetServerEventsResponse` | Server events as a JSON array, from the current event file or a named one, plus the list of event files
+| `Shutdown` | `ShutdownRequest` | `ShutdownResponse` | Shut down this server (empty `server_name`) or the named HA peer. The local shutdown is scheduled asynchronously, so the response arrives first
+| `DisconnectCluster` | `DisconnectClusterRequest` | `DisconnectClusterResponse` | Disconnect this server from the cluster. `FAILED_PRECONDITION` when the server does not run HA
 | `AcceptDivergedDatabase` | `AcceptDivergedDatabaseRequest` | `AcceptDivergedDatabaseResponse` | _Since 26.10.2._ Root only. Lifts the quarantine, and its read floor, standing on `database` of a node that is the only voter of its cluster (or whose every voter holds the same database quarantined), accepting the local copy as it is without a resync. The response carries `local_server`, `applied_index`, `divergence_cause` and `read_floor`. `NOT_FOUND` when nothing stands on the database, `FAILED_PRECONDITION` when the node has peers it can resync from or runs without HA, `INVALID_ARGUMENT` on a malformed name. The RPC twin of `POST /api/v1/cluster/accept-diverged/{database}`, see <<ha-accept-diverged,Lifting a quarantine without a resync>>
 | `AcceptStaleSnapshot` | `AcceptStaleSnapshotRequest` | `AcceptStaleSnapshotResponse` | _Since 26.10.2._ Root only. Lifts the node-wide stale-snapshot read floor of a node that is the only voter of its cluster, accepting its databases as they are without a resync. The response carries `local_server`, `read_floor`, `snapshot_index` and `applied_index`. `NOT_FOUND` when no floor stands, `FAILED_PRECONDITION` when the node has peers it can resync from, while a snapshot download runs, or without HA. The RPC twin of `POST /api/v1/cluster/accept-stale-snapshot`, see <<ha-accept-stale-snapshot,Lifting the stale-snapshot read floor>>
-| `ConnectCluster` | `ConnectClusterRequest` | `ConnectClusterResponse` | _Since 26.10.1._ Join the server at `server_address` (an `arcadedb.ha.serverList` entry) to the cluster. `FAILED_PRECONDITION` when HA is not running or cannot change membership at runtime; empty address is `INVALID_ARGUMENT`
-| `ListSessions` | `ListSessionsRequest` | `ListSessionsResponse` | _Since 26.10.1._ Open HTTP authentication sessions, including their bearer tokens. Enable TLS before calling it across an untrusted network
+| `ConnectCluster` | `ConnectClusterRequest` | `ConnectClusterResponse` | Join the server at `server_address` (an `arcadedb.ha.serverList` entry) to the cluster. `FAILED_PRECONDITION` when HA is not running or cannot change membership at runtime; empty address is `INVALID_ARGUMENT`
+| `ListSessions` | `ListSessionsRequest` | `ListSessionsResponse` | Open HTTP authentication sessions, including their bearer tokens. Enable TLS before calling it across an untrusted network
 |===
 
 *Health probes*
@@ -303,8 +339,8 @@ hosts are accepted. See also <<backup,Backup>>.
 |===
 | RPC | Request | Response | Description
 
-| `Health` | `HealthRequest` | `HealthResponse` | _Since 26.10.1._ Unauthenticated liveness probe; `ok` is `false` only when the HA layer escalated a crash loop
-| `Ready` | `ReadyRequest` | `ReadyResponse` | _Since 26.10.1._ Unauthenticated readiness probe; a not-ready node answers `ready = false` with a `reason` rather than an error status
+| `Health` | `HealthRequest` | `HealthResponse` | Unauthenticated liveness probe; `ok` is `false` only when the HA layer escalated a crash loop
+| `Ready` | `ReadyRequest` | `ReadyResponse` | Unauthenticated readiness probe; a not-ready node answers `ready = false` with a `reason` rather than an error status
 |===
 
 *Error statuses*
@@ -319,6 +355,18 @@ for a generic argument, authentication or retry failure raised underneath anothe
 but its text is concealed in production mode, because it may come from a library and carry internal details. A
 statement stopped on request is `CANCELLED`, as on the data-plane RPCs (see <<grpc-cancellation,Cancellation>>).
 Only an unexpected server fault is `INTERNAL`, and in production mode its description is concealed.
+
+_(Since v26.12.1)_ A refusal that none of the cases above names is answered by its engine category, as `ExecuteCommand`
+answers it: a duplicated key or a taken name `ALREADY_EXISTS`, a missing schema object or record `NOT_FOUND`, a refused
+value, a parse error or an unknown function `INVALID_ARGUMENT`, an arithmetic error `OUT_OF_RANGE`, a timeout
+`DEADLINE_EXCEEDED` and a conflict the caller can retry `ABORTED`. The `arcadedb-exception-class` trailer names the engine's
+exception, so the Java client rebuilds a `DuplicatedKeyException`, `SchemaException`, `ValidationException` or
+`TimeoutException`. The description is `<operation>: <message>`, concealed in production mode. This is what `ImportDatabase`
+and the restore RPCs answer when the data being loaded is refused, for example by a duplicated key. Before, all of these
+answered `INTERNAL`, were logged as server faults and lost their sentence in production mode. An `EquivalentIndexException`
+answers `ALREADY_EXISTS`, no longer `INVALID_ARGUMENT`. Two answers differ from the data plane on purpose: refused credentials
+are `UNAUTHENTICATED`, not `PERMISSION_DENIED`, and a retryable failure such as a Raft entry that could not be committed is
+`UNAVAILABLE`, not `ABORTED`.
 
 On the data-plane RPCs, the `arcadedb-exception-class` trailer names the exception that decided the status rather
 than the one wrapped around it, so the Java client rebuilds the engine's own type: a `SchemaException` for a missing
@@ -362,15 +410,38 @@ what the load already wrote depends on its transaction mode:
 * `GraphBatchLoad` commits incrementally: what is already durable is reported in the `arcadedb-graph-batch-result-bin`
 trailer with `partial_commit` set. `TimeSeriesWriteStream` stops appending; batches already appended stay.
 
-In v26.10.1 and earlier the client-streaming loads were not listed and could not be terminated.
-
 A client that cancels a call, or whose deadline expires, or whose connection drops, terminates the server-side work
 too: the server stops it at its next check instead of running it to the end for an answer nobody reads.
+A `StreamQuery` or `TimeSeriesQuery` that the client cancels, for example because it stopped reading once it had
+enough rows, stops at once and gives back its worker thread, its result set and its slot of the query admission gate
+(`arcadedb.queryMaxConcurrent`). Before 26.12.1 it kept them until `server.grpcStreamWriteTimeoutMs` expired.
 
 A terminated call ends with status `CANCELLED` and the trailer `arcadedb-exception-class` set to
 `com.arcadedb.exception.QueryTerminatedException`; the gRPC Java client raises that exception, which it does not retry.
 A statement terminated inside a client-managed transaction (`BeginTransaction`) ends that transaction: it is rolled
 back, and a later `CommitTransaction` answers `committed = false`.
+
+[[grpc-stream-admission]]
+==== Streams and the query slot
+
+_(Since v26.12.1.)_ A `StreamQuery` or `TimeSeriesQuery` produces its answer batch by batch, at the pace its client reads
+it. It holds a slot of the <<query-admission-gate,query admission gate>> (`arcadedb.queryMaxConcurrent`) while it works,
+and none while it waits for its client to be ready for the next message, as a BOLT `PULL` does between two batches. A
+stream that waits for its client therefore no longer counts toward `arcadedb.queryMaxConcurrent`.
+
+* A client that reads as fast as the server writes is never waited for, and the stream keeps its slot.
+* A stream that still has rows to read from the engine takes a slot again, in the queue like any other request, once the
+client reads on and before it produces the next batch. It waits at most `arcadedb.queryQueueTimeout`.
+* A stream whose rows are all in hand takes no slot again after the wait: a `StreamQuery` with `MATERIALIZE_ALL`, an
+aggregated `TimeSeriesQuery`, and a raw `TimeSeriesQuery` with a `limit`.
+* A stream that finds no slot for its next batch, because it waited longer than `arcadedb.queryQueueTimeout` or found
+`arcadedb.queryQueueMaxSize` requests already waiting, ends with status `ABORTED`, as any other refused request does. The
+batches already sent were delivered, so a client that needs the whole answer runs the stream again.
+* A stream that runs inside a client-managed transaction (`BeginTransaction`), while other calls of the same transaction
+wait behind it, takes a slot again only if one is free at that moment, and ends with `ABORTED` otherwise.
+* A client that cancels the call, or a statement terminated while the stream waits for a slot, ends the wait at once.
+
+The slot is given back for good when the stream ends, whichever way.
 
 [[grpc-metrics]]
 ==== Metrics
@@ -442,7 +513,23 @@ tag still reads the plain string or timestamp.
 
 Text tagged with one of these types that cannot be parsed is returned as a plain string.
 
+_(Since v26.12.1)_ A date, time or datetime returned by an openCypher query - a `date()`, `localdatetime()`, `datetime()`,
+`localtime()` or `time()` result, or a stored `DATE` or `DATETIME` read as `n.prop` - is carried as the same kind and
+`logical_type` as the same value from SQL, also inside a list or a map: a Cypher date or local datetime is a
+`timestamp_value` tagged `date` or `datetime`, a zoned datetime, a time and a local time are a tagged `string_value`.
+Before, they were sent as an untagged `string_value` (issue #11955).
+
+_(Since v26.12.1)_ A `timestamp_value` tagged `date` that a client sends - as a query parameter, as a value of `CreateRecord` or
+`UpdateRecord`, or inside a list or a map - is read as a calendar date, the whole UTC day it names, as a Bolt `Date` is. So
+`MATCH (n) WHERE n.da = $p` matches a `DATE` property, and a property the type does not declare is stored as a `DATE`.
+A `timestamp_value` tagged `datetime`, or with no tag, is still an instant, with its nanoseconds. Before, a date was read as a
+datetime: the openCypher equality matched no row, the property was stored as a `DATETIME`, and `RETURN $p` came back tagged
+`datetime` (issue #11956).
+
 `GrpcRecord` wraps a record with its RID, type name, and a map of property name to `GrpcValue`.
+A property stored with a `null` value is in the map, with a `GrpcValue` that has no value set, so a client reads it back
+as `null` _(since v26.12.1)_. Earlier versions left it out of the map, so a record read with `LookupByRid` or a streamed
+query did not list the property at all (issue #12197).
 
 ===== Enums
 
@@ -450,7 +537,7 @@ Text tagged with one of these types that cannot be parsed is returned as a plain
 |===
 | Enum | Values
 
-| `RetrievalMode` | `CURSOR` (streaming), `MATERIALIZE_ALL` (all at once), `PAGED` (paginated)
+| `RetrievalMode` | `CURSOR` (streaming), `MATERIALIZE_ALL` (all at once), `PAGED` (same as `CURSOR`)
 | `ProjectionEncoding` | `PROJECTION_AS_LINK`, `PROJECTION_AS_MAP`, `PROJECTION_AS_JSON`
 | `TransactionIsolation` | `READ_UNCOMMITTED`, `READ_COMMITTED`, `REPEATABLE_READ`, `SERIALIZABLE`
 | `ConflictMode` | `CONFLICT_ERROR`, `CONFLICT_UPDATE`, `CONFLICT_IGNORE`, `CONFLICT_ABORT`
@@ -463,11 +550,11 @@ runs at is returned in `BeginTransactionResponse.effective_isolation`. `SERIALIZ
 `INVALID_ARGUMENT`, as is a value the server does not know, instead of starting the transaction at a weaker level than the
 one asked for _(since v26.11.1)_. HTTP, SQL, openCypher and PostgreSQL refuse it the same way.
 
-NOTE: `PAGED` retrieval keeps the `ORDER BY` your query specifies. When the query specifies none, rows are ordered by
-`@rid`, because cutting pages needs a stable order or a row could be skipped or repeated across pages. `PAGED` also
-reserves the parameter names `_skip` and `_limit`, and applies to SQL only: a query in another language falls back to
-`CURSOR`. If you order by a column with duplicate values, rows that tie can still move between pages, since every page
-re-runs the query; add a unique tie-break such as `ORDER BY createdAt DESC, @rid` when pages must be reproducible.
+NOTE: `PAGED` retrieval is the same as `CURSOR` _(since v26.12.1)_: the query runs once, in any language, and its rows
+are streamed in batches of `batch_size`, in the order the query returns them. Earlier versions re-ran a SQL query with
+`SKIP`/`LIMIT` for every page, so the time of a stream grew with the square of its rows. As a consequence a `PAGED`
+stream now carries the facets of a `FACETS` query on its last batch, `_skip` and `_limit` are ordinary parameter names,
+and a query with no `ORDER BY` is no longer sorted by `@rid`: add an `ORDER BY` when you need an order.
 
 [[grpc-projection-settings]]
 ===== Projected records
@@ -514,6 +601,36 @@ NOTE: Before v26.11.1 `out()`, `in()`, `outE()` and `inE()` reached a gRPC clien
 A row that cannot be applied does not fail the call: it is counted in `failed` and reported as an `InsertError`, and the
 rest of the batch still goes in.
 
+Under `PER_BATCH` a batch is `server_batch_size` rows of the stream, whatever the size of the chunks the client sends:
+a batch can span several chunks, and several batches can be committed inside one chunk. When a commit fails (a
+duplicated key under `CONFLICT_ERROR`, for one), only the open transaction is lost: the open batch under `PER_BATCH`,
+the failing row under `PER_ROW`, the whole stream under `PER_STREAM` and `PER_REQUEST`. The summary matches what is
+stored: `inserted` and `updated` count every row committed before the failure, including the rows committed inside the
+failing chunk, and the rows lost with the failed transaction, or never reached in the failing chunk, are counted in
+`failed`, so `received = inserted + updated + ignored + failed`. The acknowledgement of a failing `InsertBidirectional`
+chunk reports its rows committed before the failure as inserted, and the session goes on with the next chunk in a new
+transaction. _(Since v26.12.1.)_ Before, `PER_BATCH` never committed a batch spanning chunks, so a stream sent in
+chunks smaller than `server_batch_size` ran as one transaction and a failure rolled back every row of it, and rows
+committed inside a failing chunk were stored but not counted as inserted, so a client retrying the rows reported as not
+inserted could duplicate them (issue #12130). A client that replays a failed `InsertBidirectional` chunk whole can
+still duplicate the rows the acknowledgement reported as inserted: replay only the rest (issue #12576).
+
+An `InsertBidirectional` stream is a `Start`, the chunks, then a `Commit`, and the chunks are numbered 1, 2, 3, ... in
+`chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` is below 1, an unset one included (the proto3 default is 0), is
+refused with `INVALID_ARGUMENT`, the session is rolled back and the call ends. Before, such a chunk was taken for a replay of
+a chunk already applied: its rows were dropped, and the stream answered `received = 0` and `inserted = 0` with status OK
+(issue #14529). `InsertStream` does not check `chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` skips ahead of the
+next one due, which is the one after the last chunk the stream answered (applied or failed), is refused the same way, with
+`INVALID_ARGUMENT`, the session is rolled back and the call ends: chunk 3 sent before chunk 2 is an error, so the session never
+commits OK with a chunk missing. A chunk replayed at or below a sequence already applied is still acknowledged without being
+applied again. Before, chunk 3 was applied and moved the replay mark to 3, and chunk 2 sent next was taken for a replay of it:
+its rows were dropped while the stream answered OK (issue #15236). A stream that is half-closed without a `Commit` commits nothing,
+and its call now ends: with `FAILED_PRECONDITION` when a session was open (what the stream had not committed yet is rolled
+back), and with OK when none was. A stream that wrote into a client transaction (`Start.transaction`) neither commits nor
+rolls it back on a half-close, its owner ends it, and the status text says so. Before, the rollback happened but the call
+never ended, so a client without a deadline waited forever. The Java client numbers its chunks from 1 and sends the `Commit`
+before it half-closes, so it is not affected.
+
 [cols="1,1,3", options="header"]
 |===
 | Field | Number | Meaning
@@ -548,7 +665,7 @@ rest of the batch still goes in.
 | Field | Meaning
 
 | `success` / `message` | Whether the command succeeded, and an optional message
-| `affected_records` | Server-computed count of affected elements and numeric scalars
+| `affected_records` | Server-computed count: one per row the statement answered, except for the single `{count: N}` row of an UPDATE or DELETE without `RETURN`, which reports N. A projection of your own values (`RETURN AFTER v`, `RETURN k * 100 AS z`) is not added up. _Before 26.12.1_ every numeric column of every row that was not a record was summed
 | `execution_time_ms` | Server-side execution time
 | `records` | Optional row payload, returned when `return_rows` is set on the request
 | `stats` | A `QueryUpdateStats` message, *present only for write commands that mutated data*

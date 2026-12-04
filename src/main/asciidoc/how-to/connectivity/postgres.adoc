@@ -136,13 +136,13 @@ For this reason this plugin was created by reading the available documentation o
 NOTE: Both the "simple" query protocol and the extended query protocol (`Parse`/`Bind`/`Describe`/`Execute`/
 `Sync`, what `PreparedStatement` uses) are supported.
 
-_Since v26.10.1_, `BEGIN`, `COMMIT` and `ROLLBACK` sent through the extended query protocol are acknowledged
+`BEGIN`, `COMMIT` and `ROLLBACK` sent through the extended query protocol are acknowledged
 the way PostgreSQL acknowledges them. Previously a libpq-based client - psycopg3, asyncpg, the Apache Arrow
 ADBC PostgreSQL driver - could fail to open a transaction with `Failed to begin transaction`. In the same
 release, a statement the server rejects no longer leaves the previously prepared statement usable under the
 same name, so a client can no longer receive the earlier statement's rows in answer to one that was refused.
 
-_Since v26.10.1_, a portal (the bound statement `Execute` runs) lives only as long as the transaction it was
+A portal (the bound statement `Execute` runs) lives only as long as the transaction it was
 created in, as in PostgreSQL: in autocommit it ends at `Sync`, inside `BEGIN` it ends at `COMMIT`/`ROLLBACK`.
 Fetching a large result in chunks (JDBC `setFetchSize()`) therefore needs a transaction, which is what the
 PostgreSQL JDBC driver already requires. Binding from a prepared statement that does not exist is refused
@@ -183,11 +183,11 @@ cursor does not hold a slot of `arcadedb.queryMaxConcurrent`: each fetch is admi
 transaction makes between two fetches can be seen by the rows not fetched yet, unless the query sorts (`ORDER BY`
 reads every row on the first fetch).
 
-_Since v26.10.1_, running a prepared statement without asking for its row description again (what the PostgreSQL
+Running a prepared statement without asking for its row description again (what the PostgreSQL
 JDBC driver does once a statement has run `prepareThreshold` times, 5 by default) no longer sends an unrequested
 row description. Before, the JDBC connection failed with `NoSuchElementException` from the 6th execution on.
 
-_Since v26.10.1_, when a prepared statement is described (`Describe` on the statement, what asyncpg, npgsql and pgx
+When a prepared statement is described (`Describe` on the statement, what asyncpg, npgsql and pgx
 do) and the server answers that it returns no rows, running it keeps that promise. An `INSERT`, `UPDATE`, `DELETE`,
 `CREATE VERTEX` or `CREATE EDGE` without `RETURN` answers only its command tag with the number of affected records
 (e.g. `INSERT 0 1`), like PostgreSQL. A statement whose columns cannot be known before it runs (e.g. a `{cypher}`
@@ -196,7 +196,7 @@ JDBC driver, libpq and psycopg do), which runs the statement first and reports i
 
 ===== System catalog and schema introspection
 
-_Since v26.9.1_, queries against `pg_catalog` and `information_schema` - the ones a client's driver sends to
+Queries against `pg_catalog` and `information_schema` - the ones a client's driver sends to
 discover schemas, tables, columns and types, typically via
 `DatabaseMetaData.getSchemas()`/`getTables()`/`getColumns()`/`getTypeInfo()`
 - are answered by recognizing the *shape* of the query (which relations it names, which columns it projects,
@@ -238,7 +238,7 @@ view reads (including types read only in a subquery), so a tool asking what is b
 dropping it, finds the views that depend on it. Dependencies are listed per type, not per column.
 `pg_get_ruledef(oid)` prints the rule.
 
-_Since v26.10.1_, `pg_type` can also be queried on its own, and not only as part of a column list. Some
+`pg_type` can also be queried on its own, and not only as part of a column list. Some
 clients build a map of every type the server has before they run a single query, and refuse to connect if
 that map comes back empty - the Apache Arrow ADBC PostgreSQL driver is one of them. Such a query is answered
 with the types this protocol can actually produce (see <<postgres-column-type-mapping,Column type mapping>> below),
@@ -246,7 +246,7 @@ each described the way PostgreSQL describes it. A filter the server cannot inter
 than every type, so a client asking whether an extension type such as `hstore` exists is correctly told it
 does not.
 
-_Since v26.10.1_, the `regclass` and `regtype` casts resolve, in both directions: `'mytable'::regclass` is
+The `regclass` and `regtype` casts resolve, in both directions: `'mytable'::regclass` is
 that type's OID and `attrelid::regclass` is its name, and likewise `'int4'::regtype` and
 `atttypid::regtype` for types. The function spellings `to_regclass()` and `to_regtype()` do the same. Some
 drivers ask for a table's columns by writing the name as a `regclass` cast and comparing it against
@@ -260,7 +260,7 @@ Type names are matched case-sensitively first, as ArcadeDB stores them, and only
 name to lower case. If two types differ only in case, an unquoted name that matches neither of them exactly
 resolves to nothing rather than picking one; quote the name to say which you mean.
 
-_Since v26.10.1_, a query that joins a catalog relation to `pg_roles` or `pg_user` to name an owner - what a
+A query that joins a catalog relation to `pg_roles` or `pg_user` to name an owner - what a
 GUI browser sends to list tables with their owner - answers with the connected user rather than `NULL`:
 
 [source,sql]
@@ -295,9 +295,27 @@ syntax error. The catalog queries these clients send are now read as PostgreSQL 
 
 A projection that names two columns alike, such as `SELECT NULL, NULL, relkind`, returns both columns.
 
-A catalog query that would take more work than the server spends on one statement - a regular expression that
-backtracks heavily, or deeply nested correlated sub-selects - fails with SQLSTATE `54000` (`program_limit_exceeded`)
-instead of returning an empty result.
+A catalog query that would take more work than the server spends on one statement - a regular expression (_since
+v26.12.1_, also a `LIKE` or `ILIKE` pattern) that backtracks heavily or takes very many steps, deeply nested correlated
+sub-selects, or, _since v26.12.1_, a set operation and its `ORDER BY` over a very large number of rows - fails with SQLSTATE `54000` (`program_limit_exceeded`) instead of returning an
+empty result. A set operation that names no catalog relation is passed to the SQL engine instead, as one that reads
+your own types is. _Since v26.12.1_, the elements an `ANY` or `ALL` comparison reads from an array count toward the work
+of a catalog query.
+
+_Since v26.12.1_, the text a catalog query builds counts toward its work by its length: the text made by a function or
+an operator such as `concat()`, `replace()`, `lower()`, `substring()`, `string_agg()`, `array_to_string()`,
+`pg_get_viewdef()` or `||`. One statement may build 32 million characters of text in all. A join of catalog relations
+costs more for each `FROM` entry it joins, and a catalog statement may join at most 64 of them. A statement past either
+limit fails with SQLSTATE `54000` (`program_limit_exceeded`), as one that takes too much work does. The statements
+clients send are far below both limits.
+
+_Since v26.12.1_, a query the server answers from the catalog is a statement like any other, on both the simple and the
+extended query protocol. It takes a slot of the <<query-admission-gate,query admission gate>>
+(`arcadedb.queryMaxConcurrent`), and one that is not admitted fails with SQLSTATE `40001`. The session's
+`statement_timeout` and `arcadedb.command.timeout` apply to it, the shorter of the two. It is listed by
+<<http-running-queries,`list queries`>> and <<cypher-show-transactions,`SHOW TRANSACTIONS`>>, and a
+<<postgres-cancel,cancel request>> or `terminate query` stops it. A catalog query that is stopped or runs out of time
+fails with SQLSTATE `57014`.
 
 [NOTE]
 ====
@@ -369,7 +387,7 @@ unique constraint.
 [[postgres-copy-to-stdout]]
 ===== COPY ... TO STDOUT
 
-`COPY` in its export direction is supported (since 26.10.1), in every form PostgreSQL accepts for it:
+`COPY` in its export direction is supported, in every form PostgreSQL accepts for it:
 
 [source,sql]
 ----
@@ -382,7 +400,7 @@ COPY (SELECT FROM Person) TO STDOUT CSV HEADER DELIMITER ';' NULL 'nil'
 The query in parentheses runs as it stands, in the session's query language (so a `{cypher}` prefix applies to it),
 and a type name with an optional column list stands for the equivalent `SELECT`. Quote the name if it is not a
 plain identifier - `COPY "My Type" TO STDOUT` - and any character is allowed in it, backslashes and backticks
-included (fixed in 26.10.1: such a name used to be misread or refused). The rows travel in PostgreSQL's
+included. The rows travel in PostgreSQL's
 own `text`, `csv` or `binary` COPY encoding, so anything that reads a PostgreSQL COPY stream reads them: `psql`'s
 `\copy` (`\copy (SELECT FROM Person) TO 'people.csv' CSV HEADER`), pgjdbc's `CopyManager`, pandas, and the Apache
 Arrow ADBC PostgreSQL driver, which reads every result set through `COPY ... TO STDOUT (FORMAT binary)` by
@@ -424,26 +442,23 @@ project it as a string.
 
 A column's advertised PostgreSQL type must not depend on whether the query happens to return any rows - a
 client that prepares a statement against an empty result (or a schema-discovery `DESCRIBE`) and later
-re-executes it against a populated one would otherwise see the column's type change under it. As of _v26.9.1_
-this holds for every type ArcadeDB maps onto a native PostgreSQL OID:
+re-executes it against a populated one would otherwise see the column's type change under it. This holds for every type ArcadeDB maps onto a native PostgreSQL OID:
 
 - `BINARY` is announced as `bytea` (with the standard `\x<hex>` text encoding), so
-  `ResultSet.getBytes()`/`PreparedStatement.setBytes()` round-trip it as raw bytes, rather than the lossy
-  `varchar`/`"char"[]` answers used before _v26.9.1_. _Since v26.11.1_, a `LIST OF BINARY` is announced as
+  `ResultSet.getBytes()`/`PreparedStatement.setBytes()` round-trip it as raw bytes, rather than lossy
+  `varchar`/`"char"[]` answers. _Since v26.11.1_, a `LIST OF BINARY` is announced as
   `bytea[]` (`_bytea`) whatever rows a query returns, and each element is sent as its bytes, so
   `ResultSet.getArray()` returns a `byte[][]`. Before, it was announced as `text[]`, `json` or `varchar` depending on
   the rows, and its elements were sent as JSON arrays of numbers.
 - `DECIMAL` is announced as `numeric` (OID 1700), with a real binary encoder/decoder, rather than the lossy
-  `double precision` or the text-only `varchar` used before _v26.9.1_ - `ResultSet.getBigDecimal()` round-trips
+  `double precision` or the text-only `varchar`: `ResultSet.getBigDecimal()` round-trips
   the full precision. A `NUMERIC` value is capped at 16,000 total decimal digits (well under PostgreSQL's own
   limit of 131,072 integer / 16,383 fractional digits), because ArcadeDB's `DECIMAL` type has no configured
   precision or scale limit of its own; a value beyond this cap is declined with an error rather than accepted
   and silently truncated.
 - `SHORT` and `BYTE` are announced as `int2` (`smallint`), matching the declared schema type, rather than
-  widening to `int4` (`integer`) as they did before _v26.9.1_.
-- `DATE` is announced as `date`. Before _v26.9.1_, a `DATE` property's value on a database left at its default
-  configuration (`arcadedb.dateImplementation=java.time.LocalDate`) was announced as `varchar` for a populated
-  result.
+  widening to `int4` (`integer`).
+- `DATE` is announced as `date`.
 - `DATETIME` is announced as `timestamp`. The one case where a `DATETIME` column's announced type can still
   depend on whether a row was sampled is a database explicitly configured with
   `arcadedb.dateTimeImplementation=java.util.Date` (the default is `java.time.LocalDateTime`): `java.util.Date`
@@ -451,18 +466,40 @@ this holds for every type ArcadeDB maps onto a native PostgreSQL OID:
   The server resolves this from the schema whenever the query names a single source type, which covers
   ordinary column selection; a column reached through a table alias, a computed expression, or a multi-table
   `JOIN` can still fall back to the value-only answer in that one configuration.
+- _Since v26.12.1_, a `{cypher}` query announces its temporals as SQL does: a stored `DATE` read as `n.prop` or a
+  `date()` result is `date`, a stored `DATETIME` or a `localdatetime()` result is `timestamp`, and a list of them is
+  written as SQL writes the same list. A zoned `datetime()`, a `time()` and a `localtime()` stay `varchar`, as their SQL
+  counterparts do. Before, every Cypher temporal was a `varchar` holding its ISO text (issue #11955).
+- _Since v26.12.1_, a list of booleans (`bool[]`) is written in text format as PostgreSQL writes it, `{t,f}` (a NULL element
+  is `NULL`), as the single `bool` is already written `t` or `f`. A client that reads each element by its single character,
+  such as `pq.BoolArray` of Go's `lib/pq`, refused the `{true,false}` it was sent before (issue #12994). A boolean inside a
+  `text[]` or `json[]` keeps its own text, `true` or `false`.
+- _Since v26.12.1_, a record, a result row, a map or a path in a `json` column (also as an element of a `json[]` or `text[]`
+  array) is written as the HTTP API writes it, so a temporal is its formatted text, not an epoch number, in a record and in a
+  map alike: a `DATE` is `"2024-02-29"`, a `DATETIME` is `"2024-02-29 13:14:15.123"`, a `DATETIME_NANOS` keeps its nanoseconds
+  and a `ZONED_DATETIME` keeps its zone. The formats are the `dateFormat` and `dateTimeFormat` of the database the value comes
+  from, or the default ones for a value no database owns (a map literal). A client that read these values as epoch days or
+  epoch milliseconds must parse the text instead; a scalar `date` or `timestamp` column is unchanged. A path keeps its `_type`,
+  `nodes`, `relationships` and `length` members, and each node and relationship now carries the `@rid`, `@type` and `@cat`
+  attributes (plus `@in` and `@out` on a relationship) the HTTP API sends. A `DECIMAL` is still a JSON number with its exact
+  digits, where the HTTP API sends a string. Before, a `DATE` was epoch days in a record and epoch milliseconds in a map, and a
+  map lost the zone of a `ZONED_DATETIME` and the sub-millisecond digits of a `DATETIME_NANOS` (issue #11958).
 
-_Since v26.10.1_, a column is typed from all the rows of a result, not from the first one, and a list from all its
+A column is typed from all the rows of a result, not from the first one, and a list from all its
 elements: `[1, 2.5]` is announced as `float8[]`, `[1, 3000000000]` as `int8[]`, and a list that also holds a
 `DECIMAL` as `numeric[]`. A list or column that mixes values no common number type can hold is announced as text.
 
-_Since v26.10.1_, a prepared statement keeps ONE layout for all its rows, because a client may describe it once and
+A prepared statement keeps ONE layout for all its rows, because a client may describe it once and
 reuse that description. A property the type does not declare (ArcadeDB is schemaless) can hold an integer in one record
 and a long, a double or a string in the next, so such a property is announced as `varchar` (a list as `text[]`) when
 the statement is described (`Describe` on the statement, or on a portal of a named statement, which is what the
 PostgreSQL JDBC driver does from its `prepareThreshold`-th execution). Declared properties keep their exact native
 type. To get a native type back for a property in a prepared statement, declare it, for example
 `CREATE PROPERTY Event.score INTEGER`.
+
+_Since v26.12.1_, the column names and types a query takes from a type's declarations follow the `readRecord` permission
+of the user's <<groups,group>>: they are used when the user may read the type, or one of its sub-types, which inherit
+them. Otherwise the columns are described as for a name that matches no type.
 
 _Since v26.11.1_, `pg_type` also lists the array types of `int2`, `bytea`, `bpchar`, `varchar`, `date` and `timestamp`,
 and a parameter bound as one of them is accepted - for example the `varchar[]` the PostgreSQL JDBC driver sends for
@@ -474,6 +511,19 @@ string `NULL`. An empty element `""` is kept. A malformed literal, such as `{a,,
 `malformed array literal` instead of being stored as something else. A parameter sent without a type is read as an array
 only when it is a valid array literal, so a JSON document such as `{"k": 1}` stays a string. _(Before, an empty element
 was dropped and `NULL` was stored as the string `NULL`, issue #10870.)_
+
+_Since v26.12.1_, a parameter sent without a type (psycopg 3 sends every Python `str` that way, and a Python list too) that is
+a valid array literal keeps the text it was sent as, wherever a string is wanted. Stored into a property declared `STRING`,
+or compared with one (`WHERE s = %s`, on a scan or through an index), `{name}`, `{a,b}` and `{}` are exactly that text.
+Before, a `STRING` property stored `[name]`, `[a, b]` and `[]`, and the comparison matched nothing (issue #12711). Stored
+into a property the type does not declare, or declared `LIST`, the same parameter is still the list, which is what a Python
+list parameter needs.
+
+_Since v26.12.1_, a `date` parameter (OID 1082, in text and binary format, and each element of a `date[]`) is read as a
+calendar date, as a Bolt `Date` is, so `{cypher}MATCH (n) WHERE n.da = $1` matches a `DATE` property and a property the type
+does not declare is stored as a `DATE`. A `timestamp` parameter is unchanged. Before, a `date` was read as a datetime at UTC
+midnight: the openCypher equality matched no row and the property was stored as a `DATETIME`. SQL comparisons were not
+affected (issue #11956).
 
 _Since v26.11.1_, every type of the database (a table or a materialized view in the catalog) also has its row type in
 `pg_type`, as every PostgreSQL table has: a composite type (`typtype = 'c'`, `typcategory = 'C'`) named after the type, in
@@ -495,11 +545,9 @@ transaction otherwise holds every modified page until the statement ends. To spa
 transaction, send an explicit `BEGIN` ... `COMMIT` (or `ROLLBACK`).
 
 A client that PIPELINES several statements before waiting for their answers - a JDBC `executeBatch()`, psycopg3
-pipeline mode, asyncpg - groups them differently (since 26.10.1): everything between two `Sync` messages is one
+pipeline mode, asyncpg - groups them differently: everything between two `Sync` messages is one
 transaction, so a batch either lands whole or leaves nothing behind, and the statements after the one that failed
-are not run at all. This is what PostgreSQL does and what `BatchUpdateException` handling assumes. Before 26.10.1
-each statement in such a batch committed on its own, so a failure halfway left the earlier ones persisted; if you
-relied on that, split the batch into separate round trips.
+are not run at all. This is what PostgreSQL does and what `BatchUpdateException` handling assumes.
 
 [[postgres-multi-statement-query]]
 _Since v26.12.1_, a simple query holding several statements separated by `;` runs them all, as PostgreSQL does. This is
@@ -523,11 +571,10 @@ message with no statement at all is the empty query;
 * the extended query protocol takes one statement per `Parse`, as in PostgreSQL: a `Parse` of several statements is
 refused with `42601` (`cannot insert multiple commands into a prepared statement`).
 
-In v26.10.1 to v26.11.1 such a message was run as a single statement and refused as a syntax error (`42601`), which
-kept psqlodbc 16 from connecting. Before v26.10.1 a message starting with `SET` was answered as one `SET` that was
-ignored, and any other message of several statements was a syntax error.
+In v26.11.1 and earlier such a message was run as a single statement and refused as a syntax error (`42601`), which
+kept psqlodbc 16 from connecting.
 
-Since v26.10.1 a transaction-control statement is recognized in every spelling ArcadeDB SQL accepts, not only the
+A transaction-control statement is recognized in every spelling ArcadeDB SQL accepts, not only the
 bare keyword: with a leading or trailing comment (as added by sqlcommenter, OpenTelemetry or connection-pool routing
 hints, e.g. `COMMIT /*traceparent='...'*/`), with extra `;`, `BEGIN ISOLATION <level>` (which opens the transaction
 with that isolation level, e.g. `BEGIN ISOLATION REPEATABLE_READ`) and `COMMIT RETRY <n>` (a plain `COMMIT` outside a
@@ -544,14 +591,12 @@ Since v26.10.2 PostgreSQL's own transaction-control spellings are accepted too, 
 `ISOLATION LEVEL READ COMMITTED` and `READ UNCOMMITTED` open a `READ_COMMITTED` transaction (in PostgreSQL too
 `READ UNCOMMITTED` behaves as `READ COMMITTED`), and `REPEATABLE READ` a `REPEATABLE_READ` one. What this server cannot
 honor is refused with SQLSTATE `0A000` (feature not supported) instead of a syntax error: `ISOLATION LEVEL SERIALIZABLE`,
-`READ ONLY`, and `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`. In v26.10.1 and earlier only ArcadeDB's SQL spellings above
-were recognized.
+`READ ONLY`, and `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`.
 
 [[postgres-savepoints]]
 Savepoints are not supported. `SAVEPOINT <name>` and `RELEASE [SAVEPOINT] <name>` are accepted and do nothing, but
 `ROLLBACK TO [SAVEPOINT] <name>` is refused with SQLSTATE `0A000` (feature not supported) and the transaction is
-marked aborted, so the client must `ROLLBACK` it. _(Since v26.10.1; before, `ROLLBACK TO SAVEPOINT` reported success
-while every write made since the savepoint stayed pending and was persisted by the next `COMMIT`.)_ An ORM or driver
+marked aborted, so the client must `ROLLBACK` it. An ORM or driver
 that wraps statements in savepoints (for example a nested `transaction.atomic()` in Django, or psql's `ON_ERROR_ROLLBACK`)
 only works as long as it never rolls back to one.
 
@@ -567,7 +612,7 @@ conn.setAutoCommit(true);
 ===== Session settings (SET, SHOW, RESET)
 
 `SET` changes a setting for the current connection only: it never changes the database or any other connection,
-and `SHOW` reads it back. Since v26.10.1 it follows PostgreSQL's rules:
+and `SHOW` reads it back. It follows PostgreSQL's rules:
 
 * a `SET` made inside a transaction that is rolled back, or that fails, is undone;
 * `SET LOCAL` lasts only until the end of the current transaction (outside a transaction it has no lasting effect);
@@ -595,8 +640,11 @@ three characters `C:\`) and a quote inside a literal is doubled (`'it''s'`). Bac
 `E'...'` escape string (`E'a\tb'` holds a tab), with PostgreSQL's escape set: `\b \f \n \r \t`, octal `\ooo`,
 hex `\xhh`, `\uXXXX` and `\UXXXXXXXX`. `SET standard_conforming_strings = off` (or the same option in the
 startup packet, e.g. pgjdbc's `options=-c standard_conforming_strings=off`) makes every plain literal an escape
-string too, as in PostgreSQL. Inside an ArcadeDB JSON object (`CONTENT {...}`) a single-quoted string keeps the
-ArcadeDB meaning.
+string too, as in PostgreSQL. A single-quoted string is read the same way wherever it stands, inside an ArcadeDB JSON
+object (`CONTENT {...}`) or a list as well _(since v26.12.1)_: `CONTENT {"v": 'C:\'}` holds `C:\`, and the literal and
+the statement end where a client composing the text (psycopg2, pgjdbc with `preferQueryMode=simple`) expects. A
+double-quoted string of the object is still an ArcadeDB string literal. A hand-written ArcadeDB backslash escape inside
+the object is written `E'...'`, as outside it.
 
 [NOTE]
 ====
@@ -608,7 +656,7 @@ literally: write them in an `E'...'` literal, or set `standard_conforming_string
 Values bound as parameters were never affected.
 ====
 
-A `SET` is answered `SET` only when it did what it asked. Since v26.10.1 every other `SET` is answered with an error,
+A `SET` is answered `SET` only when it did what it asked. Every other `SET` is answered with an error,
 on both the simple and the extended query protocol, rather than accepted and ignored:
 
 * a `SET` the server cannot parse (for example `SET x`, with neither `=` nor `TO`) is a syntax error (`42601`),
@@ -748,7 +796,7 @@ returned when none was expected", and a client that described the statement befo
 received an error with SQLSTATE `0A000` after the change had been applied.
 
 The other statements that only acknowledge what they did are answered the same way: `DEFINE FUNCTION`, `DELETE FUNCTION`,
-`SLEEP`, `LOCK`, `SET GLOBAL`, `LET`, `CONSOLE`, `TRUNCATE RECORD`, `RESTORE ...`, `BEGIN`/`COMMIT`/`ROLLBACK`, and an
+`SLEEP`, `LOCK`, `SET GLOBAL`, `LET`, `CONSOLE`, `RESTORE ...`, `BEGIN`/`COMMIT`/`ROLLBACK`, and an
 `INSERT`, `UPDATE`, `DELETE` or `CREATE VERTEX` without a `RETURN`. Before v26.12.1 `DEFINE FUNCTION`, `DELETE FUNCTION`,
 `SLEEP`, `LOCK`, `SET GLOBAL`, `LET` and `RESTORE` still answered a result set, with the same consequences.
 
@@ -799,3 +847,29 @@ In case the password contains special characters (like `/`, `\`, `@`, `?`, `!`, 
 it needs to be URL encoded (also known as "percent encoding").
 
 Note, that in the `psql` console queries or commands need to be terminated with a semi-colon `;` to be submitted.
+
+====== Apache Arrow (ADBC)
+
+https://arrow.apache.org/adbc/[ADBC] is Apache Arrow's database API: a client reads a result set as Arrow record batches instead of rows.
+Two drivers reach ArcadeDB over the Postgres protocol:
+
+* The https://arrow.apache.org/adbc/current/driver/postgresql.html[Apache Arrow ADBC PostgreSQL driver] connects directly and works with its default settings since v26.10.1.
+* <<adbcbridge,adbcBridge>> is a driver for ADBC that sits on top of the PostgreSQL ODBC driver (psqlodbc).
+
+With the Apache Arrow ADBC PostgreSQL driver in Python:
+
+[source,shell]
+----
+pip install adbc-driver-postgresql pyarrow
+----
+
+[source,python]
+----
+import adbc_driver_postgresql.dbapi as dbapi
+
+conn = dbapi.connect("postgresql://root:password@localhost:5432/mydatabase")
+with conn.cursor() as cur:
+    cur.execute("SELECT name, price FROM Product ORDER BY name")
+    print(cur.fetch_arrow_table())
+conn.close()
+----

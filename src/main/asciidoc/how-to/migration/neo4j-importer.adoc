@@ -6,7 +6,8 @@
 Migrating from Neo4j? The https://arcadedb.com/academy/neo4j-migration.html[ArcadeDB Academy] offers a *free* course on Neo4j-to-ArcadeDB migration with hands-on exercises and a certification at the end.
 ====
 
-ArcadeDB is able to import a database exported from Neo4j in JSONL format (one json per line).
+ArcadeDB is able to import a database exported from Neo4j in JSONL format (one json per line), and the CSV files
+`neo4j-admin database import` reads (see <<neo4j-admin-csv-importer>>).
 
 To export a Neo4j database follow the instructions in https://neo4j.com/labs/apoc/4.3/export/json/[Export in JSON].
 The resulting file contains one json per line.
@@ -18,7 +19,7 @@ The Neo4j importer uses the high-performance `GraphBatch` API internally:
 * **Vertices** are created with pre-allocated edge segments, eliminating lazy allocation during edge creation.
 * **Edges** are buffered in flat primitive arrays and flushed sorted by source vertex, converting random I/O into sequential I/O. Light edges (no edge record on disk) are used when an edge has no properties.
 * **WAL is disabled** during import for maximum throughput.
-* **ID mapping** uses a primitive `long[]`-based hash map when Neo4j IDs are numeric (the common case with APOC exports), using only ~24 bytes per vertex. For non-numeric IDs, the importer automatically falls back to a standard `HashMap`. This makes it possible to import databases with hundreds of millions of vertices within a few gigabytes of heap.
+* **ID mapping** uses a primitive `long[]`-based hash map when Neo4j IDs are numeric (the common case with APOC exports), using only ~24 bytes per vertex. For any other ID, the importer automatically falls back to a compact string map that stores the characters of every ID in large shared pages (about 30 bytes plus the characters of the ID). This makes it possible to import databases with hundreds of millions of vertices within a few gigabytes of heap.
 
 ===== Multi-label handling
 
@@ -72,13 +73,18 @@ ArcadeDB {revnumber} - Neo4j Importer
 Importing Neo4j database from file 'panama-papers-neo4j.jsonl' to 'databases/PanamaPapers'
 - Creation of the schema: types, properties and indexes
 - Creation of vertices started
-- Creation of vertices completed: created 3 vertices, skipped 1 edges (0 vertices/sec elapsed=0 secs)
+- Creation of vertices completed: created 3 vertices (0 vertices/sec elapsed=0 secs)
 - ID mapping mode: numeric (primitive long[])
 - Creation of edges started: creating edges between vertices
 - Creation of edges completed: created 1 edges, (0 edges/sec elapsed=0 secs)
 ***************************************************************************************************
-Import of Neo4j database completed in 0 secs with 0 errors and 0 warnings.
+Import of Neo4j database completed in 0 secs with 0 errors, 0 warnings and 0 skipped edges.
 ----
+
+A relationship whose start or end node is not in the file, or that has no label, is not created and is counted as a
+skipped edge, the `skippedEdges` counter of the <<importer-report,import report>>.
+_(Before v26.12.1, `skippedEdges` counted every relationship in the file, created or not, and the dropped ones were
+counted only under `warnings`.)_
 
 ===== Importing via command line
 
@@ -118,17 +124,94 @@ For large imports (hundreds of millions of vertices), the main memory consumer i
 |===
 | ID format | Memory per vertex | Example: 100M vertices
 | Numeric (e.g. "0", "12345") | ~24 bytes | ~2.2 GB
-| String (e.g. "node-abc") | ~140 bytes | ~13 GB
+| String (e.g. "node-abc") | ~30 bytes + the characters of the ID | ~4 GB
 |===
 
-Neo4j APOC exports use numeric IDs by default, so most imports will use the compact primitive map. If the importer encounters a non-numeric ID, it automatically migrates to the string-based map and logs a message:
+Neo4j APOC exports use numeric IDs by default, so most imports will use the compact primitive map. An ID counts as numeric only when it is written the plain way a number is written: digits with an optional leading minus sign, and no leading zero (`"0"` itself is fine). IDs such as `"01"`, `"+1"` or `"-0"`, zero-padded business keys like zip codes, and numbers beyond the 64-bit range are treated as strings, so `"1"` and `"01"` stay two different nodes. If the importer encounters such an ID, it automatically migrates to the string-based map and logs a message:
 
 [source]
 ----
-- Non-numeric Neo4j ID detected, switching to string-based ID mapping
+- Neo4j ID that is not the canonical form of a number detected, switching to string-based ID mapping
 ----
 
+_(Before v26.12.1, string IDs took about 140 bytes per vertex.)_
+
+_(Before v26.12.1, IDs that spell the same number, such as `"1"` and `"01"`, shared one mapping entry: the relationships of one node were attached to the other or skipped as "vertex not found", while the import still reported `OK`.)_
+
 TIP: For very large imports, allocate enough heap memory. For example, to import a database with 500M vertices using numeric IDs, you would need approximately 12 GB for the ID mapping table alone, plus memory for ArcadeDB's internal buffers. A setting of `-Xmx24G` or more is recommended.
+
+[[neo4j-admin-csv-importer]]
+===== Importing neo4j-admin CSV files
+
+Since v26.12.1, ArcadeDB also imports the CSV files `neo4j-admin database import` reads, as they are: node and relationship
+groups, each made of a header and one or more data files.
+
+* The header of a group is the first line of its first file: a separate header file holding only that line, or the first
+line of the first data file.
+* Columns typed `name:ID(Group)`, `:LABEL`, `:START_ID(Group)`, `:END_ID(Group)`, `:TYPE` and `:IGNORE`, and typed
+properties: `string` (the default), `int`, `long`, `short`, `byte`, `float`, `double`, `boolean`, `char`, and their arrays
+(`string[]`, `int[]`, ...), whose elements are separated by `;`.
+* Gzipped or zipped files, detected from their content, so `*.csv.gzip` works.
+* Quoted values containing the delimiter, doubled quotes (`""`) and line breaks.
+
+Each node becomes a vertex of the type openCypher's `CREATE` gives the same labels (`Administrator~User` for a node labelled
+`Administrator` and `User`, see <<neo4j-differences,multi-label nodes>>), so `labels(n)` and `MATCH (n:User)` answer as on
+Neo4j. As in `neo4j-admin`, the id of a node is kept as a property only when its `:ID` column has a name (`personId:ID`
+stores `personId`, `:ID` stores nothing). Values are converted to the type their column declares.
+
+From an embedded application:
+
+[source,java]
+----
+Neo4jAdminCsvImporter.Stats stats = new Neo4jAdminCsvImporter(database)
+    .nodes(new File("nodes_headers.csv"), new File("nodes_1.csv.gzip"), new File("nodes_2.csv.gzip"))
+    .nodes(List.of("Movie"), new File("movies.csv"))          // every node of the group also gets the label Movie
+    .relationships(new File("rels_headers.csv"), new File("rels.csv.gzip"))
+    .relationships("ACTED_IN", new File("roles.csv"))         // type of the rows that have no :TYPE value
+    .skipDuplicateNodes(true)
+    .ignoreEmptyStrings(true)
+    .run();
+
+stats.nodes();                    // nodes imported
+stats.relationships();            // relationships imported
+stats.duplicateNodesSkipped();
+stats.badRelationshipsSkipped();
+----
+
+The import commits its own transactions, so it cannot run inside a transaction you opened. Nothing else should write to the
+imported vertices while it runs.
+
+From the command line, with the options of `neo4j-admin`, so an existing import command can be reused:
+
+[source,shell]
+----
+java -cp "lib/*" com.arcadedb.integration.importer.Neo4jAdminCsvImporter --database=/data/arcadedb/mydb \
+  --nodes=nodes_headers.csv,nodes_1.csv.gzip --relationships=rels_headers.csv,rels.csv.gzip \
+  --skip-duplicate-nodes --ignore-empty-strings
+----
+
+`--name=value` and `--name value` are both accepted, `@file` reads more arguments from a file (one per line), and the
+options that only tune `neo4j-admin` itself (`--high-io`, `--processors`, `--max-memory`, ...) are ignored. An existing
+database is replaced only with `--overwrite-destination` (or `--force`), and only after every option, file and header has
+been checked.
+
+[%header,cols="30,30,15,~"]
+|===
+| Java | Command line | Default | Description
+| `skipDuplicateNodes` | `--skip-duplicate-nodes` | false | A node id seen again in the same id group keeps the first node and skips the row. Off, a duplicate fails the import
+| `skipBadRelationships` | `--skip-bad-relationships` | true | A relationship whose start or end node was not imported, or that has no type, is skipped and counted. Off, it fails the import
+| `badTolerance` | `--bad-tolerance` | no limit | The most bad relationships skipped: one more fails the import
+| `ignoreEmptyStrings` | `--ignore-empty-strings` | false | An empty quoted value (`""`) sets no property instead of an empty string. An empty unquoted value never sets one
+| `ignoreExtraColumns` | `--ignore-extra-columns` | false | A row with more columns than its header ignores the extra ones instead of failing the import
+| `trimStrings` | `--trim-strings` | false | Strips the whitespace around string values
+| `normalizeTypes` | `--normalize-types` | true | Stores `byte`, `short` and `int` values as `long`, and `float` values as `double` (arrays keep their declared type)
+| `idType` | `--id-type` | STRING | `INTEGER` reads ids as numbers, so `01` and `1` are the same node
+| `delimiter`, `arrayDelimiter`, `quote` | `--delimiter`, `--array-delimiter`, `--quote` | `,` `;` `"` | The characters of the format. `TAB` sets a tab on the command line
+| `charset` | `--input-encoding` | UTF-8 | Encoding of the files
+| `autoSkipSubsequentHeaders` | `--auto-skip-subsequent-headers` | false | Skips the first line of the next files of a group when it repeats the header
+|===
+
+Point and temporal column types (`point`, `date`, `datetime`, ...) are not supported yet, and fail the import with a message.
 
 [[neo4j-differences]]
 ==== Differences with Neo4j

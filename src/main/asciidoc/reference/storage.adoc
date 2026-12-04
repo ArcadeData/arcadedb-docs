@@ -44,15 +44,11 @@ In optimistic transactions, ArcadeDB checks the version in order to avoid confli
 The schema of a database lives in two JSON files in the database directory: `schema.json`, the current generation, and `schema.prev.json`, the generation it replaced.
 Every DDL statement rewrites them, once (see <<schema-change-cost>>).
 
-Since v26.10.1, both files are published by an *atomic replacement*: the new content is written to a temporary sibling file, flushed to disk, and then renamed over its target.
+Both files are published by an *atomic replacement*: the new content is written to a temporary sibling file, flushed to disk, and then renamed over its target.
 A process reading `schema.json` from the filesystem - an external backup, a monitoring script, a snapshot tool - therefore always observes one complete generation.
 It is never truncated, and it never disappears.
 
-NOTE: Before v26.10.1, saving the schema renamed `schema.json` aside to `schema.prev.json` and only then wrote the replacement.
-For the duration of that write, `schema.json` did not exist, and a process killed inside that window left a database whose schema file was missing and recoverable only from `schema.prev.json`.
-If you have tooling that copies a database directory while the database is running, and that tooling tolerates a missing or empty `schema.json`, that workaround is no longer needed.
-
-Since v26.10.1 a full backup archives `schema.prev.json` as well, so a restored database keeps the same fallback copy as the database it came from.
+A full backup archives `schema.prev.json` as well, so a restored database keeps the same fallback copy as the database it came from.
 A database whose schema has never been re-saved has no previous generation yet, and the archive simply does not contain one.
 
 The previous generation is saved as a byte copy of `schema.json`, never as a hard link: some file systems (a SeaweedFS FUSE mount, for one) accept a hard link and then lose its data once the original name is replaced, which would leave the fallback copy unreadable.
@@ -60,6 +56,14 @@ The previous generation is saved as a byte copy of `schema.json`, never as a har
 `schema.prev.json` is read only when `schema.json` is missing, empty or unreadable, and the atomic replacement above never leaves `schema.json` in any of those states.
 Since v26.12.1 the copy is therefore not flushed to disk by every schema write: it is flushed once when the database is closed, and when a database is opened after a crash (it was not closed properly), a `schema.prev.json` whose content did not reach the disk is rebuilt from `schema.json`, and one that did is flushed.
 Until the database has seen one atomic replacement of `schema.json` since it was opened, and always on a file system that cannot rename atomically, the copy is still flushed by every write.
+
+A database whose schema cannot be read from either file is not opened _(since v26.12.1)_: the open fails with an error that names the file and the cause.
+When `schema.prev.json` holds a readable schema, the error also says that it can be used instead: close the database, keep a copy of `schema.json`, copy `schema.prev.json` over it and open the database again.
+The copy is read with the same checks as the current file, and the open reports why if it cannot be read either.
+When there is no usable previous version, the error says so.
+The database is never opened with an empty schema in place of the one that could not be read, and `schema.json` is left as it is for the operator to repair.
+
+The files are read with a nesting limit of 1000 levels, above the 200 levels a custom value or a default value of a property may be nested (see <<sql-create-property,`CREATE PROPERTY`>>), so a file that already holds a deeper value still opens.
 
 On a file system that cannot rename atomically at all, ArcadeDB falls back to a plain replacement and logs a warning once per JVM.
 The schema still saves; only the crash-time guarantee is lost.
@@ -70,7 +74,7 @@ The schema still saves; only the crash-time guarantee is lost.
 Each schema write is durable: the new `schema.json` is flushed to disk and the directory that holds it is flushed once, after both files are published.
 On a real disk that is a few milliseconds to a few tens of milliseconds per write, depending on the device, against a fraction of a millisecond on `tmpfs`.
 Since v26.12.1 that is one file flush per write instead of two: the copy saved as `schema.prev.json` is flushed when the database closes rather than by every write (see <<schema-file-persistence>>).
-Since v26.10.1 every DDL statement writes the schema exactly once, however many bucket and index files and internal steps it involves.
+Every DDL statement writes the schema exactly once, however many bucket and index files and internal steps it involves.
 Before, a `CREATE TYPE` wrote it five or six times, a `CREATE PROPERTY` or a `CREATE INDEX` twice, and each write flushed the directory twice.
 
 An application or a test suite that creates hundreds of types pays that write once per statement.

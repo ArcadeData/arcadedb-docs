@@ -80,7 +80,7 @@ RETURN p.name,
        END AS statusName
 ----
 
-A `WHEN` can hold several comma-separated values, a list or map literal, or a comparison applied to the tested value _(since v26.10.1)_:
+A `WHEN` can hold several comma-separated values, a list or map literal, or a comparison applied to the tested value:
 
 [source,cypher]
 ----
@@ -120,7 +120,7 @@ MATCH (p:Person)
 RETURN p.name, (p.age * 2) + 10 AS result
 ----
 
-NOTE: The `+` operator also works for string concatenation: `RETURN 'Hello' + ' ' + 'World'` returns `'Hello World'`.
+NOTE: The `+` operator also works for string concatenation: `RETURN 'Hello' + ' ' + 'World'` returns `'Hello World'`. A number, a boolean or a date/time value is converted to text, eg `'n:' + 1` returns `'n:1'`. Concatenating a string with a node, a relationship, a path, a map or a point raises a type error (`Type mismatch: expected Float, Integer, String or List<T> but was Node`), on either side of `+`: concatenate a property instead, eg `'x:' + n.name`.
 
 ===== Map Literals
 
@@ -226,12 +226,37 @@ RETURN p{.*} AS person
 // Returns {name: 'Alice', age: 30, salary: 50000}
 ----
 
+*With aggregates:* a map projection that contains an aggregate groups by its own variable, one row per value of it.
+
+[source,cypher]
+----
+MATCH (p:Person)-[:KNOWS]->(f)
+RETURN p{.name, friends: count(f)} AS person
+// Returns one row per p, e.g. {name: 'Alice', friends: 2} and {name: 'Bob', friends: 1}
+----
+
 ---
 
 [[cypher-aggregation-functions]]
 ===== Aggregation Functions
 
 Aggregation functions process multiple values and return a single result.
+
+An aggregate cannot be nested inside another aggregate, in any position: `sum(count(n.x))` and `sum({a: count(n.x)}.a)` are refused with `NestedAggregation`. An aggregate is refused too where an expression runs once per element of a list, because there it has no group to fold: in a list or pattern comprehension, in the `WHERE` of a comprehension or of `all()`/`any()`/`none()`/`single()`, and in the body (or the predicate) of `reduce()` and `allReduce()`. The list, and the initial value of a `reduce()`, are evaluated once per group, so an aggregate there is allowed.
+
+[source,cypher]
+----
+// Refused: the body of the reduce() runs once per element of the list
+MATCH (n:P) RETURN reduce(acc = 0, x IN [1, 2] | acc + count(n.x))
+
+// Works: the aggregate is the list of the reduce(), evaluated once per group
+MATCH (n:P) RETURN reduce(acc = 0, x IN collect(n.x) | acc + x)
+
+// Works: a map holding an aggregate is a projection, not a nested aggregate
+MATCH (n:P) RETURN {v: count(n.x)}.v
+----
+
+NOTE: _(Since v26.12.1)_ These are now refused: an aggregate under a property access on a map (`sum({a: count(n.x)}.a)`), under an index or a slice access on a list (`sum([1, 2][count(n.x) - 1])`), or under `IN`, `IS NULL`, `STARTS WITH` or `=~` inside another aggregate; an aggregate in the body of a `reduce()` or `allReduce()`, in the predicate of an `allReduce()`, in the `WHERE` of a list comprehension or of `all()`/`any()`/`none()`/`single()`; and an aggregate behind a map or list access in a `WHERE` clause or in an `ORDER BY` after a non-aggregating `RETURN` (`ORDER BY [count(n.x)][0]`). Up to 26.11.1 these statements ran and answered a value instead of an error (issue #13019).
 
 [[cypher-count]]
 ====== count()
@@ -256,7 +281,9 @@ RETURN count(p.email)
 [[cypher-sum]]
 ====== sum()
 
-Returns the sum of numeric values.
+Returns the sum of numeric values. A sum of floating-point values is the exact sum rounded once, so the same query over the same data returns the same value on every run _(since v26.12.1)_.
+
+A sum of integers that does not fit a `LONG` fails with `ArithmeticError: long overflow`, as `+` does, instead of widening to a `DECIMAL`, a type Cypher does not have. A total that goes out of range on the way and comes back (`[9223372036854775807, 1, -1]`) is the exact integer, and with a `FLOAT` among the values the result is a `FLOAT` whatever the order of the rows. The SQL `sum()` (`sql.sum()` from Cypher) keeps widening to a `DECIMAL`. _(Since v26.12.1, issue #12993; before, the total was a `DECIMAL`.)_
 
 [source,cypher]
 ----
@@ -267,7 +294,7 @@ RETURN sum(p.salary)
 [[cypher-avg]]
 ====== avg()
 
-Returns the average of numeric values.
+Returns the average of numeric values. The average of floating-point values is computed from their exact sum, so it is the same on every run _(since v26.12.1)_.
 
 [source,cypher]
 ----
@@ -320,7 +347,7 @@ RETURN c.name, collect(p.name) AS residents
 
 [NOTE]
 ====
-As of version 26.9.1, every STRING-typed argument of these functions (not just the first one) is validated: passing a non-STRING value - for example a list or a number - raises a client error instead of silently converting it to text. If you need to pass a non-string value on purpose, convert it explicitly first with `toString()`, e.g. `split('a,1', toString(1))`.
+Every STRING-typed argument of these functions (not just the first one) is validated: passing a non-STRING value - for example a list or a number - raises a client error instead of silently converting it to text. If you need to pass a non-string value on purpose, convert it explicitly first with `toString()`, e.g. `split('a,1', toString(1))`.
 ====
 
 [[cypher-toupper]]
@@ -432,6 +459,20 @@ RETURN toString(3.14)     // Returns '3.14'
 RETURN toString(true)     // Returns 'true'
 ----
 
+_(Since v26.12.1.)_ A `localtime()`, `time()`, `localdatetime()` or `datetime()` is written as Neo4j 5 writes it: the seconds are always printed, and the fraction of a second has its trailing zeros removed (up to 9 digits). A date, an offset, a zone name and a duration are written as before.
+
+[source,cypher]
+----
+RETURN toString(localtime('10:00'))                        // Returns '10:00:00'
+RETURN toString(time('10:00Z'))                            // Returns '10:00:00Z'
+RETURN toString(localdatetime('2020-01-01T10:00'))         // Returns '2020-01-01T10:00:00'
+RETURN toString(datetime('2020-01-01T10:00:00.500Z'))      // Returns '2020-01-01T10:00:00.5Z'
+----
+
+Only the text made by `toString()` (and `toStringOrNull()`, `toStringList()` and `convert.toString()`) follows this rule. A temporal value that a query returns is still serialized as before, for example `"10:00"` for `localtime('10:00')` over HTTP.
+
+_(Since v26.12.1.)_ A `BINARY` value (a byte array, such as a `BINARY` property or a bytes parameter) has no text form: `toString()` refuses it with `TypeError: InvalidArgumentValue - toString() cannot convert byte[]`, as it does for a list or a node, `toStringOrNull()` answers `null`, and `toStringList()` answers `null` for such an element. Before, they answered Java's identity text of the array (`[B@e044818`), which differs from run to run (issue #12780).
+
 ---
 
 [[cypher-math-functions]]
@@ -498,6 +539,12 @@ Returns random float between 0 and 1.
 RETURN rand()  // Returns e.g. 0.7324...
 ----
 
+In an inline property map, `rand()` is drawn once per input row, and that one value both finds the node and checks it:
+`UNWIND range(1, 2000) AS j MATCH (a:N {k: toInteger(rand() * 10)})` over keys 0 to 9 matches one node per row. In
+`WHERE a.k = toInteger(rand() * 10)` the expression is drawn again for every candidate node, as the predicate is
+written, so an index on `k` is not used to answer it. _(Since v26.12.1, issue #12179: a value drawn to look the node up
+was drawn again to check it, so the match kept about one row in ten.)_
+
 ---
 
 [[cypher-list-functions]]
@@ -506,7 +553,7 @@ RETURN rand()  // Returns e.g. 0.7324...
 [[cypher-size]]
 ====== size()
 
-Returns the size of a list or string. A string is measured in Unicode characters, so an emoji counts as one (`left()`, `right()`, `substring()` and `char_length()` count the same way since v26.10.1).
+Returns the size of a list or string. A string is measured in Unicode characters, so an emoji counts as one (`left()`, `right()`, `substring()` and `char_length()` count the same way).
 
 [source,cypher]
 ----
@@ -610,10 +657,14 @@ never runs out of range before the bucket is physically full, so for almost ever
 reported instead of silently colliding with another id. Because the value is computed from the split, changing `arcadedb.opencypher.idBucketBits` alters the
 numeric output: encode and decode must use the same setting. For a stable, opaque identifier that does not depend on this setting, use `elementId()` instead.
 
-`id()` of a lightweight edge is `null`: a lightweight edge has no record, so there is no position to pack (_since v26.10.2_; earlier versions raised an error).
+`id()` of a lightweight edge is `null`: a lightweight edge has no record, so there is no position to pack (_since v26.10.2_; earlier versions raised an error). Use `elementId()` instead, which names the edge (_since v26.12.1_, see <<lightweight-edges,Lightweight Edges>>).
 ====
 
 From SQL, the numeric id can be resolved back to a record in O(1) with the `cypherRID()` function, e.g. `SELECT FROM cypherRID(:id)` (the inverse of `id()` / `.asCypherRID()`).
+
+A RID written as text compares with a number as the id it encodes: `1 = '#0:1'` is `true`, and the same reading applies to `IN` and to `<`, `<=`, `>`, `>=`. It is an ArcadeDB extension that keeps the legacy `WHERE id(n) = '#1:0'` form working (Neo4j answers `false` for a number against a text). Only a text that spells a RID is read this way, so `5 = '5'` stays `false`. A decimal number is compared as it is, without being truncated first: `1.0 = '#0:1'` is `true` and `1.5 = '#0:1'` is `false`.
+
+On a numeric property the answer is the same whether or not an index serves the predicate: with `P.id` a `LONG` property holding `1` on one vertex, `MATCH (p:P) WHERE p.id = '#0:1' RETURN p` and `WHERE p.id IN ['#0:1', '#0:2']` find that vertex with or without an index on `P.id`, and so does a `WHERE` equality on an indexed relationship property. An index on a `STRING` property still looks up the text as written. A property map in a pattern matched once per input row (after a leading `WITH` or `UNWIND`, as in `UNWIND ['#0:1'] AS r MATCH (p:P {id: r})`) still reads the text as a text and finds no vertex in a numeric property. _(Since v26.12.1: before, an index lookup answered no row where the same statement without the index answered the vertex, and `1.5 = '#0:1'` was `true`.)_
 
 [[cypher-labels]]
 ====== labels()
@@ -634,9 +685,9 @@ RETURN labels(n)  // Returns ['V']
 
 [NOTE]
 ====
-Before version 26.9.1, "no labels" was represented internally by the type name `V` (or `Vertex`), so a node created with no label and a node deliberately labeled `:V` were stored identically and both reported `labels(n) = []`. As of 26.9.1 this internal state uses a reserved type name instead, so `V`/`Vertex` become ordinary labels: existing vertices already stored under the old `V`/`Vertex` types will, after upgrading, report `labels(n)` as `['V']`/`['Vertex']` instead of `[]`.
+A database written by an earlier version can hold unlabelled nodes under the type name `V` (or `Vertex`), which that version used internally for "no labels". Those vertices report `labels(n)` as `['V']`/`['Vertex']` instead of `[]`.
 
-There is no automatic per-record migration, because the two cases were indistinguishable under the old storage convention — an existing `V`-typed vertex may be one that was genuinely created unlabelled, or one that was deliberately labeled `:V`. If a database's entire `V` (or `Vertex`) type was only ever used for unlabelled nodes, its schema type can be renamed to restore the pre-26.9.1 behavior for that whole type; consult ArcadeDB support before doing this on a database where the distinction is not already known.
+There is no automatic per-record migration, because the two cases are indistinguishable in such a database: an existing `V`-typed vertex may be one that was genuinely created unlabelled, or one that was deliberately labeled `:V`. If a database's entire `V` (or `Vertex`) type was only ever used for unlabelled nodes, its schema type can be renamed so that the whole type reports no labels again; consult ArcadeDB support before doing this on a database where the distinction is not already known.
 ====
 
 [[cypher-type]]
@@ -652,7 +703,7 @@ RETURN type(r)  // Returns e.g. 'KNOWS'
 
 [NOTE]
 ====
-As of 26.9.1, this check (and the equivalent one for `labels()`, `size()` and `length()`) is applied more precisely
+This check (and the equivalent one for `labels()`, `size()` and `length()`) is applied more precisely
 when the same variable name is reused later in the query with `WITH`. A query that called `type()` on a node and
 relied on a later `WITH` clause to mask the mistake now correctly reports the error instead of silently passing.
 ====
@@ -835,6 +886,52 @@ The Cypher `point()` function returns a map with the coordinates, the `crs` name
 `crs` and `srid` can be given explicitly and are derived from each other. A `crs` name is accepted in any letter case and
 returned in the spelling above. A pair that disagrees, or 2D/3D coordinates that do not match the `crs`/`srid`, raise an error.
 
+`x`/`y` (and `z`) with a geographic `srid` or `crs` (4326, 4979, `wgs-84`, `wgs-84-3d`) build the same point as
+`longitude`/`latitude` (and `height`): `point({x: 1, y: 2, srid: 4326}).longitude` is `1.0`. A map that has both `x`/`y`
+and `longitude`/`latitude` is built from `x`/`y`, as in Neo4j, and `z` wins over `height`. A coordinate must be finite:
+`Infinity` or `NaN` raises "Cannot create a point with non-finite coordinate values". A map with only one coordinate of
+its pair, such as `point({x: 1})` or `point({latitude: 1})`, raises "A map with keys [x] is not describing a valid point",
+while a coordinate given as `null` (`point({x: null, y: 2})`) still returns `null`. Unlike Neo4j, an unknown `crs` name
+or `srid` is kept as given.
+
+The keys of the map are read in any letter case, as in Neo4j: `point({X: 1, Y: 2, Z: 3})` builds the same point as
+`point({x: 1, y: 2, z: 3})`, and the same goes for `longitude`, `latitude`, `height`, `crs` and `srid`. Two spellings of one
+field, such as `point({x: 1, y: 2, X: 3})`, are refused as a duplicate. A key that is no field of a point is ignored.
+
+[NOTE]
+====
+Since v26.12.1. Before, `point({x: 1, y: 2, srid: 4326})` had a `null` `longitude` and `latitude`, a map with both
+spellings built the WGS-84 point from `longitude`/`latitude`, non-finite coordinates were accepted and an incomplete map
+returned `null` (issue #12276). Before, the keys were read in lower case only: `point({X: 1, Y: 2})` was refused, and a
+`Z`, `Height`, `CRS` or `SRID` was dropped, so a 3D or WGS-84 point was built as a 2D cartesian one (issue #15229).
+====
+
+`ORDER BY`, `min()` and `max()` order points as Neo4j does: by coordinate reference system (srid 4326, 4979, 7203, 9157),
+then by x (`longitude`), y (`latitude`) and z (`height`). A point sorts after an ordinary map. Points are not comparable
+with `<` and `>` (the answer is `null`); `<=` and `>=` are `true` for two equal points and `null` otherwise.
+
+[NOTE]
+====
+Since v26.12.1. Before, points were ordered as maps: a WGS-84 point by `latitude` first, a WGS-84-3D point by `height`
+first, and points of different systems by their number of keys. `p <= p` and `p >= p` were `null` (issue #12274).
+====
+
+`point.distance(p1, p2)` returns the Euclidean distance between two Cartesian points and the distance in meters between two
+WGS-84 points, on a sphere of radius 6,378,140 m as Neo4j does. For two WGS-84-3D points it includes the `height`: the surface
+arc is taken at the mean height of the two points and the height difference is added as the other side of a right triangle,
+so two points 1,000 m apart vertically are 1,000 m apart. `point.withinBBox(p, lowerLeft, upperRight)` also checks `z`
+(`height`) when all three points are 3D. Both functions return `null` when a 2D point is mixed with a 3D point, or a
+geographic point with a Cartesian one. Two WGS-84 points on opposite sides of the earth are half the earth apart, about
+20,037,508 m. _(Since v26.12.1; before, some of those pairs answered `null`)_
+
+[NOTE]
+====
+Since v26.12.1. Before, both functions ignored the `height` of WGS-84-3D points and `point.withinBBox()` ignored `z` too, a
+mix of 2D and 3D points gave a result instead of `null`, and `point.distance()` used an Earth radius of 6,371,000 m, so every
+geographic distance is now about 0.11% longer. The SQL `geo.*` functions and the bare `distance()` shown above keep the
+6,371 km radius (issue #12273).
+====
+
 [NOTE]
 ====
 Up to 26.10.2 the `crs` names were `WGS-84`, `WGS-84-3D` and `cartesian-3D`. They are now the lower-case names Neo4j uses
@@ -971,6 +1068,8 @@ For the complete function reference, see <<extended-functions>>.
 | `CONTAINS` | Substring match | `WHERE n.name CONTAINS 'son'`
 | `=~` | Regular expression | `WHERE n.phone =~ '[0-9]{3}-[0-9]{4}'`
 |===
+
+NOTE: _(Since v26.12.1)_ The four operators answer `null` (unknown) when the value or the pattern is not a string, so `n.age =~ '4.*'` on a stored number or boolean selects no row, as in Neo4j. Up to 26.11.1 `=~` matched the text of the value (the number `42` matched `'4.*'`).
 
 NOTE: `MATCH (n:Label) RETURN min(n.prop)` (and `max`) reads one end of the index when `prop` has an ordered index on `Label` and the query has no other clause. A `WHERE` that is only a range of the same property (`WHERE n.prop > 500000`, `<`, `>=`, `<=`) reads the first matching entry of the range instead of the whole range. SQL does the same for `SELECT min(prop) FROM Type WHERE prop > 500000`. A range bound that is `null` matches nothing, with or without an index.
 

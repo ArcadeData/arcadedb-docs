@@ -30,6 +30,8 @@ intentionally *not* row aggregates (unlike the scalar SQL `variance()`/`stddev()
 
 Aggregate function: element-wise sum of vectors.
 
+The running sum is kept in double precision and converted to float once, at the end, so a sum over many rows does not lose precision along the way. A true sum beyond the float range (about `3.4e38`) is returned as `Infinity` _(since v26.12.1; before, the running sum was a float and stopped growing next to its addends: a million rows of `0.1` summed to `100958.34` instead of `100000.0`)_.
+
 *Syntax:* `vector.sum(<field>)`
 
 *Returns:* Vector - Sum of all vectors
@@ -45,6 +47,8 @@ SELECT vector.sum(embedding) FROM documents
 ====== vector.avg()
 
 Aggregate function: element-wise average of vectors.
+
+The running sum is kept in double precision, and the average is divided and converted to float once, at the end. The average is therefore exact to float precision however many rows there are, and it stays finite when only the sum is beyond the float range (the average of `3e38` and `3e38` is `3e38`) _(since v26.12.1; before, the running sum was a float: a million rows of `0.1` averaged `0.10095834`, and the average of two rows of `3e38` was `Infinity`)_. `vector.recommend()` averages its example embeddings the same way.
 
 *Syntax:* `vector.avg(<field>)`
 
@@ -230,7 +234,7 @@ vector.neighbors(<index-spec>, <query-vector>, <k>, { <option>: <value>, ... })
 | Key | Type | Description
 | `efSearch` | Integer | Same semantics as the positional form.
 | `filter`   | List of RIDs or RID strings | Restricts the search to the provided set of records. Useful to combine a vector search with a logical filter: first select the candidate RIDs, then pass them as `filter`. An empty list (or a subquery that returns no rows) matches nothing, so the function returns no results. Omit the option, or pass `null`, to search without a restriction. Unknown keys are rejected.
-| `where`    | Map or String | Restricts the search to the records that satisfy a predicate, tested on each candidate as the search meets it: a map of property to value, every entry of which must hold with the SQL `=` semantics (`{ embed_space: :space }`, nested paths such as `meta.source` allowed), or a SQL condition (`'year >= :minYear AND lang = :lang'`, whose parameters are the query's). Unlike a `filter` subquery it does not load every record in scope and list its RID on every call: only the candidates the search considers are loaded, once each. Combined with `filter`, a candidate must be in the list and satisfy the predicate. Also accepted by `vector.sparseNeighbors`. Since 26.11.1.
+| `where`    | Map or String | Restricts the search to the records that satisfy a predicate, tested on each candidate as the search meets it: a map of property to value, every entry of which must hold with the SQL `=` semantics (`{ embed_space: :space }`, nested paths such as `meta.source` allowed), or a SQL condition (`'year >= :minYear AND lang = :lang'`, whose parameters are the query's, and in which only statements that read can be nested). Unlike a `filter` subquery it does not load every record in scope and list its RID on every call: only the candidates the search considers are loaded, once each. Combined with `filter`, a candidate must be in the list and satisfy the predicate. Also accepted by `vector.sparseNeighbors`. Since 26.11.1.
 | `groupBy`  | String | Diversifies the answer by a property: `k` becomes the number of distinct values of that property to return rather than the number of rows, and at most `groupSize` rows are returned per value. Supports nested paths (`meta.source`). Records whose property is missing share the single `null` group.
 | `groupSize` | Integer | Rows to return per group when `groupBy` is set. Defaults to `1`, so the answer is the `k` nearest records with `k` distinct values. Must be `>= 1`; ignored when `groupBy` is absent.
 | `maxDistance` | Number | Drops neighbors further than this distance, turning the query into a radius search bounded by `k`. The result may legitimately hold fewer than `k` rows. Defaults to no bound.
@@ -322,6 +326,8 @@ which can indicate a damaged index graph that `REBUILD INDEX` repairs.
 The options map rejects unknown keys with a descriptive error to catch typos, for example passing `{ efsearch: 500 }` (lowercase) will fail. Keys are case sensitive.
 ====
 
+NOTE: Since 26.12.1, a search through an index that lacks the bucket index of a bucket holding records (a server killed during `DROP INDEX` of a multi-bucket vector index leaves this state) fails with an `IndexException` that names the index and those buckets, instead of answering only the records of the other buckets. The same applies to `db.index.vector.queryNodes()`, the Cypher `SEARCH` clause and `select().nearestTo()`. Drop the index and create it again to repair it.
+
 *Cypher Usage:*
 
 The recommended way to use vector search from Cypher is via `CALL`, which uses the HNSW index for fast approximate nearest neighbor search:
@@ -364,7 +370,7 @@ SELECT vector.neighbors('EMBEDDING[vector]', :queryVector, 10)
 [[vector-normalize-ext]]
 ====== vector.normalize()
 
-Normalizes vector to unit length (L2 norm = 1.0).
+Normalizes vector to unit length (L2 norm = 1.0). The magnitude is kept in double precision and each component is divided by it, so a vector keeps its direction however large or small its components are, including a magnitude outside the float range _(since v26.12.1; before, `vector.normalize([3e38, 3e38])` returned `[0.0, 0.0]` and `vector.normalize([1e-45, 0])` returned `[Infinity, NaN]`, instead of `[0.70710677, 0.70710677]` and `[1.0, 0.0]`)_. A zero vector has no direction and is returned as it is.
 
 *Syntax:* `vector.normalize(<vector>)`
 
@@ -546,11 +552,11 @@ Fuses the ranked rows of two or more sources into one ranking, server-side. See 
 |===
 | Key | Type | Description
 | `fusion` | String | `RRF` (default), `DBSF` or `LINEAR`.
-| `k` | Integer | RRF constant. Defaults to `60`.
+| `k` | Integer | RRF constant. Defaults to `60`. `0` is allowed (each term is then `1/rank`); a negative value is refused with an error _(since v26.12.1; before, it gave `Infinity` or put the worst-ranked results first)_.
 | `weights` | List of numbers | One weight per source. Defaults to `1.0` for each.
 | `groupBy` | String | Keeps at most `groupSize` rows per value of this property.
 | `groupSize` | Integer | Rows per group when `groupBy` is set. Defaults to `1`.
-| `limit` | Integer | Maximum number of rows returned. Defaults to no limit: every fused candidate is returned, and loaded.
+| `limit` | Integer | Maximum number of rows returned. Defaults to no limit (omit it, or pass `null`): every fused candidate is returned, and loaded. `0` returns no row and a negative value is refused with an error _(since v26.12.1; before, both returned every row)_. The `limit` of `vector.boost()` and the `k` of `vector.mmr()` follow the same rule.
 |===
 
 *Returns:* List - One row per fused record, with its properties and the fused `score`, best first.
@@ -650,7 +656,7 @@ rank, never `k`.
 
 *Parameters:*
 
-* `k` - Center rank constant (default: 60), via `{ k: <long> }`
+* `k` - Center rank constant (default: 60), via `{ k: <long> }`. It must not be negative: a negative `k` is refused with an error _(since v26.12.1)_.
 
 *Returns:* Double - RRF score
 
