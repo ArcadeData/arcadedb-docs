@@ -88,8 +88,29 @@ NOTE: A warning `WARNING: Using incubator modules: jdk.incubator.vector` in the 
 
 By default, the following components start with the server:
 
-- JMX Metrics, to monitor server performance and statistics (served via port 9999).
 - HTTP Server, that listens on port 2480 by default. If port 2480 is already occupied, then the next is taken up to 2489.
+
+[[remote-jmx]]
+*Remote JMX.* _(Since v26.12.1)_ `bin/server.sh`, `bin/server.bat` and the Docker image no longer open a remote JMX port.
+Earlier versions started every server with a JMX agent on ports 9999 and 9998, reachable from any host, with authentication and SSL disabled.
+A JMX client can invoke any MBean of the JVM, so that agent gave whoever reached the port code execution inside the server process.
+Local tools such as `jconsole`, VisualVM and `jcmd` still attach to a running server without any setting, as the same operating system user, and the server metrics are served over HTTP (Prometheus) when `arcadedb.serverMetrics` is enabled.
+
+To open remote JMX, pass the JVM flags in the `ARCADEDB_JMX` environment variable with authentication and SSL on, and publish the ports yourself when running in Docker:
+
+[source,shell]
+----
+$ export ARCADEDB_JMX="-Dcom.sun.management.jmxremote.port=9999 \
+    -Dcom.sun.management.jmxremote.rmi.port=9998 \
+    -Dcom.sun.management.jmxremote.authenticate=true \
+    -Dcom.sun.management.jmxremote.password.file=/path/to/jmxremote.password \
+    -Dcom.sun.management.jmxremote.access.file=/path/to/jmxremote.access \
+    -Dcom.sun.management.jmxremote.ssl=true \
+    -Djavax.net.ssl.keyStore=/path/to/keystore -Djavax.net.ssl.keyStorePassword=..."
+$ bin/server.sh
+----
+
+When the server finds a remote JMX agent with authentication disabled, however it was configured (`ARCADEDB_JMX`, `JAVA_OPTS` or a `com.sun.management.config.file`), it logs a `SEVERE` message at startup and records it in the server event log.
 
 In the output above, the name `ArcadeDB_0` is the server name.
 By default, `ArcadeDB_0` is used.
@@ -203,8 +224,6 @@ _(Since v26.10.2.)_ A long-lived connection keeps the user it authenticated as, 
 * *Redis*: a deleted or re-passworded user is logged out: the command, and every later one, is refused with `NOAUTH Authentication required.` until the client sends `AUTH` again.
 * *`/ws`*: every frame re-checks the user, for change-event subscriptions and insert sessions alike. A deleted or re-passworded user gets an `error` frame and the connection is closed with code `1008` ("Principal is no longer valid"); see <<websocket-insert-session,Streaming Inserts over WebSocket>> for what happens to an open insert session.
 
-In v26.10.1 and earlier these connections kept the access they had at login until they disconnected.
-
 [[server-default-databases]]
 ===== Create default database(s)
 
@@ -225,6 +244,8 @@ NOTE: A default database without users still needs to include empty brackets, ie
 
 Since 26.12.1 (issue #11269) a credential with more than three `:`-separated fields is refused with a warning, and neither creates the user nor grants it the database: before, a password written with a raw `:` was cut at it, the text after it became the group (`mypass:admin` meant the password `mypass` in the `admin` group) and the rest was dropped. A credential with an empty user name or password is refused the same way, and so is an entry with text after its `]` that does not open a `{...}` command list, which is what a raw `]` inside a password leaves behind. A password containing a sequence like `%41` now decodes to a different password: an existing user is then reported with the `already exists with a different password` warning and keeps its password, so write such a `%` as `%25`.
 
+A credential that carries a password creates the user when there is none, so its user name must follow the rules of a user name (see <<users,Security - Users>>): no leading or trailing whitespace, no two whitespace characters in a row and no control character. A credential whose user name does not is refused the same way, with a warning that says what is wrong with the name.
+
 The users are written to `config/server-users.jsonl` before they take effect. Since 26.11.1 (issue #10535) a start that has to add a user, or to give an existing user access to the database or one more group, and cannot write that file (a read-only configuration directory, such as a Kubernetes ConfigMap mount) stops with an error naming the file, and nothing is granted in memory that is not on disk. A user that already holds the database under the group the entry names is left alone and nothing is written, so once the first start has made the grants the same entry starts on a read-only directory. Before, the grant of an existing user stayed in force in memory and the failed write was logged as `already exists with a different password`.
 
 An entry the server cannot parse (no `[...]` block, a `[` or a `{` never closed) stops the list there: that entry and the ones
@@ -239,12 +260,12 @@ any copy already on disk (e.g. `-Darcadedb.server.defaultDatabases=Universe[albe
 ====
 In a cluster, `restore:` acts on the node that is starting and on that node only: the other nodes keep their current copy of the
 database and are not told anything. This is intentional - it is per-node boot configuration, so a rolling restart does not wipe
-the database cluster-wide - but it does mean a node can come back with different content than its peers. Since 26.10.1 the server
+the database cluster-wide - but it does mean a node can come back with different content than its peers. The server
 logs a WARNING naming the database whenever this replaces a replicated one, so the divergence is visible in the log.
 ====
 
-A client can reach the server while it is still booting and start a backup, restore or import of the same database. Since 26.10.1
-the `restore:` command waits for that operation to finish instead of refusing at once, for up to
+A client can reach the server while it is still booting and start a backup, restore or import of the same database.
+The `restore:` command waits for that operation to finish instead of refusing at once, for up to
 `arcadedb.server.startupRestoreSlotWaitMs` (60000 ms by default). While it waits the server logs at INFO:
 
 ----
@@ -350,6 +371,17 @@ A database closed with `close database`, being restored or being dropped is stil
 
 NOTE: Before v26.11.1, with `arcadedb.server.databaseLoadAtStartup=false`, these surfaces answered as if a database not opened yet
 did not exist: it was missing from the listings and an existence check answered `false` until a request opened it.
+
+[[server-reserved-database-names]]
+===== Reserved database names
+
+A name that starts with a dot, and the name `lost+found`, are reserved for the server's own use: do not give one to a database of
+your own. The database listings leave these names out. A directory of the database directory that holds no database (neither a
+`schema.json` nor a `schema.prev.json` file) is not a database either, whatever its name.
+
+Every protocol (HTTP, Postgres, BOLT, gRPC, Redis, MongoDB, MCP and Gremlin) resolves the database a client names with these rules.
+A reserved name, or a directory that holds no database, is answered as a database the server does not have (see
+<<http-open-on-demand>>), and nothing is opened or created in it.
 
 ===== Logging
 

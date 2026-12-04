@@ -4,7 +4,7 @@
 ArcadeDB provides an automatic backup scheduler that runs as a server plugin.
 This feature allows you to configure scheduled backups for all databases with flexible scheduling options, tiered retention policies, and high availability cluster support.
 
-The auto-backup scheduler is activated when a `backup.json` configuration file exists in the server's configuration directory: `config/` under the server root by default, or the directory set by `arcadedb.server.configDirectory` (since v26.10.1).
+The auto-backup scheduler is activated when a `backup.json` configuration file exists in the server's configuration directory: `config/` under the server root by default, or the directory set by `arcadedb.server.configDirectory`.
 
 ===== Features
 
@@ -172,13 +172,6 @@ of every tier, and deletes the backups no tier keeps (the most recent backup is 
 For example, with `hourly: 24`, it keeps one backup per hour for the last 24 hours. Weeks are ISO weeks, starting on
 Monday, so a week that spans a year end is one bucket.
 
-[NOTE]
-====
-Since v26.10.1. Before, a weekly bucket was labelled by calendar year plus ISO week number, so the last days of
-December and the first week of January of the same year shared one bucket and a recent backup could be deleted in
-favor of one a year older.
-====
-
 ====== Per-Database Overrides
 
 The `databases` section allows overriding any default setting for specific databases.
@@ -309,7 +302,7 @@ backups/
 The backup filename format is: `<database>-backup-<YYYYMMDD>-<HHMMSSmmm>.zip`, where the last three digits are
 milliseconds.
 
-NOTE: Before 26.9.1 the name stopped at the second. Archives created by an older version keep their name and are still
+NOTE: Archives created by an older version, whose name stops at the second, keep their name and are still
 listed and rotated normally, so nothing needs to be renamed after an upgrade.
 
 ===== Monitoring
@@ -387,14 +380,10 @@ that exists but cannot be reached or listed fails the command with an error nami
 
 [NOTE]
 ====
-Since 26.10.1 the SQL `BACKUP DATABASE` statement is on this chain too. Before that it read
-`arcadedb.server.backupDirectory` directly, so whenever `config/backup.json` named a different directory the archive
-it wrote landed where `list backups` did not look and `delete backup` and `restore backup` could not reach: invisible
-through the API and never retention-pruned.
-
-As a consequence `BACKUP DATABASE` now fails, rather than quietly writing elsewhere, when the configured directory
+The SQL `BACKUP DATABASE` statement is on this chain too.
+As a consequence `BACKUP DATABASE` fails, rather than quietly writing elsewhere, when the configured directory
 fails the validation above. Embedded databases and remote connections are unaffected: with no server configuration in
-play the statement uses `arcadedb.server.backupDirectory` exactly as before.
+play the statement uses `arcadedb.server.backupDirectory`.
 ====
 
 Retention runs only while the scheduler is enabled: with auto-backup off, an on-demand archive stays on disk until it is
@@ -402,6 +391,17 @@ removed with `delete backup`. While it is enabled, both on-demand entry points -
 `BACKUP DATABASE` statement - prune the database's directory after a successful backup with its effective policy, including
 for a database that is not named in the configuration (the `defaults` retention applies). Only archives named
 `<database>-backup-<timestamp>.zip` are subject to retention; one named with `BACKUP DATABASE '<name>'` is never deleted by it.
+
+A backup writes its archive as `<archive name>.partial` (`<name>.zip.partial` for the default name) and renames it once it
+is complete, so a backup killed while writing (`kill -9`, the process running out of memory) leaves the `.partial` file
+behind. No backup command lists, deletes or restores such a file. _(Since v26.12.1)_ every successful on-demand backup,
+`trigger backup` or SQL `BACKUP DATABASE`, deletes from that database's directory the `.partial` files that have not been
+written for one hour, whether or not auto-backup is enabled. This covers the partial archive of a backup given a name of
+its own too, whatever that name is: `BACKUP DATABASE 'nightly.bak'` and `BACKUP DATABASE 'nightly'` leave
+`nightly.bak.partial` and `nightly.partial`, which are swept like `mybackup.zip.partial`. A more recent one may belong to a
+backup still running and is kept. Because the directory belongs to the server, any `.partial` file placed there by hand
+is swept as well once it is an hour old. Previously these files were only removed by the retention of an enabled
+scheduler, so with auto-backup off (the default) they piled up until removed by hand.
 
 ====== One Backup at a Time
 

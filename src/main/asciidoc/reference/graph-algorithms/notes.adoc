@@ -20,7 +20,7 @@ Where supported, the `direction` parameter controls which edges are considered:
 - `"IN"` — only incoming edges to each vertex
 - `"BOTH"` — edges in either direction (default for most algorithms; `algo.pagerank` defaults to `"OUT"`)
 
-The value is case-insensitive. As of version 26.9.1, any other value is rejected with an error:
+The value is case-insensitive. Any other value is rejected with an error:
 
 [source,cypher]
 ----
@@ -55,6 +55,27 @@ YIELD node, score
 
 Since v26.11.1 a key the procedure does not know is refused with an error that lists the accepted ones, rather than ignored: every key is optional, so a misspelt one (`maxIteration`, `weightProprety`) used to run with the default in its place and answer a plausible-looking result.
 
+A `direction` or a `weightProperty` that is not a string is the caller's error: HTTP 400 with a message naming the option, such as `algo.fastrp(): direction must be a string, one of OUT, IN or BOTH, got 1` or `algo.pagerank(): weightProperty must be a string, got Long`. This applies to `direction` of `algo.fastrp`, `algo.graphsage`, `algo.hashgnn`, `algo.maxKCut` and `algo.node2vec`, and to `weightProperty` of `algo.pagerank`, `algo.louvain` and `algo.maxKCut`. _(Since v26.12.1, issue #12927; before, it was answered as an internal error, HTTP 500)_
+
+===== Numeric Parameter Ranges
+
+A real-valued parameter that has a domain is checked before the algorithm runs. A value outside it, `NaN` and infinity included, is the caller's error: HTTP 400 with a message naming the procedure, the parameter and the value, such as `algo.articleRank(): dampingFactor must be between 0.0 and 1.0, got 5.0` or `algo.leiden(): resolution must be a finite number, not negative, got NaN`. The boundary values (`0.0` and `1.0`, or a `tolerance` of `0.0`) are accepted.
+
+[cols="3,3,3", options="header"]
+|===
+| Parameter | Procedures | Accepted values
+
+| `dampingFactor` | `algo.pagerank`, `algo.articleRank`, `algo.personalizedPageRank` | 0.0 to 1.0
+| `decayFactor` | `algo.simRank` | 0.0 to 1.0
+| `propagationProbability` | `algo.influenceMaximization` | 0.0 to 1.0
+| `threshold` | `algo.slpa` | 0.0 to 1.0
+| `tolerance` | `algo.pagerank`, `algo.articleRank`, `algo.personalizedPageRank`, `algo.katz`, `algo.hits`, `algo.eigenvector`, `algo.louvain` | finite, not negative
+| `alpha` | `algo.katz` | finite, not negative
+| `resolution` | `algo.leiden` | finite, not negative
+|===
+
+_(Since v26.12.1, issue #12952; before, such a value was used as it came and answered meaningless numbers without an error, such as negative PageRank scores for a `dampingFactor` of `5.0`, or one community for a `resolution` of `NaN`. A query that passes one of these values outside its range now fails instead of returning them)_
+
 ===== Memory Considerations
 
 Algorithms marked *CPU+RAM* build in-memory data structures that scale with V² or E²:
@@ -67,13 +88,14 @@ Algorithms marked *CPU+RAM* build in-memory data structures that scale with V² 
 | `algo.maxFlow` | O(V²) capacity matrix
 | `algo.kShortestPaths` | O(V + E) adjacency, k × path length searches
 | `algo.simRank` | O(V²) similarity matrix
-| `algo.hierarchicalClustering` | O(V²) similarity pairs
 | `algo.triangleCount` | O(V²) neighbor bit-matrix
-| `algo.knn` | O(V²) neighbor bit-matrix
-| `algo.kTruss` | O(V²) neighbor bit-matrix (built twice, once per decomposition pass)
-| `algo.clique` | O(V²) neighbor bit-matrix, plus a search stack that can itself reach O(V²) at its deepest point
+| `algo.knn` | O(V + E) neighbour sets, plus two node-sized counters (a neighbour bit-matrix before v26.12.1)
+| `algo.kTruss` | O(V + E) sorted neighbour sets and edge arrays (two neighbour bit-matrices before v26.12.1)
+| `algo.clique` | O(V + E) sorted neighbour sets, plus a search stack bounded by the neighbourhood each search starts from (a neighbour bit-matrix before v26.12.1)
 |===
 
-As of version 26.9.1, every allocation above — including the graph itself (the loaded vertex list, its RID index, and the adjacency list every procedure builds from it, not only the table in this list) — is checked against the `arcadedb.cypher.algoMaxWorkingMemory` setting before it is allocated, and the call is refused with a client error naming the offending component rather than risking an `OutOfMemoryError`. Because the setting now also covers the graph load itself, a call that used to succeed under a given limit may now be refused if the graph alone consumes a large share of that limit — raise the setting if a call that previously worked starts being refused after upgrading. Since v26.11.1 the default (0) sizes the budget at each call from the heap the call can actually get: half of the heap free after the last collection plus the page cache, which the call takes back from the cache before it allocates, and never less than one eighth of the maximum heap (64 MB at least). Before v26.11.1 the default was that fixed eighth, which refused calls the heap had room for, such as `algo.wcc()` on a 2 GB heap over a graph whose adjacency needed 280 MB (issue #11011). A positive value is still a fixed budget.
+Every allocation above — including the graph itself (the RIDs of the vertices it loads when no Graph Analytical View covers it, and the adjacency list every procedure builds from it, not only the table in this list) — is checked against the `arcadedb.cypher.algoMaxWorkingMemory` setting before it is allocated, and the call is refused with a client error naming the offending component rather than risking an `OutOfMemoryError`. Because the setting now also covers the graph load itself, a call that used to succeed under a given limit may now be refused if the graph alone consumes a large share of that limit — raise the setting if a call that previously worked starts being refused after upgrading. Since v26.11.1 the default (0) sizes the budget at each call from the heap the call can actually get: half of the heap free after the last collection plus the page cache, which the call takes back from the cache before it allocates, and never less than one eighth of the maximum heap (64 MB at least). Before v26.11.1 the default was that fixed eighth, which refused calls the heap had room for, such as `algo.wcc()` on a 2 GB heap over a graph whose adjacency needed 280 MB (issue #11011). A positive value is still a fixed budget.
+
+Since v26.12.1 a call that no Graph Analytical View serves holds only the RID of every vertex (16 bytes each) and reads a vertex record when it needs one. Before, it held every vertex record and an index over them, which took several times what the call reserved, so two calls at once could each pass the check and then run out of heap instead of the second being refused (issue #12554).
 
 For graphs with more than a few thousand vertices, these algorithms may still require significant heap space even within the budget.

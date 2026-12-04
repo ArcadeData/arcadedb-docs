@@ -1,5 +1,6 @@
 [[sql-indexes]]
-==== Indexes
+==== SQL Indexes
+:description: Manage ArcadeDB indexes with SQL: CREATE INDEX for unique, non-unique, full-text and vector indexes, plus REBUILD INDEX, COMPACT INDEX and DROP INDEX.
 
 [[sql-create-index]]
 ===== SQL - `CREATE INDEX`
@@ -98,6 +99,10 @@ NOTE: With the default `SKIP`, an ascending `ORDER BY` on an indexed property ha
 
 NOTE: A unique index does not regard derived types or embedded documents of the indexed type.
 
+NOTE: A property declared `EMBEDDED` cannot be indexed as a whole by `UNIQUE` or `NOTUNIQUE`: an embedded document has no order, so the statement is refused with an `IndexException`. Index a field of it through a nested path instead, `+CREATE INDEX ON D (`p.x`) NOTUNIQUE+`. Since v26.12.1; before, the index was accepted and the second insert failed at commit with a `ClassCastException`.
+
+NOTE: A `FULL_TEXT` or `GEOSPATIAL` index defined on a property that is not a `STRING` is the caller's mistake: the statement is refused with an `IllegalArgumentException` (`Full text index can only be defined on STRING properties, found: INTEGER`), `400` over HTTP, before anything is built. _(Since v26.12.1, issue #12809; before, it was answered as an internal error, HTTP `500`, and embedded Java code got the `IndexException` of a failed index build.)_
+
 NOTE: While `CREATE INDEX` is still building the index, queries do not use it: `SELECT`, `database.select()` and Cypher scan the type instead, so their results are complete, and `lookupByKey()` answers as if the index did not exist yet. Queries use the index as soon as the command completes. Since 26.10.2.
 
 NOTE: A transaction that began before the index was created, in another session or as an outer transaction of the caller, and wrote to the indexed type, does not hold up `CREATE INDEX` and is not left out of the index: the build indexes the committed state, and that transaction queues the entries of the new index for what it wrote when it commits, as if the index had existed when it saved the records. A `UNIQUE` index refuses that commit with a `DuplicatedKeyException` if another record took the key in the meantime. A transaction that wrote to the same bucket both before and after the index was created is refused at its commit with a retryable `ConcurrentModificationException` instead, because it cannot tell the entries it queued from the ones it owes: the retry finds the index there from its first write. An outer transaction that owes entries cannot be committed while a transaction nested inside it is still open (`TransactionException`): commit or roll back the innermost one first. Since 26.11.1; before, such a record was missing from every index-backed query and a `UNIQUE` index accepted a duplicate of its key.
@@ -142,6 +147,15 @@ ArcadeDB> SELECT FROM Movie WHERE actors = 'Keanu Reeves'
 ----
 
 The key type of a `BY ITEM` index is the declared item type of the list (`LIST OF DOUBLE` is keyed as DOUBLE), so `WHERE prices CONTAINS 7` finds a stored `7.0` with or without the index. A list without a declared item type is keyed as STRING. An index created before this rule keeps its STRING keys until it is rebuilt (`REBUILD INDEX`).
+
+* A composite index can expand more than one collection: several `BY KEY` / `BY VALUE` properties, of different maps or of the same one, and `BY ITEM` properties of one list next to them. A record is indexed under every combination of the elements, so a conjunction of membership tests uses the index:
+
+----
+ArcadeDB> CREATE INDEX ON Doc (m1 BY KEY, m2 BY VALUE) NOTUNIQUE
+ArcadeDB> SELECT FROM Doc WHERE m1 CONTAINSKEY 'k1' AND m2 CONTAINSVALUE 'wanted'
+----
+
+The index holds one entry per key of `m1` times value of `m2`, so it grows with the product of the two sizes. A record whose collection has no element has no entry, which is why a filter that leaves such a column out (`WHERE m1 CONTAINSKEY 'k1'` alone) is answered without this index. _(Since v26.12.1: before, only the last modified property was expanded and the others were indexed as whole collections, so the index answered such a query with no rows. Rebuild an existing index of this shape with `REBUILD INDEX`.)_
 
 * Create a series of properties and on them create a composite index:
 
@@ -478,6 +492,8 @@ CREATE INDEX ON Doc (tokens, weights) LSM_SPARSE_VECTOR
 
 The two parallel array properties carry the non-zero dimension ids and matching weights for each record. `dimensions` declares the vocabulary cap and rejects out-of-range ids at write time (set to `0` to disable the cap). `modifier: 'IDF'` enables Robertson-Sparck-Jones IDF weighting at query time; omit it (or set to `'NONE'`) for plain dot-product scoring.
 
+NOTE: _(Since v26.12.1.)_ With `modifier: 'IDF'` on a type that has sub types, the weight of a dimension counts the records holding it and the total number of records over the same population: the buckets of the type and of its sub types. Before, the total left out the records of the sub types, so a dimension the sub types held more often than the type had records got a negative weight and `vector.sparseNeighbors` was refused with `query weights must be non-negative`, and in the other cases the scores were silently wrong. As the weights are made of what every bucket of the index holds, an IDF search of a sub type needs the read permission on its super type as well. A search without the modifier is unchanged.
+
 `weightQuantization` controls how posting weights are stored on disk, bringing the sparse index to parity with the dense `LSM_VECTOR` index's quantization knob:
 
 [%header,cols="1,3"]
@@ -515,7 +531,7 @@ applies to `groupBy` searches as well.
 | `2` for `INT8` and `FP16`, off for `FP32` (whose stored weights are already exact). On the BigANN sparse track (SPLADE, top-10) this takes `INT8` recall from 0.995 to 1.0, for 10-20% more query time.
 
 | `0`
-| Off: results are ranked by the quantized scores, as before v26.10.1.
+| Off: results are ranked by the quantized scores.
 
 | `1`
 | Exact scores for the returned results, without widening the candidate set.
@@ -574,7 +590,9 @@ use the blocking rebuild described above.
 
 NOTE: Since 26.11.1 an index missing the part of one of its type's buckets (for example after a rebuild interrupted by an older
 version) is reported with `valid = false`, queries do not use it and `COMPACT INDEX` refuses it. The server logs which buckets are
-missing at startup; `REBUILD INDEX <index-name>` fills them without blocking the database. Index files left behind by an
+missing at startup; `REBUILD INDEX <index-name>` fills them without blocking the database. A vector index cannot be given a
+missing bucket index in place: for it `REBUILD INDEX` drops the index and creates it again, with the blocking rebuild described
+above _(since 26.12.1, issue #13350; before, it failed with `cannot await a fill`)_. Index files left behind by an
 interrupted rebuild are deleted at the next startup, with one warning each. Since 26.12.1 no query planner uses such an index
 (SQL, Cypher, the Java `select()` API, the MongoDB wire protocol): the query falls back to a scan and answers every row, where
 some of them used to return short results from it. `database.lookupByKey()` on it raises an `IllegalArgumentException` naming
@@ -587,7 +605,7 @@ super type's own buckets from the index.
 
 NOTE: During normal operations an index rebuild is not necessary. Rebuild an index only if it breaks.
 
-NOTE: If the rebuild fails (for example because a stored record has a null key and the index null strategy is `ERROR`), the statement reports the error and the index is put back as it was, with its unique constraint. If the original null strategy cannot be applied to the stored data, the index is restored with `SKIP` and the original strategy is set in memory only, so after a restart it uses `SKIP` again. Since 26.10.1.
+NOTE: If the rebuild fails (for example because a stored record has a null key and the index null strategy is `ERROR`), the statement reports the error and the index is put back as it was, with its unique constraint. If the original null strategy cannot be applied to the stored data, the index is restored with `SKIP` and the original strategy is set in memory only, so after a restart it uses `SKIP` again.
 
 TIP: To build a large `LSM_TREE` index (unique or non-unique) over data that is already loaded (single-server, no active transaction), the Java API offers a much faster offline *sorted bulk build* that constructs the index directly in compacted form. See <<index-sorted-bulk-build,Sorted bulk build>>.
 
@@ -684,12 +702,21 @@ index is dropped. It returns one row per index dropped (the per-bucket indexes i
 compatibility). Since 26.11.1; before, it dropped the indexes one at a time, so a refusal left the indexes before it dropped, and the
 rows carried the name in `bucketName` only.
 
+An index that is being compacted (by the background compaction that follows writes, or by <<sql-compact-index,`COMPACT INDEX`>>) cannot be
+dropped. The statements that drop indexes (`DROP INDEX`, `DROP INDEX *`, `DROP PROPERTY ... FORCE`, `TRUNCATE TYPE`) check every index they are
+going to drop before they drop the first one: if one of them is being compacted, the statement is refused with a retryable `NeedRetryException`
+that names the index and says `Nothing was changed`, and it goes through when you retry once the compaction is over. _(Since v26.12.1, issue #14320.
+Before, the indexes in front of the busy one were already dropped when the refusal came, and a refused `TRUNCATE TYPE` never rebuilt them.)_
+
 NOTE: An index on a type is made of one bucket index per bucket of the type (for example `S_0_4559193709411875`, the part of
 `S[k]` on one bucket). `DROP INDEX` naming one of those bucket indexes, from SQL or Cypher, is refused with a `SchemaException`
 (`Index 'S_0_4559193709411875' is the bucket index of index 'S[k]' and cannot be dropped alone: ... Drop 'S[k]' instead`), since
 the type index would miss every record of that bucket. Drop the type index itself, which drops all its bucket indexes.
 _(Since v26.12.1, issue #11303. Before, the bucket index was dropped and the type index kept answering without the records of
 that bucket; an index left that way is repaired with <<sql-rebuild-index,`REBUILD INDEX`>>.)_
+
+NOTE: A write running while the index it reads is dropped fails with a retryable `ConcurrentModificationException` (HTTP `503`),
+and the retry succeeds without the index _(since v26.12.1, see <<writes-during-index-ddl,Writes during an index change>>)_.
 
 *Examples*
 

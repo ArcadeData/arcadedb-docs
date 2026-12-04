@@ -1,3 +1,7 @@
+[[cypher-commands]]
+==== Cypher Clauses Reference
+:description: Cypher clauses in ArcadeDB: MATCH, OPTIONAL MATCH, WHERE, RETURN, WITH, CREATE, MERGE, SET, DELETE, UNWIND, CALL, ORDER BY and every other supported clause.
+
 [[cypher-match]]
 ===== MATCH
 
@@ -66,6 +70,10 @@ MATCH (a:Person {name: 'Alice'})
 MATCH (b:Person {name: 'Bob'})
 RETURN a, b
 ----
+
+NOTE: A relationship variable that an earlier `MATCH` bound and a later pattern names again denotes that same relationship: the later pattern keeps only the rows whose relationship is the bound one, in the direction and with the endpoint labels it declares _(since v26.12.1, issue #14044)_. `MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) RETURN r` answers each relationship that leaves `x` towards a `:A` vertex once, and a `SET r.seen = true` or `DELETE r` after the pair touches that relationship once. Before, the cost-based optimizer planned the second hop as a new expansion that set `r` again: the row came out twice, a relationship pointing the other way was accepted, and the write ran on the wrong relationship. A statement that names the same fixed-length relationship variable in two hops now runs on the step-based plan instead of the cost-based one (`EXPLAIN` does not print `Using Cost-Based Query Optimizer`); with two different relationship variables, or with a variable-length hop (see <<cypher-bound-relationship-list>>), the cost-based plan is kept.
+
+NOTE: In the inline property map of a node or relationship pattern of a read clause (`MATCH`, `OPTIONAL MATCH`, a pattern predicate or a pattern comprehension), every entry is a predicate, so a key written twice is a conjunction _(since v26.12.1, issue #14038)_: `MATCH (b:B {id: 1, id: 2}) RETURN b` matches nothing, as `WHERE b.id = 1 AND b.id = 2` does, and `MATCH (b:B {id: a.id, id: a.ci})` keeps the nodes that satisfy both. Up to 26.11.1 only the last entry counted and the node with `id = 2` was returned. A `CREATE` or `MERGE` keeps the last value of a repeated key, as before.
 
 ---
 
@@ -238,8 +246,7 @@ even though `(x)` on its own would always match.
 `shortestPath()`, `allShortestPaths()`, a path procedure or `apoc.path.create`/`slice`/`combine` built it. A Bolt driver
 receives a `Path`. Over HTTP, gRPC and the PostgreSQL protocol, which have no path type, it is the object
 `+{"_type": "path", "nodes": [...], "relationships": [...], "length": n}+`, with every node and relationship written whole,
-and Studio's graph view draws its nodes and relationships. _(Since v26.10.2)_ In 26.10.1 and earlier a `MATCH` path was
-sent over HTTP, gRPC and PostgreSQL as its text form. See <<graph-algo-path-value>>.
+and Studio's graph view draws its nodes and relationships. _(Since v26.10.2)_ See <<graph-algo-path-value>>.
 
 ---
 
@@ -275,6 +282,21 @@ RETURN p.name, friend.name
 ----
 
 NOTE: The WHERE clause after OPTIONAL MATCH filters the optional match results, but preserves rows where the match failed (with NULL values).
+
+NOTE: A node variable an `OPTIONAL MATCH` left null is still bound, to null. A later `MATCH` whose hop ends at it, such as
+`MATCH (a)-[:S]->(x)`, `MATCH (a)-[:S*1..2]->(x)` or `MATCH (a)-[:S]->(y)-[:S]->(x)`, matches nothing and drops the row, and a
+later `OPTIONAL MATCH` of the same hop keeps the row with `x` null _(since v26.12.1; before, the hop read `x` as unbound and bound
+a vertex to it)_.
+
+NOTE: The same holds for a variable bound to something that is not a node, such as a link read from a property, a string or a number
+(`WITH c, b.mentor AS m MATCH (c)-[:knows]->(m)`). The hop matches nothing: a `MATCH` drops the row and an `OPTIONAL MATCH` keeps it
+with its variables unchanged, also for `[:knows*1..2]`, quantified paths, `WHERE (c)-[:knows]->(m)`, `EXISTS { }`, `COUNT { }` and pattern
+comprehensions _(since v26.12.1; before, the hop ignored the value and matched every neighbour)_. Known gap (issue #14571): a
+`COUNT { }` or a `CALL (m) { ... count(*) }` whose only outer variable is the link still counts from the vertex the link points to.
+
+NOTE: The same holds for a relationship variable. If an `OPTIONAL MATCH` left `r` null, a later pattern that reuses it, such as
+`MATCH ()-[r]->()`, matches nothing, also inside `EXISTS { }`, `COUNT { }` and a variable-length `[r*]` _(since v26.12.1; before,
+the hop read `r` as unbound and matched any relationship)_.
 
 *Testing for absence.* An `OPTIONAL MATCH` whose new variable is then tested for `IS NULL` keeps exactly the rows for which the pattern does not exist, which is what `WHERE NOT pattern` says. Since v26.10.2 it is planned that way: when the variables the `OPTIONAL MATCH` introduces are read by nothing but that test (a conjunct of the `WHERE` of the `WITH`, or `FILTER`, right after it), the nodes it shares with the earlier `MATCH` clauses are never null, and that `WITH` neither aggregates nor orders nor pages, the two spellings below run the same plan, including the anti-join count push-down (issue #9598):
 
@@ -454,6 +476,20 @@ returned, instead of expanding every combination. `PROFILE` shows this as a `SEM
 A query keeps the full expansion when it aggregates, uses `RETURN *`, or returns a value that can change from call to
 call, such as `rand()`, `randomUUID()` or a user function. _(Since v26.11.1)_
 
+IMPORTANT: A query has to conclude with a `RETURN`, a `FINISH`, an update clause (`CREATE`, `MERGE`, `SET`, `REMOVE`,
+`DELETE`, `FOREACH`), a unit `CALL { }` (one whose body returns nothing) or a procedure `CALL`. A query that ends with
+`MATCH`, `OPTIONAL MATCH`, `UNWIND`, `WITH`, `LOAD CSV` or a returning `CALL { }` is refused before it runs with
+`Query cannot conclude with ...`, as Neo4j refuses it: write the `RETURN` that says what to answer
+(`MATCH (p:Person) RETURN p`, not `MATCH (p:Person)`). The body of a `CALL { }` concludes the same way, while the bodies of
+`EXISTS { }` and `COUNT { }` may end with a pattern. _(Since v26.12.1, issue #12354: such a query used to answer the
+variables in scope.)_
+
+NOTE: _(Since v26.12.1)_ The rows a statement that writes answers are held in memory until the result set is closed, so
+they count against the query memory limits, <<settings-sql,`arcadedb.queryMaxHeapElementsAllowedPerOp`>> and
+`arcadedb.queryMaxHeapRAM`, with the branches of a `UNION` counted together. A statement that needs more fails with an
+error that names the setting. A statement that answers no rows (no `RETURN` after its writes, or `FINISH`) holds none,
+so when a large write does not need its rows, leave out the `RETURN` or answer an aggregate such as `RETURN count(*)`.
+
 ---
 
 [[cypher-create]]
@@ -502,6 +538,15 @@ NOTE: A relationship endpoint bound by an earlier clause must be a node. A varia
 value that is not a node, fails the statement with `Expected the value NULL to be of type NODE`, as on Neo4j _(since
 v26.11.1; before, `OPTIONAL MATCH (a:A {k: 99}) CREATE (a)-[:R]->(b)` created an anonymous node in place of `a`)_. A
 null property, on the other hand, is simply not set: `CREATE (n:B {k: null})` creates a node without `k`.
+
+NOTE: _(Since v26.12.1)_ A `CREATE` pattern declares its variables, so it cannot declare again a name already in scope: a node
+written with labels or properties or on its own, a relationship variable, or a path variable. The statement is refused with
+`VariableAlreadyBound` (`Variable 'a' already defined, cannot rebind in CREATE`) and writes nothing, as on Neo4j. The names in scope
+are those of `MATCH`, of `WITH *`, of the result of a `CALL { }` subquery, of a procedure `YIELD` and of the import list of
+`CALL (x) { }`. A bound node written only as the endpoint of a relationship stays valid:
+`MATCH (a:Person) WITH * CREATE (a)-[:KNOWS]->(:Person {name: 'Eve'})`. Before v26.12.1, a name carried by `WITH *`, by a
+relationship or path variable, by a subquery result, by a `YIELD` or by a scope clause was not caught, and the statement wrote a
+new node, relationship or path under the old name. A `FOREACH` body is not held to this rule.
 
 ---
 
@@ -578,8 +623,56 @@ list of scalars, or a `point()` value.
 
 NOTE: _(Since v26.10.2)_ `MERGE` finds exactly the records the identical `MATCH` pattern finds, with the same comparison,
 including for a declared property (see <<cypher-declared-string-comparison,Comparing a property declared in the schema>>).
-In v26.10.1 and earlier `MERGE` used a comparison of its own: it missed a stored `FLOAT` such as `0.1` that `MATCH` found,
-creating a duplicate, and matched a temporal against the text of a property declared `STRING`, which `MATCH` did not.
+
+NOTE: _(Since v26.12.1)_ `MERGE` refuses a name already in scope the same way as <<cypher-create,`CREATE`>>, with
+`VariableAlreadyBound` (`Variable 'a' already defined, cannot rebind in MERGE`): a node written with labels or properties or on
+its own, a relationship variable or a path variable. A bound node used only as the endpoint of a relationship, as in
+`MATCH (a:Person) MERGE (a)-[:KNOWS]->(:Person {name: 'Eve'})`, stays valid.
+
+NOTE: _(Since v26.12.1)_ An `INTEGER` past 2^53 (9007199254740992) is never equal to the `FLOAT` it rounds to, and a
+`BigInteger` is never equal to the integer made of its low 64 bits, in the property map of a `MERGE` or of a relationship
+pattern (a `MATCH`, a pattern predicate or comprehension, `EXISTS {}`, a variable-length hop), as `=` and the property map of a node
+already said: `MERGE (n:E {n: 9007199254740992.0})` creates a node when the only one stored holds `9007199254740993`. Numbers
+of the same value still match (`7` and `7.0`, `9007199254740992` and `9007199254740992.0`). Before v26.12.1 (issue #13392) these maps
+compared through `double`, so that `MERGE` matched the stored integer and created nothing, while the same `MATCH` found nothing.
+
+NOTE: _(Since v26.12.1)_ A `MERGE` pattern with several relationships binds each relationship once, as `MATCH` and Neo4j do:
+one relationship never stands for two relationships of the same pattern. With a single `:T` relationship between `x` and `y`,
+`MERGE (x)-[:T]-(y)-[:T]-(x)` creates the two relationships the pattern needs, and with two parallel `:T` relationships
+`MERGE (a)-[r0:T]->(b)<-[r1:T]-(a)` answers two rows (each assignment of two distinct relationships), not four. Before
+v26.12.1 (issue #14096) the pattern was found through the one relationship, nothing was created, and the rows included
+assignments that bound the same relationship twice. A `MERGE` of a single relationship is not affected.
+
+[[cypher-merge-concurrency]]
+*Concurrent `MERGE` of a relationship.* _(Since v26.12.1)_ When several transactions `MERGE` the same relationship
+between two existing nodes at the same time, exactly one creates it. A transaction whose `MERGE` created a relationship that
+another transaction committed after it began is refused at commit with a retryable `ConcurrentModificationException`; its
+retry (the server retries an auto-committed request by itself, a driver retries a managed transaction) matches the
+relationship the other one created. The relationship is identified by its two endpoints, its type and the properties the
+`MERGE` matched it by, so a `MERGE` matching by type alone (`MERGE (a)-[:KNOWS]->(b)`) also finds a relationship of that type
+created concurrently with properties. Only the commit of that same relationship refuses the transaction: transactions that
+`MERGE` different relationships do not refuse each other, however many each creates. A transaction that stays open while other
+transactions commit many thousands of `MERGE`d relationships can still be refused without a real conflict, and is retried the
+same way. The same guarantee covers `merge.relationship()` and SQL
+<<sql-create-edge,`CREATE EDGE ... IF NOT EXISTS`>>. In v26.11.1 and earlier, concurrent writers could commit the same
+relationship more than once when its endpoints already had relationships.
+
+NOTE: The one shape this does not detect is a concurrent `MERGE` whose identifying property map is a strict superset of
+another one's (`{uuid: 1}` against `{uuid: 1, kind: 'a'}`). A unique constraint on the identifying property
+(`CREATE CONSTRAINT FOR ()-[r:KNOWS]-() REQUIRE r.uuid IS UNIQUE`) is exact in every case, and remains the declaration to
+use where a property identifies the relationship. Concurrent `MERGE` of a node still needs a unique constraint, as in other
+Cypher databases.
+
+[[cypher-merge-relationship-index]]
+*Bulk loads of relationships with several writers.* _(Since v26.12.1)_ When the relationship's type has an index (unique or
+not, but not full-text) on properties the `MERGE` pattern gives all of, with non-null values, a `MERGE` of a relationship
+between two existing nodes looks the relationship up in that index instead of reading the nodes' relationship lists. Writers
+that `MERGE` different relationships on shared nodes then no longer refuse each other at commit, which is what made a load
+like `UNWIND $rows AS r MATCH (a {uuid: r.src}), (b {uuid: r.dst}) MERGE (a)-[:RELATES_TO {uuid: r.uuid}]->(b)` slower
+with 8 writers than with one. With such an index, a concurrent `CREATE` of the same relationship (even one that sets the key
+with a later `SET`) is detected too, and the `MERGE` is refused and retried. Without an index, with only part of a composite
+index's properties in the pattern, or for a user who may not read the relationship type, the `MERGE` reads the
+relationship lists as before.
 
 ---
 
@@ -636,8 +729,53 @@ MATCH (p:Person {name: 'Alice'})
 SET p:Employee
 ----
 
-NOTE: `SET` is a simultaneous assignment: every value is read as it was before the clause ran, so
-`SET p.a = p.b, p.b = p.a` swaps the two rather than copying one onto the other.
+NOTE: A run of consecutive property items on the same variable is a simultaneous assignment: every value of the run is
+read as it was before the run, so `SET p.a = p.b, p.b = p.a` swaps the two rather than copying one onto the other. A map
+item (`=` or `+=`), a label item, or a property item on another variable starts the next group, which sees everything the
+items before it wrote: `SET n += {b: n.a + 1}, n += {c: n.b}` sets `c` to the `b` just written, `SET m.a = 5, n.l = m.a`
+stores 5 in `n.l`, and `SET n.b = 5, n:Label, n.c = n.b` sets `c` to 5. An item that reads a variable before a later item
+writes it still reads the old value. _(Since v26.12.1, issue #12832; up to 26.11.1 every item after a map item, a label
+item or an item on another variable still read the record as it was before the clause.)_
+
+A `SET` saves a record once per group of items, not once per item, so a `BEFORE UPDATE` / `AFTER UPDATE`
+<<sql-triggers,trigger>> fires once and sees the record with every item of the group applied: `SET n.a = 2, n.b = 2, n.c = 2`
+fires each trigger once, on `a=2 b=2 c=2`, as an SQL `UPDATE` with the same assignments does. The same holds for
+`ON CREATE SET` / `ON MATCH SET` of a `MERGE` and for `SET` inside `FOREACH`. A clause that spans several groups, for
+example `SET n.a = 1, n += {b: 2}`, fires the triggers once per group, each time on the record as that group leaves it,
+and `SET ... REMOVE ...` in one statement saves once per clause. _(Since v26.12.1, issue #12824; up to 26.11.1 the
+triggers fired once per item, on a record that had only some of the items applied.)_
+
+A `SET` or `REMOVE` that follows a `MATCH ... WHERE` (or an inline property map, or a `WITH ... WHERE`) is checked against a
+concurrent commit: when another transaction committed a change to a matched node or relationship after the statement read it and
+before it wrote it, and the record no longer satisfies those conditions, the statement fails with a retryable
+`ConcurrentModificationException` instead of writing on top of it. `database.transaction(...)` and a single-request command over
+HTTP retry it, and the retry runs against the new state. So `MATCH (j:Job {id: $id}) WHERE j.claimed IS NULL SET j.claimed = $me`
+run at the same time by several transactions claims the record once. The same check applies to a label change, to the
+`ON MATCH SET` / `ON CREATE SET` of a `MERGE`, to a write inside `FOREACH` or a `CALL { }` body, and to a condition that sits
+before a `WITH r AS x` renaming the variable. See <<conditional-updates,conditional updates>>, which also lists what this does
+not cover yet. _(Since v26.12.1, issues #11818 and #12593; before, two such statements could both claim the record.)_
+
+A label change (`SET n:Label`, `REMOVE n:Label`, or `ON CREATE SET` / `ON MATCH SET` of a label in a `MERGE`) rewrites
+the node under its new type and re-creates its relationships, so the node and its relationships get new RIDs (see
+`opencypher.labelWriteDegreeWarning` in the settings). _(Since v26.12.1)_ Every row the statement returns holds the
+records as they are after the change, including a row produced before a later row of the same statement changed a label
+of one of its nodes: its nodes, relationships and paths are the live ones, and a node another row relabelled reports its
+new labels. `DISTINCT` and `UNION` count a node before and after its label change as one. Up to 26.11.1 such a row still
+held the deleted originals: the HTTP API answered RIDs of records that no longer existed, and a path returned over Bolt
+failed with `Record #... not found` (issue #10614).
+
+The rewrite deletes the original node before it writes the new one and its relationships, so a `UNIQUE` constraint the
+new type inherits from a label, or a `UNIQUE` index on a relationship type, does not refuse the label change:
+`UNWIND ... MERGE (i:Item {id: x.id}) SET i:Container` works with a unique constraint on `Item.id`, also for a node
+created or updated earlier in the same transaction. _(Since v26.12.1; up to 26.11.1 such a label change failed with a
+`DuplicatedKeyException` on the index of the multi-label type, issue #13477.)_
+
+Two transactions that change a label of the same node of a type with a `UNIQUE` constraint at the same time conflict: the one
+that commits second fails with the retryable `ConcurrentModificationException` (HTTP `503`), not with a `DuplicatedKeyException`,
+because the key it claims is the one the other transaction gave to the new record of the node. A key that a record of another
+node holds is still a `DuplicatedKeyException`. `database.transaction(...)` and a single-request command over HTTP retry the
+conflict, and the retry runs against the new state. _(Since v26.12.1, issue #14071; before, the second commit failed with a
+`DuplicatedKeyException`, HTTP `409`, which a client cannot tell from a real duplicate.)_
 
 A `SET` updates each matched node once, even when it writes the indexed property the `MATCH` reads its nodes by:
 `MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000` with an index on `A.k` reads the range of the index first, then
@@ -648,6 +786,12 @@ A property value must be a scalar, a list of scalars, or a `point()` value. A ma
 {city: 'Rome'}`), or a right-hand side of `=` / `+=` that is neither a map nor an entity (`SET p = 5`), is
 rejected with a `TypeError` and no part of the clause is written.
 
+A value can be the boolean of a pattern, written as `exists(pattern)`, to store an existence flag:
+`MATCH (u:User) SET u.hasMfa = exists((u)-[:MFA_DEVICE]->(:MfaDevice))` stores `true` or `false` on each node, and
+`NOT exists(...)` works too. _(Since v26.12.1, issue #13466; before, `SET` refused any pattern in a value.)_ A bare
+pattern as a value (`SET u.p = (u)-[:MFA_DEVICE]->()`) is still refused with `UnexpectedSyntax: Pattern expressions are
+not allowed in SET values`, see <<cypher-pattern-expression-boolean,a pattern expression is a boolean test>>.
+
 *Concurrent updates.* A `SET` (stand-alone, or in `MERGE ... ON CREATE SET` / `ON MATCH SET`) computes the value it
 writes from the latest committed version of the record, even under the default `READ_COMMITTED` isolation. So
 `SET n.count = n.count + 1` run by concurrent transactions never silently loses an increment: a change committed by
@@ -655,7 +799,12 @@ another transaction after that point makes the commit fail with a retryable conf
 
 * under contention the right-hand side can be evaluated more than once, so keep it free of side effects;
 * a `MERGE ... ON MATCH SET` that assigns a value the matched record already holds writes nothing, so read-mostly
-  `MERGE` workloads do not conflict. It keeps a different value committed concurrently after the match.
+  `MERGE` workloads do not conflict. It keeps a different value committed concurrently after the match. An integer
+  and a float are different values, as in a plain `SET`: `ON MATCH SET n.x = 1.0` over a stored integer `1` writes the
+  float, and `n.x = 1` over a stored `1.0` writes the integer. _(Since v26.12.1, issue #12981; before, the write was
+  dropped and the property kept its old type, so `n.x / 2` answered `0` instead of `0.5`.)_ A property declared with a
+  numeric type is compared in the form it stores, so `SET n.price = 1` over a stored `1.0` of a `DOUBLE` property is
+  still no write.
 
 ---
 
@@ -668,15 +817,29 @@ The `DELETE` clause removes nodes and relationships from the graph.
 
 [source,cypher]
 ----
-DELETE variable [, variable ...]
-DETACH DELETE variable [, variable ...]
+DELETE expression [, expression ...]
+DETACH DELETE expression [, expression ...]
 ----
+
+A target is usually a variable, but any expression that evaluates to a node, a relationship or a path works too: `DETACH DELETE [a][0]`, `DELETE l[i]`, `DETACH DELETE CASE WHEN a.k = 0 THEN a ELSE b END`. A target that evaluates to a list or a map deletes every element it holds, so `DETACH DELETE [a, b]` deletes both nodes (Neo4j raises a type error for a list target). A target that can never be an entity (`DELETE 1 + 1`, `DELETE n:Label`) is refused before the statement runs.
 
 NOTE: A node cannot be deleted if it has relationships. Use `DETACH DELETE` to delete a node and all its relationships.
 
-NOTE: The check runs once the whole statement is processed, so `MATCH (n)-[r]-() DELETE r, n` deletes a node that has several relationships. A node that still has a relationship at the end fails the statement and nothing is deleted _(since v26.10.1)_.
+NOTE: The check runs once the whole statement is processed, so `MATCH (n)-[r]-() DELETE r, n` deletes a node that has several relationships. A node that still has a relationship at the end fails the statement and nothing is deleted.
 
-NOTE: This includes the incoming edges of a unidirectional edge type, which the node itself does not store: `DELETE` refuses a node they still point to, and `DETACH DELETE` removes them _(since v26.10.1)_. Deleting a vertex through the Java API or SQL `DELETE VERTEX` removes them too. The first vertex deleted in a transaction scans the unidirectional edge types to find them, so on a very large unidirectional type prefer deleting many vertices in one transaction.
+NOTE: _(Since v26.12.1)_ These two failures are client errors, as in Neo4j, not server faults. A node that still has a relationship answers HTTP `409` and `Neo.ClientError.Schema.ConstraintValidationFailed` over Bolt. Reading, setting or linking a node deleted earlier in the same statement (`MATCH (n:A) DELETE n RETURN n.x`) answers HTTP `404` and `Neo.ClientError.Statement.EntityNotFound`. Before, both answered `500` and `Neo.DatabaseError.General.UnknownError`.
+
+NOTE: _(Since v26.12.1)_ The same error is raised when the deleted node or relationship is reached through another variable, a list, a map or a path the row still holds, for example `MATCH (n:A) WITH n, collect(n) AS ns DELETE n UNWIND ns AS m RETURN m.x`, a relationship removed by `DETACH DELETE` and held in `collect(r)` or in a path, or a record deleted inside a `FOREACH` body. A property read, `keys()`, `properties()`, `labels()` or a map projection of it fails, while `size()` of the list and `type()` of a deleted relationship keep working, and the elements that were not deleted are read as usual. Up to 26.11.1 such a read answered the values the entity had before the delete (issue #12548).
+
+NOTE: _(Since v26.12.1)_ A `DETACH DELETE` that follows a relationship pattern (`MATCH (a)-[r]->(b) DETACH DELETE a, b`, directly, behind a `WITH` that neither aggregates nor sorts, or inside a `FOREACH` or `CALL { ... }` body) reads every matched row into memory before the first deletion, so removing the relationships of `a` cannot cut short the walk of `a`'s relationships. The rows count against the query memory limits (`queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`): past them the statement fails and nothing is deleted. A plain `DELETE`, a `DETACH DELETE` of the matched relationship variables only, and a `DETACH DELETE` after a node-only `MATCH` are not read first by this rule (a delete of a relationship can be, see the next note). Up to 26.11.1 such a statement could silently process only part of the rows once `a` had more than about 100 relationships, so it deleted, set or returned only some of the matched nodes (issue #12254).
+
+NOTE: _(Since v26.12.1)_ A `DELETE r` or `DETACH DELETE r` of a relationship also reads every matched row into memory before the first deletion when a later expansion could reach the same relationship again: the part of the query since the last `WITH` holds more than one relationship pattern (two `MATCH` clauses, two patterns of one `MATCH`, or a path of two hops), a relationship without a direction (`-[r]-`), or rows that come ahead of the pattern from an `UNWIND`, `LOAD CSV`, `CALL`, `CALL { ... }` or an earlier `WITH` (unless that `WITH` aggregates everything into one row). The same holds inside a `FOREACH` or `CALL { ... }` body that deletes. The rows count against `queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`, as above. A bulk delete over one relationship pattern with a direction, fed by the `MATCH` alone (`MATCH ()-[r:T]->() DELETE r`), reaches each relationship once and keeps streaming. Up to 26.11.1 the first rows deleted the relationship before the later rows expanded again, so `MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DELETE r RETURN i` answered 100 rows instead of 500, and every clause after the `DELETE` ran for those rows only (issue #12521).
+
+NOTE: This includes the incoming edges of a unidirectional edge type, which the node itself does not store: `DELETE` refuses a node they still point to, and `DETACH DELETE` removes them. Deleting a vertex through the Java API or SQL `DELETE VERTEX` removes them too. The first vertex deleted in a transaction scans the unidirectional edge types to find them, so on a very large unidirectional type prefer deleting many vertices in one transaction.
+
+NOTE: _(Since v26.12.1)_ Deleting a relationship that the statement already removed is a no-op, as in Neo4j. In `MATCH (a)-[r]->(b) DETACH DELETE a DELETE r`, the `DETACH DELETE` removes `r` together with `a`, and the `DELETE r` that follows does nothing more: `relationshipsDeleted` counts the relationship once, and `count(*)` on its type stays right. Up to 26.11.1 the relationship was deleted twice, so `relationshipsDeleted` counted it twice and `count(*)` on the type under-reported, also after a restart, until `CHECK DATABASE FIX` recomputed it (issue #12253).
+
+NOTE: _(Since v26.12.1)_ A `DELETE` after a `MERGE` that runs once per row, and a `MATCH` that starts a read after a `DELETE`, get the `EAGER (read/write barrier)` step in front of them, so every row is merged (or deleted) before the next clause runs for the first row, and the rows are held in memory meanwhile. See <<cypher-reads-and-writes>>.
 
 *Examples:*
 
@@ -743,6 +906,41 @@ MATCH (a:Person)-[:KNOWS]->(b:Person) CREATE (a)-[:SCORED]->(b)
 A call to a procedure that writes (`merge.node`, `merge.relationship`, the `refactor.*` procedures) always
 counts as a conflicting write, because what it creates is only known once it runs.
 
+A pattern is read wherever it appears, not only in a `MATCH`. _(Since v26.12.1)_ A `MATCH` inside a `CALL { ... }`
+body, an `EXISTS { ... }`, `COUNT { ... }` or `COLLECT { ... }` subquery, a pattern predicate and a pattern
+comprehension are weighed against a later `CREATE` or `MERGE` too:
+
+[source,cypher]
+----
+// With no Item nodes yet: 150 rows, because every row counts the Item nodes as they were before the MERGE.
+UNWIND range(1, 150) AS i
+WITH i WHERE COUNT { MATCH (:Item) } = 0
+MERGE (:Item {id: i})
+RETURN count(*)
+----
+
+Up to 26.11.1 such a query could stop after the first 100 rows, because the rows after them already saw the nodes
+the first rows created (issue #11463).
+
+The same holds for what the body of a `CALL { ... }` writes. _(Since v26.12.1)_ A body that creates a node or a
+relationship (with `CREATE` or `MERGE`, also inside a `FOREACH`, a nested `CALL { ... }` or any branch of a `UNION`) that
+an earlier `MATCH` of the statement could match, that adds or removes a label (also in the `ON CREATE SET` or `ON MATCH SET`
+of its `MERGE`), or that calls a write procedure, gets the `EAGER (read/write barrier)` step in front of it, so the
+`MATCH` is read to the end before the body runs for the first row:
+
+[source,cypher]
+----
+// With 1500 :A nodes: 1500 rows, and 3000 :A nodes afterwards.
+MATCH (n:A)
+CALL { WITH n CREATE (:A {p: n.p + 10000}) }
+RETURN n.p AS p
+----
+
+A node of the body that names a variable the body imported (`WITH n`, `CALL (n) { ... }`) or matched refers to that node
+and creates nothing, so `MATCH (n:A) CALL { WITH n CREATE (n)-[:R]->(:B) }` keeps streaming. Up to 26.11.1 the scan could
+meet the nodes and relationships the body had written for the rows before and run the body again for them: the example
+answered 3516 rows and left 5016 `:A` nodes once the label held more than the first pages of the scan (issue #14492).
+
 A `MERGE` is a read too: it looks its pattern up once per row. A `SET` or `REMOVE` after it (directly, behind a
 `WITH`, or inside a `FOREACH`) that writes a property key or a label the `MERGE` pattern matches on therefore runs
 only after the `MERGE` has run for every row, exactly as if the two clauses ran one after the other:
@@ -755,19 +953,93 @@ MERGE (n:Item {id: 1, key: 'value'})
 SET n.key = null
 ----
 
-A `SET n = map` or `SET n += map` whose keys are only known when the query runs (`SET n += row`, `SET n = $props`)
-counts as writing every key, so `UNWIND $rows AS row MERGE (n:Person {id: row.id}) SET n += row` gets the barrier
+A `SET n = map` or `SET n += map` whose keys are only known when the query runs (`SET n += $props`, `SET n = $props`)
+counts as writing every key, so `UNWIND $rows AS row MERGE (n:Person {id: row.id}) SET n += $props` gets the barrier
 too. Writes of other keys keep streaming: `MERGE (n:Person {id: row.id}) SET n.name = row.name` has no barrier, nor
 does a `MERGE` that starts the query, which runs its lookup only once.
+
+The exception is the bulk upsert. _(Since v26.12.1)_ When the map is the variable the `MERGE` looked the entity up
+by, with every key of the lookup taken from the same key of that variable, the `SET` writes each of those keys with the
+value it already holds, so no barrier is planted and the query keeps streaming. The `SET` is also written together with
+the node or relationship the `MERGE` creates, which is saved once instead of twice:
+
+[source,cypher]
+----
+UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) SET n = row
+
+UNWIND $rows AS row
+MATCH (a:Entity {uuid: row.source}) MATCH (b:Entity {uuid: row.target})
+MERGE (a)-[e:RELATES_TO {uuid: row.uuid}]->(b) SET e = row
+----
+
+The barrier stays when a lookup key is not paired this way (`{uuid: row.id}`, `{uuid: other.uuid}`, a second key the
+map does not carry from the same variable), when the `MERGE` itself writes the key in an `ON CREATE SET` or
+`ON MATCH SET`, or when a `WITH`, `UNWIND`, `LOAD CSV`, `CALL` or subquery between the two clauses can rebind either
+name. Rows of one batch that carry the same key now stream: the first creates the entity with its map, the next ones
+match it and rewrite it, so the last row's values win, the same final state as before.
 
 [NOTE]
 ====
 Up to 26.10.2 the `SET` ran right after the `MERGE` of each row, so the `MERGE` of a later row already saw it: the
 example above created two nodes, and adding a `WITH` between the clauses changed the result depending on how many
 rows were pulled at a time. Since 26.11.1 the answer is the same in every spelling, and the same as Neo4j's. A bulk
-load that used `SET n += row` after a `MERGE` now holds its rows in memory until the `MERGE` has run for all of them:
-to keep it streaming, set the properties by name (`SET n.name = row.name, n.age = row.age`).
+load that used `SET n += row` after a `MERGE` now holds its rows in memory until the `MERGE` has run for all of them,
+unless the `MERGE` looked the node up by keys of that same `row` (since 26.12.1, see above): otherwise, to keep it
+streaming, set the properties by name (`SET n.name = row.name, n.age = row.age`).
 ====
+
+A `DELETE` is ordered against a `MERGE` and a `MATCH` too. _(Since v26.12.1)_ A `DELETE` or `DETACH DELETE` after a
+`MERGE` that runs once per row (one that does not start the query) gets the `EAGER (read/write barrier)` step in front of
+it, so the `MERGE` runs for every row before the first row deletes anything. What a `DELETE` removes cannot be compared
+with what the `MERGE` looks up, so every `DELETE` after such a `MERGE` gets the barrier:
+
+[source,cypher]
+----
+// All three rows MERGE the same pair first, then the relationship is deleted: 3 rows, and 2 nodes left (the A and the B).
+UNWIND [1, 2, 3] AS i
+MERGE (a:A {k: 1})-[r:R]->(b:B {k: 2})
+DELETE r
+RETURN count(*)
+----
+
+A `MATCH` that starts a read after a `DELETE` gets the barrier too, so the `DELETE` has run for every row before the
+`MATCH` scans the graph. A `MATCH` that names only nodes bound before it, and a `MATCH` after a `WITH` that aggregates
+(which already reads every row first), keep streaming:
+
+[source,cypher]
+----
+// With 250 :A nodes: 0 rows, and no node left.
+MATCH (a:A) DETACH DELETE a
+WITH a
+MATCH (b:A)
+RETURN count(*)
+----
+
+Up to 26.11.1 the `MERGE` of a later row looked up what the `DELETE` of an earlier row had removed and created it again
+(the first example left 6 nodes instead of 2), and two rows that bound the same node (`UNWIND [2, 2] AS i MATCH (x {id: i})
+MERGE (x)-[:S]->(c:C) DETACH DELETE x`) failed with HTTP `404` on the node the first row had already deleted. The `MATCH`
+of the second example kept reading the nodes the rows not pulled yet had not deleted, and answered 12500 instead of 0 once
+more than about 200 nodes were deleted (issue #14502).
+
+A `MERGE` that looks up a label or a relationship type that a `MERGE` before it creates gets the barrier as well.
+_(Since v26.12.1)_ Every row of the second `MERGE` then matches every node the first one created, as Neo4j does:
+
+[source,cypher]
+----
+// 250 rows: 15626 (the first MERGE creates 250 nodes, the second one matches the 62 or 63 of the row's group).
+UNWIND range(1, 250) AS i
+MERGE (:C {id: i, g: i % 4})
+WITH i
+MERGE (c:C {g: i % 4})
+RETURN count(*)
+----
+
+Up to 26.11.1 the lookup of the first rows ran while the first `MERGE` was still creating the nodes of the later rows, so
+past 200 rows the second `MERGE` matched only the nodes created so far (the example answered 14376 for 250 rows, and 160000
+instead of 250000 for 1000; issue #14569). A `MERGE` of another label or relationship type keeps streaming. So does the
+bulk upsert: a `MERGE` of a single node by the same label and the same keys as an earlier single-node `MERGE`, neither of
+them with an `ON CREATE SET` or `ON MATCH SET` (`UNWIND $rows AS row MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})`),
+because a key finds the one node whichever of the two `MERGE` clauses created it.
 
 A value the query reads before a write keeps the value it had when it was read. When a `WITH`, an `UNWIND` or the
 value of a `SET` reads a property that a later `SET`, `REMOVE`, `MERGE` action, `FOREACH`, writing subquery or
@@ -957,7 +1229,16 @@ ORDER BY p.city ASC, p.age DESC, p.name ASC
 ----
 
 Strings are sorted by Unicode code point, the same order an index keeps them in (and the order Neo4j uses). The same
-order applies to string comparisons (`<`, `>`, ...) and to `min()`/`max()` _(since v26.10.1)_.
+order applies to string comparisons (`<`, `>`, ...) and to `min()`/`max()`.
+
+Numbers are sorted by value, an `INTEGER` against a `FLOAT` included, and `min()` / `max()`, `percentileDisc()` / `percentileCont()` and
+`coll.min()` / `coll.max()` / `coll.sort()` (`apoc.coll.*` too) order them the same way. An `INTEGER` past 2^53 (9007199254740992), such
+as a snowflake id or an epoch in nanoseconds, is never read as the `FLOAT` it rounds to: `9007199254740993` sorts after
+`9007199254740992.0`, `max()` of `1500000000000000001`, `1500000000000000002` and `1500000000000000003` is the last of them, and
+`percentileDisc(x, 0.0)` of the same three is the first. `-0.0`, `0` and `0.0` are one value, so `ORDER BY` keeps them in the order they
+arrived in. Before v26.12.1 (issues #12673 and #12699) numbers were compared as `double`, so integers that differ only in their low
+digits were equal, `min()` / `max()` answered the first row met, `percentileDisc()` answered the value the input order left at that
+rank, and an `INTEGER` and a `FLOAT` that round to the same `double` kept their input order under `ORDER BY`. _(Since v26.12.1)_
 
 `BINARY` values are sorted by their bytes, compared unsigned and one by one, a shorter value before a longer one it is
 the start of: the order SQL's `ORDER BY` and an index give them. Before v26.11.1 the order of two binary values changed
@@ -967,6 +1248,19 @@ The arrays of numbers (`ARRAY_OF_SHORTS`, `ARRAY_OF_INTEGERS`, `ARRAY_OF_LONGS`,
 element by element, as a list is. A `BINARY` or array value is one value wherever Cypher compares values: two records holding the
 same bytes or elements are equal under `=`, one row under `DISTINCT`, `UNION` and `collect(DISTINCT ...)`, one group under an
 aggregation, and `min()` / `max()` (and `coll.min()` / `coll.max()`) order them like `ORDER BY` does. A `BINARY` value is not a list: it compares with another `BINARY` value by its unsigned bytes, and is never equal to a list. A `FLOAT` is keyed by its decimal form, as `=` reads it, so `0.1` stored as a `FLOAT` and as a `DOUBLE` are one group. Before v26.11.1 (issue #10380) they were distinct and `min()` / `max()` answered the first row met. _(Since v26.11.1)_
+
+*After a `DISTINCT` or aggregating `RETURN`/`WITH`*, `ORDER BY` can still use any expression built only from the grouping keys, also
+through the variable a key was projected from. The expression is read from the projected column:
+
+[source,cypher]
+----
+MATCH (n)
+RETURN n AS node, count(*) AS c
+ORDER BY n:Person DESC, n.name   // sorts on node:Person, node.name
+----
+
+This covers label checks (static and `$(...)`), `IN`, `IS NULL`, `STARTS WITH`, `=~`, `CASE`, list and map expressions, map projections,
+list comprehensions, `any()`/`all()` and `reduce()`. Before v26.12.1 most of these failed with `UndefinedVariable`. _(Since v26.12.1)_
 
 ---
 
@@ -1006,6 +1300,13 @@ SKIP 20
 LIMIT 10
 ----
 
+*Values of SKIP and LIMIT:* the value is a whole number that is not negative, given as a literal, a `$parameter` or an
+expression. A negative value is refused with `NegativeIntegerArgument`, and a value that is not a number, a string such as
+`LIMIT '2'` included, with `InvalidArgumentType`. A value above 2147483647 is accepted and means "more rows than any result
+can hold": such a `LIMIT` returns every row and such a `SKIP` skips every row (a literal beyond the 64-bit integer range is
+refused by the parser as `IntegerOverflow`). _(Since v26.12.1)_ Before v26.12.1 a value past that range wrapped, so
+`LIMIT 4294967296` returned no rows and `LIMIT 2147483648` was refused as negative, and a string was parsed as a number.
+
 *LIMIT after a write:* a `LIMIT` that follows a write clause (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`,
 a write procedure or a subquery that writes) never cuts the write short. The write runs for every matched row first and
 only then does `LIMIT` trim the rows returned, as in Neo4j. `MATCH (n:Person) SET n.seen = true RETURN n LIMIT 10`
@@ -1016,7 +1317,7 @@ all the writes are done.
 *Keyset pagination with an index:* when the `ORDER BY` sorts by the indexed property the `MATCH` reads its range from,
 and the query has a `LIMIT`, the rows are read directly from the index in the requested order: no sort is needed and
 the scan stops as soon as the page is full, however many nodes match the range. This makes keyset (cursor)
-pagination fast on large types _(since v26.10.1)_:
+pagination fast on large types:
 
 [source,cypher]
 ----
@@ -1033,9 +1334,34 @@ MATCH (p:Person)
 RETURN p.id, p.name ORDER BY p.id LIMIT 10
 ----
 
-It applies when the query only matches and returns (no `WITH`, `UNWIND`, aggregation or write clause in between), and
-also works with `SKIP`, `DISTINCT` and relationship expansions from the ordered node. `EXPLAIN` and `PROFILE` show
-`[index order]` on the `NodeIndexRangeScan` when it is used.
+It applies when the query only matches and returns (no `UNWIND`, aggregation or write clause in between, and no `WITH`
+other than the one described below), and also works with `SKIP`, `DISTINCT` and relationship expansions from the ordered
+node. `EXPLAIN` and `PROFILE` show `[index order]` on the `NodeIndexRangeScan` when it is used.
+
+*The page written through a `WITH`:* since v26.12.1 a keyset page whose `ORDER BY` and `LIMIT` are on a `WITH` is read
+from the index in order too, and the `LIMIT` stops the scan, exactly like the `RETURN` form:
+
+[source,cypher]
+----
+MATCH (p:Person) WHERE p.id > $cursor
+WITH p ORDER BY p.id LIMIT 10
+RETURN p.id, p.name
+----
+
+It applies to the first `WITH` of the query when only `MATCH` clauses (not `OPTIONAL MATCH`) come before it, and that
+`WITH` has both an `ORDER BY` and a `LIMIT`, does not aggregate and is not `WITH DISTINCT`. The `ORDER BY` may name the
+property (`ORDER BY p.id`) or a column the `WITH` projects from it (`WITH p.id AS id ORDER BY id`). Any other `WITH`, and
+an `ORDER BY` the index cannot answer (another property first, for instance), keeps its sort. Only the `ORDER BY` of
+that `WITH` is answered from the index: a `RETURN ... ORDER BY` after it still sorts the page, and a `WHERE` on the
+`WITH` still filters the rows its `LIMIT` took.
+
+*SKIP over an index-ordered scan:* since v26.12.1 the index scan passes over the skipped rows from the index entries,
+without loading their nodes, when the query is a single `MATCH` and a `RETURN` with no `DISTINCT` or aggregation, has
+no `WHERE` left to evaluate on the rows, and every returned item is the matched variable, one of its properties or a
+literal. `MATCH (p:Person) RETURN p.id, p.name ORDER BY p.id SKIP 50000 LIMIT 10` therefore no longer loads 50,000
+nodes to throw them away. The rows returned are the same. A range condition in `WHERE` (`p.id >= 0`) and a type with
+a read trigger or read event listener still load every skipped node. `EXPLAIN` and `PROFILE` show
+`SKIP n (passed over in the index scan)` when it is used. Keyset pagination stays the faster way to read deep pages.
 
 ---
 
@@ -1105,6 +1431,14 @@ Reason: Query pattern not yet supported by optimizer
 Execution will use step-by-step interpretation
 ----
 
+*Composite indexes.* A node pattern that binds only the leading properties of a composite index, `(n:T {a: $x})` with an index on `T(a, b)`, reads the index entries starting with that value on both paths, and so does `MERGE` _(since v26.12.1, issue #11576)_. Before, the non-optimized path (a `MATCH` after a `WITH`, `OPTIONAL MATCH`, `UNWIND ... MATCH`, `MERGE`) scanned the whole type unless every property of the index was bound. `PROFILE` shows it as `[index: T[a, b], prefix: a]`. A composite index with a column indexed `BY ITEM`, `BY KEY` or `BY VALUE` is not read this way while that column is left unbound: a record with an empty collection has no entry there, so the statement scans the type.
+
+When several indexes lead with the same property, the cost-based optimizer reads the one whose key the pattern binds furthest _(since v26.12.1, issue #12557)_. With indexes on `T(tenantId, id)` and `T(tenantId, name)`, `(n:T {tenantId: $t, id: $v})` seeks `T(tenantId, id)` on both properties, instead of reading every `tenantId` entry and filtering `id`. A `UNIQUE` index whose whole key is bound comes first, then the index with the most bound properties, then an exact lookup over a prefix range; the index name settles a tie, so the same schema always plans the same way. A label alternative such as `(n:A|B {...})` seeks the best index of each type.
+
+*List membership.* A literal or a parameter tested against a list property that has an index `BY ITEM`, `WHERE $a IN n.aliases` or `WHERE ANY(x IN n.aliases WHERE x = $a)`, reads that index with one seek of the value, as SQL `aliases CONTAINS :a` does, instead of scanning the label _(since v26.12.1, issue #13115)_. `EXPLAIN` shows a `NodeIndexSeek` on the index (`Type[aliasesbyitem]`) where it used to show a `NodeByLabelScan`. The `WHERE` still runs on every record the seek returns, so the rows are the ones the scan gives. It applies to the cost-based optimizer, to a single-property index, and to a list declared `OF STRING`, `BYTE`, `SHORT`, `INTEGER` or `LONG`; an untyped list, a list of any other item type (`FLOAT`, `DOUBLE`, `DECIMAL`, dates and times, `MAP`, `LIST`, `EMBEDDED`, `BOOLEAN`, `LINK`), a key that is neither a literal nor a parameter, an `OR` or a `NOT` around the test, and the non-optimized path (`OPTIONAL MATCH` and similar) still scan the label.
+
+*Lookup by id.* A node or a relationship that the `WHERE` clause pins with `elementId(x)` or `id(x)`, compared with `=` or `IN` against literals or parameters (`WHERE elementId(n) = $id`, `WHERE id(r) IN $ids`), is read directly by its RID instead of scanning the label or every vertex and edge, on both execution paths _(since v26.12.1, issue #12134)_. `EXPLAIN` shows a `NodeByIdSeek` or an `EdgeIdSeek`. The `WHERE` still runs on every record read, so the rows are the ones the scan gives. A list of ids gives way to an index that reads fewer records, such as a unique key the same `WHERE` also pins. A relationship type that holds lightweight edges, which have no RID, is still walked. As with the scan it replaces, a user who may not read a label or relationship type in the pattern gets a security error whatever ids are given.
+
 ---
 
 [[cypher-profile]]
@@ -1112,7 +1446,9 @@ Execution will use step-by-step interpretation
 
 The `PROFILE` clause executes the query and returns performance metrics along with the actual results. Unlike `EXPLAIN` which only shows the plan, `PROFILE` runs the query and provides real execution statistics.
 
-Because it runs the query, a `PROFILE` of a write (`CREATE`, `MERGE`, `SET`, `DELETE`, ...) is refused on the read-only path (`query()`, `/api/v1/query`) exactly like the bare write; profile it through `command()` or `POST /api/v1/command`. `EXPLAIN` never runs the query and is accepted on either path. _(Since v26.10.2)_
+Because it runs the query, a `PROFILE` of a write (`CREATE`, `MERGE`, `SET`, `DELETE`, ...) is refused on the read-only path (`query()`, `/api/v1/query`) exactly like the bare write; profile it through `command()` or `POST /api/v1/command`. `EXPLAIN` does not execute the query and is accepted on either path. _(Since v26.10.2)_
+
+The `EXPLAIN` of a statement that calls a function that is not a built-in one (a function created with `DEFINE FUNCTION`, whose body can write) is classified as the statement itself: like the bare statement, it is refused on the read-only path and is sent through `command()` or `POST /api/v1/command`. The `EXPLAIN` of any other statement is unchanged. _(Since v26.12.1)_
 
 A query that fails fails under `PROFILE` too, with the same error, and a write that fails is rolled back exactly as it is without `PROFILE`. _(Since v26.11.1)_
 
@@ -1263,11 +1599,29 @@ The `CALL` clause invokes procedures and functions. This includes built-in datab
 | `db.schema.visualization()` | Returns schema visualization data (alias)
 |===
 
-These procedures only return the types the current user is allowed to read, like `SELECT FROM schema:types` in SQL. _(Since v26.10.1)_
+These procedures only return the types the current user is allowed to read, like `SELECT FROM schema:types` in SQL.
 
 The procedure arguments and the `WHERE` after `YIELD` can read every variable bound before the `CALL`, as in Neo4j:
 `MATCH (a)-[r:KNOWS]->(b) CALL my.proc(r) YIELD value WHERE value.weight > r.weight RETURN value`. _(Since v26.11.1:
 before, the `WHERE` saw only the yielded fields, and a relationship used only in the `CALL` was `null` there.)_
+
+A name that is neither a procedure nor a function runs the SQL function of that full name (`CALL abs(-5)`,
+`CALL vector.neighbors(...)`), or the one after an explicit `sql.` prefix (`CALL sql.abs(-5)`, `CALL sql.geo.asText(...)`).
+Any other name fails as an unknown procedure (`Neo.ClientError.Procedure.ProcedureNotFound` over Bolt). _(Since v26.12.1:
+before, a namespaced name nothing answered ran the SQL function named by its last segment, so
+`CALL apoc.atomic.concat(n, 'name', 'zz')` ran SQL `concat()`, returned no row and wrote nothing, and `CALL nosuch.max(1, 2)`
+returned 2.)_
+
+A name that a SQL function answers always runs that function, ahead of a function defined with `DEFINE FUNCTION`, and
+`DEFINE FUNCTION` refuses such a name (see <<user-functions,User Functions>>). _(Since v26.12.1)_
+
+A void call, meaning a procedure that declares no output columns or a function called without `YIELD` that returns
+`null` (such as `apoc.util.sleep`), keeps every incoming row unchanged when another clause follows it, as in Neo4j:
+`CALL apoc.util.sleep(10) RETURN 1 AS x` returns one row, and `UNWIND [1, 2, 3] AS i CALL apoc.util.sleep(1) RETURN i`
+returns three. The call still runs once per incoming row. A void call that ends the query returns no row, and a
+procedure that declares output columns but yields no row still drops the incoming row, so a custom procedure whose rows
+matter must declare its output columns. _(Since v26.12.1: before, a void call dropped every row of the query without an
+error. As a consequence, `CALL abs(null) RETURN 1` now returns one row instead of none.)_
 
 *Examples:*
 
@@ -1297,7 +1651,7 @@ ArcadeDB provides built-in procedures for performing approximate nearest neighbo
 | `vector.neighbors(indexSpec, vector, k [, options])` | ArcadeDB-native vector search. Returns document properties and `distance` (lower is better). It takes the options of the SQL <<vector-neighbors-ext,vector.neighbors()>>, among them `where` (since 26.11.1) and `filter`, which restrict the candidates during the search
 |===
 
-NOTE: The `indexSpec` parameter uses ArcadeDB's `'Type[property]'` format (e.g., `'Document[embedding]'`).
+NOTE: The `indexSpec` parameter uses ArcadeDB's `'Type[property]'` format (e.g., `'Document[embedding]'`). A `null` `indexSpec` of `db.index.vector.queryNodes()` is the caller's error, HTTP 400 with `db.index.vector.queryNodes(): indexName cannot be null`. _(Since v26.12.1, issue #12809; before, it was a `NullPointerException` answered as HTTP 500)_
 
 NOTE: A `WHERE` after the `YIELD` runs on the `k` rows the search already returned. When most of the nearest neighbors fail the condition (the rows of another tenant, for example), fewer than `k` rows come back, or none. To filter during the search, pass the `where` or `filter` option: as the fourth argument of `db.index.vector.queryNodes()`, or in the options map of `vector.neighbors()` (see the examples below). The search then returns `k` matching rows whenever the index holds that many. Before 26.11.1, `db.index.vector.queryNodes()` takes no options and `vector.neighbors()` has `filter` but not `where`.
 
@@ -1355,7 +1709,7 @@ ArcadeDB provides built-in procedures for searching a `FULL_TEXT` index (BM25-ra
 
 NOTE: The `indexName` parameter uses ArcadeDB's `'Type[property]'` format (e.g., `'Article[content]'`), and `query` accepts Lucene query syntax.
 
-Rows come back ordered by descending score, with ties broken by record id. The optional `options` map _(since v26.10.1)_
+Rows come back ordered by descending score, with ties broken by record id. The optional `options` map
 pages over that order with two keys, both non-negative integers: `skip` (rows to drop from the top, default `0`) and `limit`
 (rows to return, default unlimited). Neo4j also accepts an `analyzer` key; ArcadeDB refuses it by name, because the analyzer
 is fixed by the index metadata when the index is created and cannot be overridden per query. Any other key is refused too.
@@ -1442,6 +1796,8 @@ CALL db.propertyKeys() YIELD *
 
 NOTE: When calling a custom `DEFINE FUNCTION` (SQL, JavaScript, OpenCypher, or Java), the result is wrapped in a `value` property, regardless of the language it was defined in. Built-in procedures like `db.labels()` return results with specific property names like `label`, `relationshipType`, or `propertyKey`.
 
+`YIELD *` on a call that has no declared output columns, such as a SQL function called as a procedure (`CALL vector.neighbors(...) YIELD *`) or a `DEFINE FUNCTION`, binds the columns of the rows the call returns, so `RETURN *` returns them and a column can be named after it (`YIELD * RETURN name, distance`). Those columns are known only when the call runs, so a name that no row carries reads as `null` instead of being refused when the query is parsed. Before 26.12.1 such a `YIELD *` bound nothing: `RETURN *` was refused with `NoVariablesInScope` and a named column with `UndefinedVariable`.
+
 *OPTIONAL CALL:*
 
 `OPTIONAL CALL` is to `CALL` what `OPTIONAL MATCH` is to `MATCH`: when the procedure yields no row for an incoming row - none at all, or none that passes the `YIELD ... WHERE` filter - the incoming row is kept and every yielded name is bound to `null`, instead of the row being dropped.
@@ -1455,6 +1811,8 @@ RETURN s.name, node.name AS reached
 ----
 
 NOTE: Before v26.10.2 an `OPTIONAL CALL` whose procedure ran but yielded no rows dropped the incoming row, like a plain `CALL`; only a procedure that failed produced the `null` row. Queries such as `MATCH (s) OPTIONAL CALL algo.bfs(s) YIELD node RETURN count(*)` now also count the nodes that reach nothing.
+
+NOTE: A procedure that does not exist fails the query also under `OPTIONAL CALL`, as in Neo4j: `OPTIONAL` covers a procedure that yields nothing, not a misspelled name. Before v26.12.1 `OPTIONAL CALL db.nosuch()` returned a `null` row.
 
 *Subqueries (CALL { ... }):*
 
@@ -1490,11 +1848,19 @@ RETURN a, b, sum
 
 Subqueries allow you to isolate complex query logic, perform computations on imported variables, and return results back to the outer query.
 
+NOTE: _(Since v26.12.1, issue #13282)_ In a `CALL { }` without a scope list, the leading `WITH` imports an outer variable only as a plain reference: `WITH x` or `WITH x AS x` (or `WITH *` for all of them). A leading `WITH` that reads an outer variable inside an alias or an expression (`WITH x AS q`, `WITH x + 1 AS q`), or in its own `WHERE` or `ORDER BY`, without also naming it as a plain reference, is refused with an `UndefinedVariable` error that names the rule, as Neo4j does. Import it first and compute afterwards (`WITH x WITH x AS q`, or `WITH x, x * 2 AS d`), or list it in the scope clause (`CALL (x) { WITH x AS q ... }`). Before v26.12.1 such a statement ran and the body read the variable as `null`, so a writing body such as `CALL { WITH x AS q CREATE (:C {q: q}) } IN TRANSACTIONS` created nodes without the property.
+
 TIP: In a read-only query the subquery hands its rows to the outer query as it finds them, and reads only as many as
 the rest of the query asks for: in `CALL { ... UNION ALL ... } RETURN x LIMIT 3`, a later `UNION` branch does not run
 when the earlier ones already gave 3 rows. A `UNION` inside `CALL { }` removes duplicates exactly as a top-level `UNION`
 does, so `1` and `1.0` count as the same value. _(Since v26.11.1: before, the whole subquery ran before its first row
 was returned, and a `UNION` inside it compared values by their text.)_
+
+TIP: In a statement that does not write, the body of a `CALL { }`, `EXISTS { }`, `COUNT { }` or `COLLECT { }` is
+planned once per execution of the statement and run again for each outer row, instead of being planned again for every
+row. Correlated subqueries over many rows run up to about twice as fast; the rows are the same. `PROFILE` shows it as
+`Subquery step chains: <built> built, <reused> reused`. A statement that writes still plans its subqueries for every
+row, so a write made for one row is seen by the subquery of the next. _(Since v26.12.1, issue #12136)_
 
 *Subqueries IN TRANSACTIONS:*
 
@@ -1517,7 +1883,11 @@ CALL {
 } IN TRANSACTIONS OF 500 ROWS
 ----
 
-NOTE: `IN TRANSACTIONS` should not be used inside an already open explicit transaction. The subquery manages its own transaction boundaries.
+NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `begin()`): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException`, answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead.
+
+_(Since v26.12.1)_ The rows a batch receives see what the earlier batches committed, even when those rows were produced before the commits (for example by a `WITH ... ORDER BY` in front of the `CALL`): a record an earlier batch wrote is read again before it is used, so writing it again no longer fails with a `ConcurrentModificationException`. To do this, a body that writes keeps the identities of the records it wrote, about 16 bytes each, until the statement ends.
+
+_(Since v26.12.1, issue #12983)_ The batch size, written as a literal or as a parameter (`OF $batch ROWS`), must be a positive integer. `OF 0 ROWS`, a negative size, a fraction such as `1.5` or a value that is not a number is refused with a `CommandParsingException` (answered as a client error) and nothing is written. A size above 2147483647 is not wrapped: it means one batch of every row. Before, `OF 0 ROWS` and `OF 4294967296 ROWS` ran nothing and answered success.
 
 ---
 
@@ -1581,6 +1951,10 @@ RETURN root.name AS name
 * FOREACH is useful for batch operations and creating multiple elements from lists
 * What a FOREACH body writes is subject to <<cypher-reads-and-writes,Reads and Writes in the Same Query>>
   like any other write
+* _(Since v26.12.1, issue #14476)_ A FOREACH whose body only runs `SET` and `REMOVE` (nested FOREACH of those included),
+  when no later clause reads what it writes, runs the rows one at a time, in order, as a `SET` does: with two FOREACH
+  clauses that write the same property of the same node, the first FOREACH of a later row no longer runs before the second
+  FOREACH of an earlier row, also with a `WITH` or an `UNWIND` between the two clauses, which is the order Neo4j gives.
 
 ---
 
@@ -1600,7 +1974,7 @@ LOAD CSV WITH HEADERS FROM <url> AS <variable> FIELDTERMINATOR <delimiter>
 
 * **Without `WITH HEADERS`**: Each row is bound as a list of strings. Access fields by index: `row[0]`, `row[1]`, etc.
 * **With `WITH HEADERS`**: The first row is treated as column names. Each subsequent row is bound as a map. Access fields by name: `row.name`, `row['age']`, etc.
-* **FIELDTERMINATOR**: Specify a custom field delimiter (default is `,`). Example: `FIELDTERMINATOR ';'` for semicolon-separated files.
+* **FIELDTERMINATOR**: Specify a custom field delimiter of one or more characters (default is `,`). Example: `FIELDTERMINATOR ';'` for semicolon-separated files. An empty string is a semantic error, reported when the statement is parsed.
 
 *Basic Examples:*
 
@@ -1655,9 +2029,16 @@ RETURN row.name
 
 Quoted fields follow RFC 4180 and also support backslash escaping:
 
-* Fields containing the delimiter, newlines, or quotes must be enclosed in double quotes
+* Fields containing the delimiter or newlines, or starting with a double quote, must be enclosed in double quotes
+* A double quote opens a quoted field only where a field starts. Inside an unquoted field, as in `12" pipe`, it is a plain character _(since v26.12.1)_
 * Embedded quotes can be escaped as `""` (RFC 4180) or `\"` (backslash escaping)
 * Quoted fields can span multiple lines
+
+A record that spans several lines can be up to `arcadedb.opencypher.loadCsv.maxRecordLength` characters long, line breaks included (default `16777216`, `0` for no limit). A statement that reads a longer one fails with an error that names the source, the record number and the setting. This limit does not apply to a record on a single line. _(Since v26.12.1)_
+
+*Timeout and Termination:*
+
+The command timeout (`arcadedb.command.timeout`) applies while the source is being read, and a statement stopped with <<cypher-show-transactions,`TERMINATE TRANSACTIONS`>> or the <<http-running-queries,`terminate query`>> server command stops reading it. _(Since v26.12.1)_
 
 *Security Configuration:*
 
@@ -1671,6 +2052,8 @@ LOAD CSV file access is controlled by two configuration settings:
 |===
 
 HTTP/HTTPS URLs are always allowed regardless of these settings.
+
+NOTE: _(Since v26.12.1)_ A URL that cannot be opened or read (a file that does not exist, a host that does not answer) is a client error, as in Neo4j: HTTP `400` and `Neo.ClientError.Statement.ExternalResourceFailed` over Bolt. Before, it answered `500` and `Neo.DatabaseError.General.UnknownError`.
 
 *Example — Restrict to import directory:*
 
@@ -1713,6 +2096,8 @@ ArcadeDB maps Cypher constraints to its native schema features:
 * **IS NOT NULL** → Sets the property as mandatory in the schema
 * **IS NODE KEY** / **IS KEY** → Creates a unique index and sets the property as mandatory
 * **IS TYPED `<type>`** → Declares the property's data type in the schema (see <<cypher-is-typed,IS TYPED data types>>)
+
+Only `IS TYPED` declares a type you choose. `IS UNIQUE` leaves an undeclared property undeclared, like <<cypher-create-index-property-types,`CREATE INDEX`>>, so every value keeps the type it is written with. Its index keys such a property by the text of each value, so `2` and `2.0` are one key as Cypher wants, but `2` and `'2'`, or `true` and `'true'`, are one key too: the second of them is refused as a duplicate, where Neo4j accepts both. Declare the type first (`IS TYPED`) when a property must hold values of several kinds that read the same. `IS NOT NULL` and `IS NODE KEY` need a declared property to make it mandatory: on an undeclared property they declare it with the type every stored value shares (for example `LONG` over integers, the widest precision over datetimes), or `STRING` when no record has the property yet. A declared property converts every value written to it, so declare the type yourself first (`IS TYPED`, or SQL `CREATE PROPERTY`) when the inferred one is not the one you want. _(Since v26.12.1)_ Before 26.12.1 `IS UNIQUE` declared the property from the stored values too, so on a label of integers `2.5` was stored as `2` and then refused as a duplicate of the `2` already there.
 
 *Syntax:*
 
@@ -1770,7 +2155,7 @@ CREATE CONSTRAINT FOR (p:Person) REQUIRE p.tags IS :: LIST<STRING NOT NULL>
 
 NOTE: If the property does not already exist in the schema, ArcadeDB will automatically create it as a STRING type. For other types, define the property first using SQL (`ALTER TYPE Person CREATE PROPERTY email STRING`).
 
-NOTE: A constraint name is unique across the whole database. _(Since v26.10.2)_ `CREATE CONSTRAINT <name>` with a name already in use raises an error before creating anything; with `IF NOT EXISTS` it is a no-op. Running the same statement with `IF NOT EXISTS` several times therefore never raises. In v26.10.1 and earlier a duplicate name was accepted.
+NOTE: A constraint name is unique across the whole database. _(Since v26.10.2)_ `CREATE CONSTRAINT <name>` with a name already in use raises an error before creating anything; with `IF NOT EXISTS` it is a no-op. Running the same statement with `IF NOT EXISTS` several times therefore never raises.
 
 [[cypher-constraint-names]]
 *Constraint names:*
@@ -1791,6 +2176,8 @@ The name is derived from the statement, so repeating the same unnamed statement 
 
 NOTE: _(Since v26.10.2)_ A property carries one property type constraint at most: a second `IS TYPED` constraint that requires a different type of the same property is refused, as in Neo4j. Drop the first one before creating the other.
 
+NOTE: _(Since v26.12.1, issue #12809)_ `IS TYPED <type>` (or `IS :: <type>`) over a property of which a stored record holds a value of another type is refused with a `ValidationException` of kind `TYPE`, naming the first such record (`Cannot require Person.age IS :: INTEGER: record #1:0 holds x (STRING)`), as <<sql-create-property,`CREATE PROPERTY`>> refuses the records that break a constraint. Over HTTP it answers `400` with `Constraint violated (TYPE)`; before, it answered `500`.
+
 [[cypher-constraint-when-checked]]
 *When existence constraints are checked:*
 
@@ -1805,11 +2192,15 @@ MERGE (n:Record {id: $id}) SET n.orgId = $orgId RETURN n
 
 Any clause of the same statement may supply the property. A statement that ends without supplying it fails, and the incomplete record is removed.
 
-Only `CREATE`/`MERGE` pattern writes are deferred this way. Every other constraint (`IS TYPED`, `min`, `max`, regular expressions, read-only) is still checked at the moment of the write, as are writes issued from SQL, the Java API and `CALL` procedures.
+A label item of a `SET` clause is deferred the same way. It moves the node under the type of the new label, and the items that follow it may supply the property that type requires: `SET n:Record, n.orgId = 1` is accepted like `SET n.orgId = 1, n:Record`. The constraints of the new label are checked once the clause has applied every item. A clause that leaves one unmet, such as `SET n:Record` alone, is refused and the node stays as it was. _(Since v26.12.1, issue #14509; before, the label item checked the constraints at once, so `SET n:Record, n.orgId = 1` was refused with `Constraint violated (MANDATORY)` while the same items in the other order were accepted.)_
+
+Only `CREATE`/`MERGE` pattern writes and the label item of a `SET` are deferred this way. Every other constraint (`IS TYPED`, `min`, `max`, regular expressions, read-only) is still checked at the moment of the write, as are writes issued from SQL, the Java API and `CALL` procedures.
+
+A `READONLY` property (SQL <<sql-create-property,`CREATE PROPERTY`>>) of a node or relationship that the statement itself creates can be given its value by a `SET` or an `ON CREATE SET` of that statement, whichever form the `SET` takes (a value that reads the new node, a second `SET` clause, a relationship), as an SQL `INSERT ... SET` and the map form `CREATE (v:V {r: 'x'})` do. A record that existed before the statement, and a later statement even of the same transaction, still cannot alter it. _(Since v26.12.1, issue #14551; before, `CREATE (v:V {k: 'a'}) SET v.r = v.k` was refused with `The property 'V.r' is immutable` while `SET v.r = 'x'` was accepted.)_
 
 CAUTION: Between the pattern creating the record and the statement ending, another connection can briefly read a record that does not yet satisfy its existence constraints. If the server stops in that window, the incomplete record is left behind.
 
-A record left behind that way is not lost track of: it is, by definition, a record that does not satisfy its own type's existence constraints, and _since v26.10.1_ <<sql-check-database,`CHECK DATABASE`>> asks exactly that question of every record it scans. The findings come back under `constraintViolatingRecords`, and `CHECK DATABASE FIX DELETE INVALID RECORDS` removes them; a record that holds data worth keeping is instead completed by a single `UPDATE` supplying every missing property. See <<sql-check-database-constraints,Existence constraints>>.
+A record left behind that way is not lost track of: it is, by definition, a record that does not satisfy its own type's existence constraints, and <<sql-check-database,`CHECK DATABASE`>> asks exactly that question of every record it scans. The findings come back under `constraintViolatingRecords`, and `CHECK DATABASE FIX DELETE INVALID RECORDS` removes them; a record that holds data worth keeping is instead completed by a single `UPDATE` supplying every missing property. See <<sql-check-database-constraints,Existence constraints>>.
 
 [[cypher-is-typed]]
 *IS TYPED data types:*
@@ -1824,8 +2215,8 @@ A record left behind that way is not lost track of: it is, by definition, a reco
 | `STRING`, `VARCHAR`                            | `STRING`   |
 | `INT8`, `INTEGER8`                             | `BYTE`     | 8-bit signed integer
 | `INT16`, `INTEGER16`                           | `SHORT`    | 16-bit signed integer
-| `INT`, `INT32`, `INTEGER32`                    | `INTEGER`  | 32-bit signed integer (`INT` is the alias for `INT32`)
-| `INTEGER`, `INT64`, `INTEGER64`, `SIGNED INTEGER` | `LONG`  | 64-bit signed integer (`INTEGER` is the generic integer type)
+| `INT32`, `INTEGER32`                           | `INTEGER`  | 32-bit signed integer
+| `INTEGER`, `INT`, `INT64`, `INTEGER64`, `SIGNED INTEGER` | `LONG`  | 64-bit signed integer (`INTEGER` is the generic integer type, `INT` is its synonym)
 | `FLOAT32`                                      | `FLOAT`    | 32-bit IEEE 754 floating point
 | `FLOAT`, `FLOAT64`                             | `DOUBLE`   | 64-bit IEEE 754 floating point
 | `DATE`                                         | `DATE`     |
@@ -1862,9 +2253,9 @@ When the property is already declared with another type, `IS TYPED <type>` (or `
 * `MIN` and `MAX` when both types measure the same thing (characters, bytes, items, a numeric value or a date) and the new type can hold the bound, so `max 4` moves from `INTEGER` to `LONG` but not from `STRING` to `LONG`, and `max 2.5` does not move onto an `INTEGER`;
 * `DEFAULT` when it converts to the new type without changing its value (a `DOUBLE` default `3.0` moves onto a `LONG`, `3.7` does not).
 
-Otherwise the statement is refused with an error naming each attribute that blocks it, and the declaration is left unchanged: remove or change the attribute with `ALTER PROPERTY` first. The stored records are then checked against the new declaration, as <<sql-create-property,`CREATE PROPERTY`>> checks them: if a record holds a value of another type, or breaks a kept `NOT NULL`, `MANDATORY`, `REGEXP`, `MIN` or `MAX`, the constraint is refused and the previous declaration is put back. In v26.10.1 and earlier the property was dropped and recreated with the new type alone, so every other attribute was lost without a warning (a `REQUIRE n.code IS NOT NULL` followed by `REQUIRE n.code IS :: INTEGER` left `code` optional), and the stored records were not checked.
+Otherwise the statement is refused with an error naming each attribute that blocks it, and the declaration is left unchanged: remove or change the attribute with `ALTER PROPERTY` first. The stored records are then checked against the new declaration, as <<sql-create-property,`CREATE PROPERTY`>> checks them: if a record holds a value of another type, or breaks a kept `NOT NULL`, `MANDATORY`, `REGEXP`, `MIN` or `MAX`, the constraint is refused and the previous declaration is put back.
 
-NOTE: Following Cypher 25 / GQL, `INTEGER` is the 64-bit generic integer type while `INT` is the alias for the 32-bit `INT32`. A property declared `IS TYPED INT` therefore holds 32-bit values; use `IS TYPED INTEGER` (or `INT64`) for 64-bit values.
+NOTE: `INTEGER` is the 64-bit generic integer type and `INT` is a synonym of it, as in Neo4j: `1 IS :: INT` is true and a property declared `IS TYPED INT` holds 64-bit values. Use `INT32` (or `INTEGER32`) for a 32-bit property. _(Since v26.12.1, issue #14314; up to 26.11.1 `INT` was read as `INT32`, so `x IS :: INT` was false for every integer an expression produces, and a constraint declared with it created a 32-bit property that an earlier release keeps.)_ The coordinate type of a vector is the exception: `VECTOR<INT>(n)` and `vector(list, n, INT)` stay the 32-bit `INT32` vector.
 
 [NOTE]
 ====
@@ -1926,7 +2317,7 @@ DROP CONSTRAINT `Person[email]` IF EXISTS
 
 NOTE: The name of the unique index a `UNIQUE` or `NODE KEY` constraint created is accepted too, and drops the constraint that created it: an unnamed `NODE KEY` dropped by its index name is dropped whole, index and existence requirement. Use backtick escaping for names containing special characters like brackets.
 
-NOTE: _(Since v26.10.2)_ dropping a name that no constraint or index carries raises an error, unless `IF EXISTS` is given, which makes the statement a no-op. In v26.10.1 and earlier an unknown name was dropped silently and counted as removed.
+NOTE: _(Since v26.10.2)_ dropping a name that no constraint or index carries raises an error, unless `IF EXISTS` is given, which makes the statement a no-op.
 
 [[cypher-drop-constraint-undo]]
 *What dropping a constraint undoes:*
@@ -1976,7 +2367,7 @@ The keyword before `CONSTRAINTS` restricts the list to one kind of constraint, a
 | `propertyType` | The Cypher type a property type constraint requires, otherwise `null`
 |===
 
-`YIELD *` adds the columns `enforcedLabel`, `options` and `createStatement`, the `CREATE CONSTRAINT` statement that recreates the constraint.
+`YIELD *` adds the columns `options` and `createStatement`, the `CREATE CONSTRAINT` statement that recreates the constraint. The columns are the ones Neo4j answers, in the same order.
 
 The list shows what the schema enforces, whether it was created with Cypher, SQL or the Java API. A requirement that no Cypher constraint created is listed as follows:
 
@@ -2030,6 +2421,32 @@ Index and constraint names share one namespace, as in Neo4j:
 * `DROP INDEX` of a name no index has raises an error unless `IF EXISTS` is given;
 * the index a `UNIQUE` or `NODE KEY` constraint created is dropped with <<cypher-drop-constraint,`DROP CONSTRAINT`>>: `DROP INDEX` refuses it, since the constraint would stay listed with nothing enforcing it;
 * _(Since v26.12.1)_ `DROP INDEX` of the bucket index of an index (for example `S_0_4559193709411875`, the part of `S[k]` on one bucket) is refused, as in <<sql-drop-index,SQL>>: the index would miss every record of that bucket. Drop the index itself, which drops all its bucket indexes.
+
+[[cypher-create-index-property-types]]
+*Property types:*
+
+As in Neo4j, an index does not constrain the values of a property: `CREATE INDEX` on a property the schema does not declare leaves it undeclared, whether the label already has data or not, and every value keeps the type it is written with (`2.5`, `7`, `'7'`, `date('2024-05-06')` on the same property). The index keys such a property by the text of each value, with one key per number however it is written (`3`, `3.0`, `3.00`), and the query re-checks every row, so `n.x = 7` and `n.x = '7'` each find only their own node. Equality, `IN` and string ranges (`STARTS WITH`, `n.x > 'm'`) go through the index; a numeric or temporal range (`n.x > 10`, `n.ts > datetime(...)`) reads the whole index and filters it, with the right answer but without narrowing the scan.
+
+NOTE: _(Since v26.12.1)_ An index of this kind written by an older version can hold floating point numbers and lists keyed by an older text (`1.0`, `[1.5, 2.0]` instead of `1`, `[1.5, 2]`). It still finds, removes and refuses copies of them, at the cost of an extra read on such values until `REBUILD INDEX` rewrites its keys. See <<upgrade-undeclared-index-legacy-keys,the upgrade note>>.
+
+NOTE: _(Since v26.12.1)_ Because the keys of such an index are text, SQL, the `select()` API and Gremlin do not use it for a range or an `ORDER BY` on the property, and an openCypher `ORDER BY` under a `LIMIT`, `min()` or `max()` on it is not answered from the index order either: they scan, with the right answer (issue #14484, see <<index-undeclared-property,the index concepts>>). An equality and an `IN` still read the index.
+
+To keep typed keys, and with them indexed numeric and temporal ranges, declare the type before creating the index:
+
+[source,cypher]
+----
+CREATE CONSTRAINT FOR (p:Person) REQUIRE p.age IS :: INTEGER
+CREATE INDEX FOR (p:Person) ON (p.age)
+----
+
+A declared property converts every value written to it to its type. _(Since v26.12.1)_ Before 26.12.1, `CREATE INDEX` on a label that already held the property declared it with the type of the stored values, so every later write of another kind was converted silently: on a label of integers `2.5` was stored as `2`, `'7'` as the number `7` and a date as epoch milliseconds. A property declared that way by an earlier version stays declared: drop the declaration with SQL `DROP PROPERTY` (after dropping the index) if the values should keep their own types.
+
+[[cypher-create-index-unlabelled]]
+*Nodes with no label, or several:*
+
+_(Since v26.12.1)_ A node pattern that names no single label is answered by the indexes too. `MATCH (n {uuid: $u})`, `MATCH (n) WHERE n.uuid = $u`, `MATCH (n:A:B {uuid: $u})` and a list of values, `MATCH (n) WHERE n.uuid IN $keys`, look the values up in the index of every type that has one on the property, and scan only the types that have none. Before 26.12.1 such a pattern read every node of the database, so it got slower as the database grew.
+
+The index is used when the value has the type the index is keyed by (text for a text property, a whole number for a whole number property, a boolean, a decimal number for a decimal property). Any other value is compared by scanning, as before. A list is looked up in an index only when the index is on that one property alone and every value of the list has the type it is keyed by: one value of another type (`2.5` against a whole number property, `'7'` against a number property) makes that index scan its types for the whole list. Writing the label on the node, as in `MATCH (n:Entity {uuid: $u})`, still names the index directly.
 
 [[cypher-create-vector-index]]
 ====== CREATE VECTOR INDEX / CREATE FULLTEXT INDEX
@@ -2188,7 +2605,13 @@ The filter is evaluated by the Cypher engine, so operators, functions and query 
 SHOW DATABASES WHERE name = $dbName
 ----
 
+_(Since v26.12.1)_ A `WHERE` with no `YIELD` may read every column of the command, including the ones only `YIELD` reaches, and answers the columns of the bare command, as in Neo4j: `SHOW INDEXES WHERE type = 'RANGE'` has the columns of `SHOW INDEXES`. This applies to `SHOW INDEXES`, `CONSTRAINTS`, `TRANSACTIONS`, `FUNCTIONS` and `PROCEDURES`, in the engine and over <<bolt-driver,Bolt>>; a `YIELD` chooses its own columns. Up to 26.11.1 such a `WHERE` answered every column of the command.
+
+_(Since v26.12.1)_ Over <<bolt-driver,Bolt>>, `SHOW DATABASES` also takes the name of one database in front of the `YIELD` or `WHERE`: `SHOW DATABASES mydb`, the same with the name in backticks, or `SHOW DATABASES $dbName` answer only that database (no row when it does not exist), and any other text there is a syntax error.
+
 NOTE: A trailing `;` is accepted. A `UNION` of several commands is answered branch by branch, so a trailing clause there applies only within its own branch.
+
+_(Since v26.12.1)_ The clause that follows a `SHOW` or `TERMINATE` command is checked against the grammar of `YIELD` and `WHERE`: only `YIELD` items with their `ORDER BY`, `SKIP`, `LIMIT` and `WHERE`, an optional `RETURN`, or a lone `WHERE` may follow it, and any other input is refused with a parsing error. The rows the clause produces count against <<settings-sql,`arcadedb.queryMaxHeapElementsAllowedPerOp`>> and the heap budget the running queries share, `arcadedb.queryMaxHeapRAM`. Over <<bolt-driver,Bolt>>, such a command runs under the query admission gate and the statement timeout like any other statement.
 
 ---
 
@@ -2286,6 +2709,8 @@ DROP USER bob IF EXISTS
 ----
 
 NOTE: `IF EXISTS` makes the operation safe to run even when the user does not exist.
+
+The `root` user cannot be dropped, with or without `IF EXISTS`: the command fails with `Cannot delete the root user`. _(Since v26.12.1)_
 
 ---
 

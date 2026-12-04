@@ -17,7 +17,7 @@ Find all simple paths (without repeated nodes) between two nodes.
 | Parameter | Type | Description
 | startNode | Node | Starting node
 | endNode | Node | Target node
-| relTypes | String/List | Relationship type(s) to traverse
+| relTypes | String/List | Relationship types and directions in APOC's syntax (e.g., "KNOWS>\|<WORKS_WITH"), see <<algo-relationship-pattern,the relationship pattern>>
 | maxDepth | Integer | Maximum path length
 |===
 
@@ -48,7 +48,7 @@ Find the shortest path using A* algorithm with optional geographic heuristics.
 | Parameter | Type | Description
 | startNode | Node | Starting node
 | endNode | Node | Target node
-| relType | String | Relationship type to traverse
+| relType | String | Relationship types and directions in APOC's syntax, see <<algo-relationship-pattern,the relationship pattern>>
 | weightProperty | String | Edge property to use as weight
 | latProperty | String | Optional - Node property for latitude (for geographic heuristic)
 | lonProperty | String | Optional - Node property for longitude (for geographic heuristic)
@@ -77,7 +77,7 @@ See <<algo-astar>> in the Graph Algorithms appendix for full parameter reference
 
 Find the shortest weighted path between two nodes using Dijkstra's algorithm.
 
-*Syntax:* `CALL algo.dijkstra(startNode, endNode, relType, weightProperty, [direction]) YIELD path, weight`
+*Syntax:* `CALL algo.dijkstra(startNode, endNode, relType, weightProperty, [defaultWeight]) YIELD path, weight`
 
 *Parameters:*
 [%header,cols="2,2,4"]
@@ -85,9 +85,9 @@ Find the shortest weighted path between two nodes using Dijkstra's algorithm.
 | Parameter | Type | Description
 | startNode | Node | Starting node
 | endNode | Node | Target node
-| relType | String | Relationship type to traverse
+| relType | String | Relationship types and directions in APOC's syntax (e.g., "ROAD>"), see <<algo-relationship-pattern,the relationship pattern>>
 | weightProperty | String | Edge property to use as weight
-| direction | String | Optional - Traversal direction ("OUT", "IN", "BOTH", default: "BOTH")
+| defaultWeight | Number/String | Optional - Weight of an edge without a numeric weight (default: such an edge weighs 1). A string is read as the traversal direction ("OUT", "IN", "BOTH", default: "BOTH") of the types without a direction marker
 |===
 
 *Returns:*
@@ -172,10 +172,11 @@ Get all elements (nodes and relationships) of a path, in path order: `[node, rel
 [[path-slice]]
 ===== path.slice()
 
-Get a slice of a path: the relationships from `start` (inclusive) to `end` (exclusive, the path's length when omitted)
-and the nodes they join.
+Get a slice of a path: `length` relationships starting at relationship `offset` (0-based), and the nodes they join.
+`offset` defaults to 0 and `length` to -1, which reads to the end of the path. Any other negative length is an empty
+slice, and an offset past the end is an empty path at the last node.
 
-*Syntax:* `path.slice(path, start, [end])`
+*Syntax:* `path.slice(path, [offset], [length])`
 
 *Returns:* Path - Sliced path
 
@@ -346,6 +347,8 @@ Expand paths from a starting node following relationship types and node labels.
 The walk is APOC's for this form: breadth-first, over the trails of the graph (`RELATIONSHIP_PATH` uniqueness, see
 <<path-uniqueness,uniqueness>>), so a path may pass through a node more than once. Use `path.expandconfig` to choose another.
 
+A `minDepth` or `maxDepth` that is `null` or not a number is the caller's error: HTTP 400 with a message naming the argument, such as `path.expand(): minDepth must be a number, got String`. _(Since v26.12.1, issue #12847; before, it was answered as an internal error, HTTP 500)_
+
 *APOC Compatible:* `apoc.path.expand`
 
 [source,cypher]
@@ -444,8 +447,7 @@ NOTE: Yield only what you need. `YIELD nodes` on its own does not read a single 
 `YIELD nodes, relationships` has to load one per relationship in the component. On a large component that is the
 difference between a walk whose cost follows the number of nodes and one that follows the number of relationships.
 
-`nodes` and `relationships` are returned in breadth-first order from the starting node. Before 26.10.1 the order was
-unspecified and effectively arbitrary.
+`nodes` and `relationships` are returned in breadth-first order from the starting node.
 
 `relationships` is every relationship, of any type, whose two endpoints are both in `nodes`, whatever the
 `relationshipFilter` that found the nodes, matching `apoc.path.subgraphAll`: with `relationshipFilter: 'R>'` a relationship
@@ -464,9 +466,6 @@ to `true`, the entry is skipped and reported in the log by every path procedure 
 endpoint of one of the `relationships` returned with it. Another, live, relationship to the same node still reaches it. The check
 asks the bucket whether the record exists, once per node reached, and reads no record. The setting is `false` by default since
 v26.12.1; in 26.11.1 it was `true`.
-
-Before 26.10.1, a `labelFilter` that excluded a neighbour could still leave the edge reaching it in `relationships`,
-even though that neighbour was missing from `nodes`.
 
 '''
 
@@ -488,7 +487,7 @@ CALL path.subgraphnodes(a, {relationshipFilter: 'KNOWS', maxLevel: 3}) YIELD nod
 RETURN node.name
 ----
 
-NOTE: Nodes are returned in breadth-first order from the starting node. Before 26.10.1 the order was unspecified.
+NOTE: Nodes are returned in breadth-first order from the starting node.
 
 '''
 

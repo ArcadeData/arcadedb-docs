@@ -14,6 +14,7 @@ INSERT INTO [TYPE:]<type>|BUCKET:<bucket>|INDEX:<index>
   [ON DUPLICATE KEY SKIP]
   [RETURN <expression>]
   [FROM <query>]
+  [RETURNING <expression>]
 
 ----
 
@@ -24,8 +25,14 @@ INSERT INTO [TYPE:]<type>|BUCKET:<bucket>|INDEX:<index>
 ** `@rid` Returns the Record ID of the new record.
 ** `@this` Returns the entire new record.
 * *`FROM`* Defines where you want to insert the result-set.
+* *`RETURNING`* PostgreSQL's spelling of `RETURN`, written at the end of the statement as PostgreSQL does: it returns the inserted records projected by `<expression>`, and `RETURNING *` returns all their properties. `RETURN` and `RETURNING` cannot be combined in the same statement. _(Since v26.12.1, issue #11392.)_
 
 NOTE: To insert only documents, vertices, or edges with a certain *unique* property, use a <<sql-create-index,unique index>>.
+
+NOTE: _(Since v26.12.1.)_ In the `SET`, `VALUES` and `CONTENT` expressions the new record has no RID yet: `@rid` reads `null` there
+(it used to fail with a `NullPointerException`), and `RETURN @rid` gives the RID once the record is saved. For the same reason a
+record cannot hold a link to itself while it is created: `INSERT INTO D SET me = @this` is refused (it used to store a link to a
+position that is no record). Insert the record, then set the link with `UPDATE D SET me = @this WHERE ...`.
 
 [WARNING]
 ====
@@ -100,6 +107,12 @@ again in JSON content syntax, a JSON array of the to-be-inserted objects is pass
 ArcadeDB> INSERT INTO Profile CONTENT [{"name": "Jay", "surname": "Miner"},
             {"name": "Frank", "surname": "Hermier"},{"name": "Emily", "surname": "Sout"}]
 ----
+
+NOTE: _(Since v26.12.1, issue #12844.)_ With `(<field>[,]*) VALUES`, each pair of parentheses is one record, and it must hold
+exactly as many values as the field list names. A row with more or fewer values is refused with a parsing error that names the
+row (for example `The row 2 of VALUES holds 3 values for 2 fields`) and nothing is inserted. Before, the values of all the rows
+were regrouped by the number of fields, so `INSERT INTO Profile (name) VALUES ('Jay', 'Frank')` silently inserted two records.
+The same rule applies to `CREATE VERTEX <type> (<field>[,]*) VALUES (...)`.
 
 * Insert several records, skipping any that clash with a unique index:
 
@@ -259,3 +272,15 @@ ArcadeDB> INSERT INTO MyVertexType SET name = 'John Doe'
 ----
 
 However, edges have to be created with <<sql-create-edge,CREATE EDGE>>.
+
+* Insert a record and return its Record ID and name, PostgreSQL style:
+
+[source,sql]
+----
+ArcadeDB> INSERT INTO Customer (name, age) VALUES ('Jay', 31) RETURNING @rid, name
+----
+
+This is what PostgreSQL clients rely on to read back generated keys: the PostgreSQL JDBC driver appends `RETURNING *` to a
+statement prepared with `Statement.RETURN_GENERATED_KEYS` (and `RETURNING "col"` for the columns named in
+`prepareStatement(sql, String[])`), so Hibernate `IDENTITY` ids, Spring's `KeyHolder` and jOOQ's generated keys work over the
+<<postgres-driver,PostgreSQL protocol>>. `returning` can still be used as a property name.

@@ -1,5 +1,5 @@
 [[redis-query-language]]
-=== Redis
+=== Redis Protocol
 
 ArcadeDB Server supports a subset of the https://redis.io[Redis] protocol.
 Please open an issue or a discussion on GitHub to support more commands.
@@ -86,6 +86,19 @@ is refused, never read as an amount. Amounts and stored values of `INCR`, `INCRB
 (`+5`, `05` and `-0` are refused with `value is not an integer or out of range`). `INCRBYFLOAT` replies and stores the result as
 decimal text, as Redis does (`0.1` plus `0.2` is `0.3`, an integral result is `3`, not `3.0`), so `INCR` works on an integral result.
 In the `redis` query language `GET` therefore returns a string for a key written by `INCRBYFLOAT`.
+
+In the `redis` query language the hash commands take the count of the form they are written in: `HGET` and `HEXISTS` take
+exactly one RID (`HGET #1:0`) or an index and one key (`HGET Account[id] 1`), `HMGET` and `HDEL` one or more RIDs, or an
+index and one or more keys. `HGET Account[id] 1 2` is refused (use `HMGET`) _(since v26.12.1: a surplus argument was
+ignored)_.
+
+`HELLO [protover [AUTH username password] [SETNAME clientname]]` reads its words as Redis does: a `protover` that is not an
+integer answers `ERR Protocol version is not an integer or out of range`, an integer other than 2 or 3 `NOPROTO unsupported
+protocol version`, and any word after it that is not a complete `AUTH` or `SETNAME` option answers
+`ERR Syntax error in HELLO option '<word>'`. Nothing is authenticated by a malformed `HELLO`. The client name is accepted
+and checked as Redis checks it (no spaces or special characters) but not used. A command the server does not know answers
+`ERR unknown command '<name>'`. _(Since v26.12.1: an unknown option or a word that was no version was ignored, an
+out-of-range version answered the text of a Java exception, and an unknown command answered `-Command not found`.)_
 
 **Available transient commands (in alphabetic order)**:
 
@@ -230,6 +243,10 @@ NOTE: While the index a lookup uses is being created, rebuilt or dropped, `HGET`
 answer from a partial index: after a short retry they reply `-TRYAGAIN`, so a `(nil)` always means the key is not there.
 Retry the command once the index change is over _(since v26.10.2)_.
 
+NOTE: `HGET`, `HMGET`, `HEXISTS` and `HDEL` by index key ask the read permission of the type the index belongs to, and of
+its subtypes, before the index is read, as a scan of the type does. A user who may not read the type is refused for any
+key _(since v26.12.1)_.
+
 To delete the document inserted above by `email`, you can use the https://redis.io/commands/hdel[HDEL] Redis command:
 
 [source,redis]
@@ -288,6 +305,7 @@ with `TRYAGAIN` when the server is busy. The commands that read or write records
 _(Since v26.11.1)_ A malformed message gets one `-ERR Protocol error` reply and one WARNING in the log, and the connection is closed. Before, a client that had not authenticated could make the server log one or two SEVERE records per junk byte.
 
 * A command that does not start with a RESP type marker is read as an inline command, as Redis reads it, so `PING` typed in `nc` or `telnet`, or sent by a health probe, is answered. Quotes and the escapes `\n`, `\r`, `\t`, `\b`, `\a` and `\xHH` are honored, the line is capped at 64 KB, and the argument count at `arcadedb.redis.maxMultiBulkLength`. A blank line gets no reply, and an HTTP request sent to the Redis port is refused at its first line.
+* _(Since v26.12.1)_ A connection that has not authenticated yet is held to the bounds Redis applies to it: a command of at most 10 words, none longer than 16 KB, or the configured `arcadedb.redis.maxMultiBulkLength` and `arcadedb.redis.maxBulkLength` when those are lower. A longer one is refused with `-ERR Protocol error: invalid multibulk length` or `invalid bulk length`, the reply ending `(maximum allowed is <limit> before authentication)`, and the connection is closed. `AUTH` and `HELLO` fit within the bounds, and an authenticated connection keeps the configured limits.
 * A top-level simple string, integer or bulk string (`+`, `:` or `$`) is refused with `-ERR Protocol error` and the connection is closed. This is stricter than Redis, which reads it as an inline command.
 * An array whose first element is not a string (`+*1\r\n:1\r\n+`) is answered with `-ERR Protocol error: expected '$', got ':'` (`+'*'+` for a nested array, `the command name is a null bulk string` for `$-1`), and the connection stays open. Redis sends the same error and then closes the connection.
 
@@ -298,14 +316,22 @@ Since v26.11.1 the replies to pipelined commands are sent together, when the cli
 of one network write per reply. A client that pipelines (most Redis clients can) gets several times the throughput of
 one that waits for each reply.
 
+[[redis-memory-limits]]
+===== Memory limits
+
+Since v26.12.1 the reply of `HMGET`, which has one entry for every key of the command, counts against the heap the buffers of the SQL and openCypher queries share: `arcadedb.queryMaxHeapRAM` (see <<settings-sql,Settings>>). Each entry is accounted as it is read, so a reply that does not fit is refused before it is built, and the heap it took is given back once it is sent.
+
+* On the Redis protocol the refusal is `-TRYAGAIN` while other queries hold the budget, so the same command can be sent again once they are done, and `-ERR` when the reply alone is larger than the whole budget.
+* In the `redis` query language the refusal is the same as for the other query languages: HTTP `503` while other queries hold the budget. The answers of the commands of a batch are accounted together, and held until the result set is closed.
+* A key keeps its place in the reply, as a null entry when there is no record, and a command that fails answers with its error alone, never with a partial reply.
+
 [[redis-ha-leader-refusal]]
 ===== Writes refused by an HA replica
 
 Since v26.10.2 a write that an HA replica refuses and that names the leader is answered with a `READONLY` error, the
 reply Redis itself gives to a write sent to a replica, and the text ends with `The leader is server '<address>'`. A
 Sentinel-aware client reconnects to the leader on it. During an election, when no leader is known yet, the refusal names
-nobody and keeps the retryable `TRYAGAIN`. In 26.10.1 and earlier every such refusal was a `TRYAGAIN` without the
-address, so the client retried the same replica. See <<ha-leader-refusal>>.
+nobody and keeps the retryable `TRYAGAIN`. See <<ha-leader-refusal>>.
 
 [[redis-held-database]]
 ===== A database that is not available
@@ -449,10 +475,6 @@ Response (array of results from each command in the transaction):
 {"result": [{"value": ["OK", "OK", 1]}]}
 ----
 
-_(Since v26.10.1: if the transaction hit an internal conflict and had to retry automatically, the reply could contain
-extra or duplicated entries instead of exactly one result per queued command. `HSET` and `HDEL` could be affected the
-same way on their own automatic retries. This is now fixed.)_
-
 *RAM commands inside a transaction.* The RAM commands are not stored in the database, so a transaction treats them
 in two different ways, depending on whether the caller acts on their reply:
 
@@ -466,9 +488,6 @@ in two different ways, depending on whether the caller acts on their reply:
   command a second time. If the block ultimately fails, the increment is not given back, just as a database sequence
   is not: the next caller gets the next value, leaving a gap. On a key the same transaction already `SET`, these
   commands work on the transaction's own value and follow the transaction like the `SET`.
-
-_(Since v26.10.1. Before, an automatic retry applied these commands once per attempt, so one `EXEC` could advance a
-counter twice, and a `SET` in a block that failed was still applied.)_
 
 The `DISCARD` command can be used to abort a transaction:
 
@@ -501,14 +520,6 @@ curl -X POST "http://localhost:2480/api/v1/command/MyDatabase" \
 
 The whole batch is checked before any command runs. `EXEC` or `DISCARD` without `MULTI`, a nested `MULTI` and a
 `MULTI` never closed by `EXEC` or `DISCARD` are refused with an error, and none of the batch's commands is executed.
-
-[NOTE]
-====
-Since v26.10.1. Before, the batch stopped at its first `EXEC` or `DISCARD` and every line after it was silently
-ignored, commands before `MULTI` were executed inside the transaction, and an `EXEC` without `MULTI` committed the
-commands before it. Batches that relied on any of these behaviors now either run their remaining lines or are
-refused.
-====
 
 ===== Programmatic Access
 

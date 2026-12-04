@@ -32,7 +32,7 @@
 | Parameter     | Type     | Values
 | language      | Required | `sql`, `sqlscript`, `graphql`, `cypher`, `gremlin`, `mongo`, and others
 | command       | Required | encoded command string
-| awaitResponse | Optional | set synchronous (`true`, default) or asynchronous (`false`) command
+| awaitResponse | Optional | set synchronous (`true`, default) or asynchronous (`false`) command. `/api/v1/query` refuses `false` _(since v26.12.1)_
 | limit         | Optional | maximum number of results
 | params        | Optional | map of parameters
 | serializer    | Optional | `graph`, `record`, `studio`
@@ -57,7 +57,8 @@ This is for example the case in the data argument (`-d`) of POST requests.
 ==== Token-Based Authentication
 
 In addition to HTTP Basic Authentication, ArcadeDB supports token-based authentication.
-Wrong Basic credentials, an unknown user and a user locked out after too many failed attempts are answered `401` "Authentication failed", the same status the bearer-token and API-token paths use. So are a malformed Basic header and an unsupported `Authorization` scheme. `403` is the answer for an authenticated user who lacks permission. No `WWW-Authenticate` header is sent, so browsers do not open their native login dialog over Studio's login form. _(Since v26.11.1: before, these cases answered `403` "Security error".)_
+Wrong Basic credentials, an unknown user and a user locked out after too many failed attempts are answered `401` "Authentication failed", the same status the bearer-token and API-token paths use. So are a malformed Basic header and an unsupported `Authorization` scheme. `403` is the answer for an authenticated user who lacks permission. These answers carry no `WWW-Authenticate` header, so browsers do not open their native login dialog over Studio's login form. _(Since v26.11.1: before, these cases answered `403` "Security error".)_
+A request with no `Authorization` header at all is also answered `401` "Authentication failed" _(since v26.12.1: before, its error message was empty)_. That one answer carries a `WWW-Authenticate: Basic` challenge: it lets a browser tab sign in to the Swagger UI page (`/api/v1/docs`) through its native login dialog, and lets clients that authenticate by answering a challenge (such as the JDK `Authenticator` or `curl --anyauth`) send their credentials.
 
 This allows you to login once with credentials and receive a token that can be used for subsequent requests, avoiding the need to send username and password with every request.
 
@@ -99,7 +100,7 @@ See <<settings-sql,`server.httpAuthSessionExpireTimeout`>> to configure this tim
 
 [IMPORTANT]
 ====
-Since version 26.9.1, deleting a user or changing its password immediately invalidates every token already
+Deleting a user or changing its password immediately invalidates every token already
 issued to that user, on every server of a cluster. Previously such a token kept working until it expired on
 its own. This applies however the change is made: the `/api/v1/server/users` endpoints, the `create user` /
 `drop user` server commands, the Cypher `CREATE USER` / `ALTER USER ... SET PASSWORD` / `DROP USER`
@@ -110,7 +111,7 @@ statements, or an edit to `server-users.jsonl`.
 
 [IMPORTANT]
 ====
-Since version 26.10.1 a token issued by one server of a cluster is honoured by every other server, so a load
+A token issued by one server of a cluster is honoured over HTTP by every other server, so a load
 balancer in front of the cluster needs no sticky sessions. The token names the server that issued it,
 `AU-<server name>-<uuid>`, where the server name is the value of `arcadedb.server.name` (any character outside
 letters, digits, `.`, `+_+` and `-` is replaced with `+_+`). A server that receives a token it has never seen asks
@@ -122,20 +123,27 @@ the copies on every other server. If the issuer no longer holds the session (it 
 restarted) the copies are dropped at their next confirmation; if the issuer cannot be reached, a copy is served
 for at most one idle timeout and then dropped.
 
+The <<grpc-api,gRPC API>> accepts the same session tokens, sent as `authorization: Bearer <token>` call metadata,
+and the confirmation, logout and expiry rules above apply to gRPC calls too. Over gRPC, however, a server accepts only
+the tokens it issued and those it already holds a copy of (a copy is made when an HTTP request brings the token to
+that server): it does not ask the issuer about any other token, and answers `UNAUTHENTICATED`. A gRPC client that
+connects through a load balancer should therefore authenticate with user name and password, or send its calls to the
+server that issued its token.
+
 Every server must be able to map the name in the token to a member of the cluster. This is the same rule a
 server uses to find itself in `arcadedb.ha.serverList`: a `name@host:port` entry, a host equal to the server
 name, or a `-N` / `_N` suffix giving the position in the list (the Kubernetes Helm chart satisfies it as-is).
 A token whose name matches no member is refused without asking anyone. Tokens in the previous `AU-<uuid>` form
 are still accepted, but only by the server that issued them.
 
-API tokens (`at-` prefix) work the same way on every server: since 26.10.1 they are replicated to the whole cluster, like users and groups (see <<ha-security-documents,Cluster security documents>>).
+API tokens (`at-` prefix) work the same way on every server: they are replicated to the whole cluster, like users and groups (see <<ha-security-documents,Cluster security documents>>).
 ====
 
 *Number of concurrent tokens:*
 
 [IMPORTANT]
 ====
-Since version 26.9.1 the server bounds how many authentication tokens it keeps.
+The server bounds how many authentication tokens it keeps.
 A single user may hold up to <<settings-sql,`server.httpAuthSessionMaxPerUser`>> tokens (default `100`);
 past that, its own oldest token is invalidated to make room for the new one, and no other user is ever
 affected. Across all users the server keeps up to <<settings-sql,`server.httpAuthSessionMax`>> tokens
@@ -161,9 +169,18 @@ that degraded this way says so: the response carries an `arcadedb-session-expire
 not be resolved, so a client can tell it apart from a read that ran inside its transaction. This applies to
 `GET /query`, `/begin`, `/commit`, `/rollback` and the time-series and Prometheus read endpoints.
 
+A session belongs to the database it was begun on. A request that carries its id but names another database is
+refused with `404` ("Remote transaction '<id>' was not begun on database '<name>' and cannot run in it") on every
+route, the reads, `/commit` and `/rollback` included, and it leaves the session exactly as it was: the transaction
+keeps its work and can still be committed on its own database. _(Since v26.12.1: before, the request answered `500`
+`InvalidDatabaseInstanceException` and rolled the session's transaction back, so the work written before was lost.)_
+A session whose own database was closed (`close database`, a drop, a copy replaced under it) can never commit. The
+first request that finds it ends the session and is answered as one naming an id that no longer resolves, as above:
+`404` for a write and for `/commit`, `204` for `/rollback`, and a read runs outside any transaction.
+
 The time-series and observability endpoints accept a session id so they run under that session's user and keep it
 from expiring while you use it, but they do *not* take part in its transaction: samples are durable as soon as they
-are written, and the reads only read. Since 26.10.1 an error on one of them therefore leaves your open transaction
+are written, and the reads only read. An error on one of them therefore leaves your open transaction
 exactly as it was. Before, it rolled the transaction back while leaving the session alive, so a later `/commit`
 reported success and the work was silently gone. The endpoints this covers:
 
@@ -181,7 +198,7 @@ as it was: a `413` for an answer over `arcadedb.server.maxResultRows`, or a `400
 ran (for example `Accept: application/x-ndjson` on a statement that cannot be streamed). `POST /api/v1/command`
 also leaves the transaction alone for a `400` of this kind, which includes a malformed request body: a missing
 `command`, a field of the wrong type (such as a numeric `language`), a `limit` that is not an integer, or a
-`$bytes`/`$int8` parameter marker that cannot be decoded. An error raised by the statement itself on
+<<vector-http-typed-markers,typed parameter marker>> that cannot be decoded. An error raised by the statement itself on
 `/api/v1/command` still rolls the transaction back, as described under <<http-commit,Commit a transaction>>.
 
 ==== Transaction Scripts
@@ -247,9 +264,16 @@ Once subscribed, you will get JSON messages for any matching changes with the fo
 |record| The full record that generated the change event.
 |===
 
-A subscription is not permanent. Starting from v26.9.1, the server re-checks on every event that the connected
+_(Since v26.12.1.)_ When the server cannot prepare the message of a change, it skips that change and writes an error to the server log.
+The subscription stays open and the changes after it are delivered.
+
+A subscription is not permanent. The server re-checks on every event that the connected
 user is still allowed to read the database: if that access is revoked, or the user is deleted, the subscription is
 dropped and the connection closed instead of continuing to stream.
+
+_(Since v26.12.1.)_ The change events follow the `readRecord` permission of the user's <<groups,group>> for each type, as every other way of reading the same records does.
+A change of a type the user may not read is not sent, whether the subscription covers every type of the database or names that type, and the subscription stays open for the changes of the types the user may read.
+The permission is checked on every change, so a permission changed while the subscription is open applies from the next change on.
 
 A subscription is to the database NAME. Starting from v26.11.1, it follows the database the server serves under that name: after
 `close database` and `open database`, a restore, an HA snapshot install, or a drop followed by a create of the same name, the
@@ -269,7 +293,7 @@ log for the details" instead of the engine's message, which is written to the se
 [[websocket-insert-session]]
 ==== Streaming Inserts over WebSocket
 
-Starting from v26.10.1, the same `ws://SERVER:PORT/ws` connection can run a duplex insert session: the client sends
+The same `ws://SERVER:PORT/ws` connection can run a duplex insert session: the client sends
 records in chunks and gets one acknowledgement per chunk while it is still sending the next, and it decides when
 the session commits. This is the WebSocket counterpart of the gRPC `InsertBidirectional` RPC. Each frame is a JSON
 object whose `action` is one of:
@@ -295,6 +319,18 @@ The `options` object of `start` accepts:
 |validateOnly| `true` to parse and count every record without writing anything.
 |===
 
+A property whose name starts with `@` is stored like any other (`@special`), on an insert and on an `update` alike. Only the names that stand for
+the record's own metadata (`@rid`, `@type`, `@cat`, `@in`, `@out`, `@props`, `@this`) are never stored as properties, and `@class`, `@from` and
+`@to` keep the meaning given above _(since v26.12.1)_.
+
+The key columns of `update` and `ignore`, and of `error` when `keyColumns` is given, are compared as the columns store them. A `DATETIME` key
+keeps milliseconds, `DATETIME_SECOND` seconds and `DATETIME_MICROS` microseconds, so a key sent with a finer timestamp (for example
+`Instant.now()`), or as a number of epoch milliseconds, matches the record stored by an earlier send and is updated or ignored instead of being
+inserted again, or reported as a `CONFLICT` under a UNIQUE index _(since v26.12.1)_. A key sent for a column the type does not declare is compared as sent.
+
+NOTE: Before v26.12.1 the `/ws` insert session dropped a property named `@special` on insert and left it unchanged on an `update`, and a replayed
+load whose `DATETIME` keys were finer than their column inserted every such record again.
+
 The `batchAck` frame carries `chunkSeq`, the counters `received`, `inserted`, `updated`, `ignored`, `failed`, and an
 `errors` array with `rowIndex`, `code`, `message` and `exception` for each record that could not be applied; the rest
 of the chunk still goes in. An entry with `rowIndex` `-1` reports a failure of the chunk's transaction rather than of one
@@ -308,13 +344,16 @@ The `code` of an `errors` entry is one of:
 |===
 |Code|Meaning
 |CONFLICT| The record's key is already taken (`conflictMode` `error` or `abort`), or the commit of the chunk found a duplicated key.
-|NOT_LEADER| _(Since v26.10.2.)_ The node is a follower of a replicated cluster and refused the write. The entry carries a `leaderAddress` field with the address of the leader to send the load to. In v26.10.1 and earlier this case was reported as `DB_ERROR`, without the address.
+|NOT_LEADER| _(Since v26.10.2.)_ The node is a follower of a replicated cluster and refused the write. The entry carries a `leaderAddress` field with the address of the leader to send the load to.
 |DB_ERROR| Any other failure.
 |===
 
 `leaderAddress` is a field of its own, outside `message`, so production mode does not hide it. A `per_stream` session
 whose `commit` frame is refused by a follower is answered with an `error` frame whose `error` is "Not the leader" and
 which carries `leaderAddress` too (since v26.10.2).
+Since v26.12.1 a `start` or `commit` frame refused for a reason that clears by itself (on an HA server, a database being
+replaced from the leader's snapshot or quarantined) is answered with `"error": "Retry later"` and the reason in `detail`,
+and a load that committed cluster-wide but failed to apply locally with an `error` that ends in "do not retry".
 
 *Terminating a chunk.* _(Since v26.10.2.)_ While a chunk runs it is listed by the <<http-running-queries,`list queries`>>
 server command, in every transaction mode, and `terminate query` stops it. The termination undoes what the session's
@@ -389,6 +428,11 @@ with a `405` whose `Allow` header names the methods it does answer, for example 
 v26.11.1: before, only `/api/v1/ready` and `/api/v1/health` answered `HEAD`, and a `405` from a core route carried no `Allow` header,
 issue #10531.)_
 
+A request to a path the server does not serve, such as `/api/v1/nosuchroute`, is answered `404` with
+`"error": "The requested resource does not exist"`, a `requestId` field and the `X-Request-Id` and `X-ArcadeDB-Replay-Protection`
+headers every other answer carries. The message never repeats the path that was asked for. _(Since v26.12.1: before, such a request
+was answered `404` with an empty body and none of these headers, issue #12410.)_
+
 [[http-request-replay]]
 ==== Retrying Requests Safely (`X-Request-Id`)
 
@@ -417,7 +461,6 @@ repeated id from that cache. The remote Java driver (`RemoteDatabase`, `RemoteSe
 `command` call, outside a transaction, and once it has seen that header it sends the same call again, with the same id,
 to the same server when the response was lost, instead of failing with "the server may already have applied it".
 The retry names the server process in `X-ArcadeDB-Replay-Instance`: a server that restarted, or that no longer holds the answer (too large to keep, expired or evicted), answers `412` and does not run the request again.
-_(Since v26.10.1.)_
 
 Use a new id for every distinct request. The OpenAPI document declares the header and the `409` on every `POST`
 operation that honours them.
@@ -568,7 +611,7 @@ because the setting was given an explicit value - in the server configuration fi
 or at runtime with `set server setting`.
 Secrets are masked: settings that are secrets in their entirety (the HA cluster token, any key containing
 `password`) report `+*****+`, and `arcadedb.server.defaultDatabases`, whose value merely *embeds* credentials, keeps
-its database names, user names and groups while each password is replaced _(since v26.10.1)_.
+its database names, user names and groups while each password is replaced.
 
 Responses:
 
@@ -605,7 +648,7 @@ The following commands are available:
 * `open database <dbname>` opens database with name `dbname`
 * `close database <dbname>` closes database with name `dbname`. Refused while a backup, restore, import, export or another close of the same database is running, so it cannot pull the database out from under one; retry once that operation finishes
 * `create user { "name": "<username>", "password": "<password>", "databases": { "<dbname>": "admin", "<dbname>": "admin" } }` creates user credentials `username` and `password` and admin access to databases `dbname`.
-* `drop user <username>` deletes user `username`
+* `drop user <username>` deletes user `username`. The `root` user cannot be dropped
 * `get server events [<filename>]` returns a list of server events, optionally a filename of the form `server-event-log-yyyymmdd-HHMMSS.INDEX.jsonl` (where `INDEX` is a integer, i.e. `0`) can be given to retrieve older event logs
 * `shutdown [<serverName>]` kills a server gracefully: this one when no name is given, otherwise the named peer of the HA cluster. See <<http-shutdown,Shutdown server>>.
 * `set server setting <key> <value>` sets the server setting with `key` to `value`, see the <<setting-table,list of server-level settings>>
@@ -628,14 +671,14 @@ NOTE: Only *root* users can run these command, except the `list databases` comma
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
-* https://httpstatuses.io/400[`400`] invalid command
+* https://httpstatuses.io/400[`400`] invalid command, or a database name the server refuses: an empty name, one that holds `/`, `\`, `*` or `..`, or (for `create database`) one longer than the file system accepts for a directory name, 255 bytes on most _(Since v26.12.1: a name with `*` or a name too long answered `500` before)_. A name with `?` is refused too by `create database`, `import database`, `restore database` and `restore backup ... as`, because no request can address such a database _(since v26.12.1)_
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/404[`404`] the command names a database this server does not have
 * https://httpstatuses.io/503[`503`] the database is there and cannot serve the command now: closed by `close database`, being restored, being dropped, or being recovered by HA (see <<http-unavailable-database,a database that is not available>>)
 * https://httpstatuses.io/409[`409`] the name is taken: `create database` on an existing database (`"error": "Database already exists"`) or `create user` on an existing user (`"error": "User already exists"`) _(Since v26.10.2)_
 * https://httpstatuses.io/400[`500`] invalid JSON request body
 
-NOTE: Since 26.10.1, a command naming a database that does not exist - `open database nosuchdb`, for example -
+NOTE: A command naming a database that does not exist - `open database nosuchdb`, for example -
 answers `404` instead of `500`. Naming a database the server has not got is a mistake in the request, not a
 server fault. Adjust any monitoring that alerts on `5xx` from this endpoint. Since 26.11.1 a database that is there and
 held - closed, being restored or dropped - answers `503`, not `404` (see <<http-unavailable-database,a database that is not
@@ -672,7 +715,9 @@ reporting a server fault: SQLSTATE `3D000` for Postgres, status `NOT_FOUND` for 
 for BOLT, error `26 NamespaceNotFound` for MongoDB, `ERR Database '<name>' not found` for Redis, `404` for HTTP (an engine error
 category of its own, `DATABASE_NOT_FOUND`, since v26.11.1, issue #10795). A connection that keeps naming a database across a
 `close database` + `open database`, a `drop database` + `create database` or an `overwrite` restore is served by the new database
-as soon as it is there (issue #10794).
+as soon as it is there (issue #10794). The error message names the database and never its directory on the server, on every
+protocol. _(Since v26.12.1, issue #12830: before, gRPC and BOLT answered `Database '/path/to/databases/nosuchdb' does not exist`,
+with the absolute directory.)_
 
 [[http-unavailable-database]]
 _Since v26.11.1_, HTTP tells the two apart as every other protocol does (issue #10872): a name that is no database answers `404`
@@ -744,8 +789,8 @@ Return:
 ----
 
 If a database with that name already exists, the command fails with `409` and `"error": "Database already exists"`;
-the label stays readable in production mode, where `detail` is concealed. _(Since v26.10.2)_ In 26.10.1 and earlier it
-answered `400`. Restoring a backup into a name that is taken (`restore database`, or `restore backup` without overwrite) still answers `400`.
+the label stays readable in production mode, where `detail` is concealed. _(Since v26.10.2)_
+Restoring a backup into a name that is taken (`restore database`, or `restore backup` without overwrite) still answers `400`.
 
 ====== Drop database
 
@@ -763,6 +808,11 @@ Return:
 ----
 {"result": "ok"}
 ----
+
+_(Since v26.12.1)_ If the files of the database cannot all be deleted, the command fails with the error "Database '<path>' was closed
+but its files could not be deleted: ..." and the database stays registered: once the cause is fixed (permissions, a file held open,
+the volume) it is served again from its files and the command can be repeated. Previously the command answered `ok` while the
+files were still on disk.
 
 ====== Open database
 
@@ -845,9 +895,10 @@ Return:
 ----
 
 If a user with that name already exists, the command fails with `409` and `"error": "User already exists"`, on a single
-server and on a cluster alike; `POST /api/v1/server/users` answers the same. _(Since v26.10.2)_ In 26.10.1 and earlier it
-answered `403` with `"error": "Security error"`, the status a non-root caller gets, so the two could only be told apart
-by the message text.
+server and on a cluster alike; `POST /api/v1/server/users` answers the same. _(Since v26.10.2)_
+
+A user name with leading or trailing whitespace, two whitespace characters in a row or a control character is refused with
+`400` and an error that says why, by this command and by `POST /api/v1/server/users` alike. _(Since v26.12.1)_
 
 ====== Drop user
 
@@ -865,6 +916,10 @@ Return:
 ----
 {"result": "ok"}
 ----
+
+The `root` user cannot be dropped: the command fails with `400` and `"error": "Cannot delete the root user"`, as
+`DELETE /api/v1/server/users?name=root` does. Dropping it would leave the server with no administrator.
+_(Since v26.12.1)_
 
 [[http-shutdown]]
 ====== Shutdown server
@@ -972,7 +1027,7 @@ Return:
 {"result": "ok"}
 ----
 
-NOTE: This adds the given server to *this* server's cluster; it does not make this server join another cluster. _(Since v26.10.1)_ An address that resolves to this server itself is refused with `400` instead of being silently accepted as a no-op.
+NOTE: This adds the given server to *this* server's cluster; it does not make this server join another cluster. An address that resolves to this server itself is refused with `400` instead of being silently accepted as a no-op.
 
 ====== Disconnect cluster
 
@@ -990,6 +1045,8 @@ Return:
 ----
 {"result": "ok"}
 ----
+
+NOTE: _(Since v26.12.1.)_ On a server that runs without High Availability, `connect cluster` and `disconnect cluster` answer `400` ("Operation not available on this server", `exception` `OperationNotAvailableException`) instead of `500`. Retrying does not help: enable HA on the server first.
 
 ====== Align database
 
@@ -1176,12 +1233,12 @@ the client's tag. `terminate query <replica id>` sent to the replica stops the w
 command sent to the leader finds the statement by the replica's id. See <<ha-running-queries,Running statements on a
 cluster>>.
 
-*Credentials.* The listed text masks the value after `IDENTIFIED BY`, `PASSWORD` (`PASSWD`, `PWD`), `TOKEN`, `SECRET`, `API_KEY` and `AUTHORIZATION` (also after a `Bearer` or `Basic` scheme) with `***` (best effort).
+*Credentials.* The listed text masks the value after `IDENTIFIED BY`, `PASSWORD` (`PASSWD`, `PWD`), `TOKEN`, `SECRET`, `API_KEY` and `AUTHORIZATION` (also after a `Bearer` or `Basic` scheme) with `***` (best effort). The <<logging-statements,server log>> follows the same rule and describes what it covers.
 
 [[http-cluster-auth-session]]
 ===== Cluster authentication session lookup (POST, internal)
 
-_(Since v26.10.1)_ `POST /api/v1/cluster/auth-session` is a cluster-internal route that lets servers share authentication tokens (see _Tokens in a cluster_ under <<token-authentication,Token-Based Authentication>>). It is not meant for clients and is listed here only so it is not mistaken for a public API. The request must arrive through the cluster-token channel (`X-ArcadeDB-Cluster-Token` header) on behalf of the root user: a request without that header is refused with `403`, even with root credentials, and an invalid cluster token gets `401`.
+`POST /api/v1/cluster/auth-session` is a cluster-internal route that lets servers share authentication tokens (see _Tokens in a cluster_ under <<token-authentication,Token-Based Authentication>>). It is not meant for clients and is listed here only so it is not mistaken for a public API. The request must arrive through the cluster-token channel (`X-ArcadeDB-Cluster-Token` header) on behalf of the root user: a request without that header is refused with `403`, even with root credentials, and an invalid cluster token gets `401`.
 
 The body is `{"token": "<AU-... token>", "action": "validate" | "revoke"}` (`action` defaults to `validate`). `validate` answers `200` with `{"user": ..., "createdAt": ...}` when this server issued the session, and `404` otherwise (including for a copy held on behalf of another server); `revoke` drops the session and answers `204`. A missing token or an unknown action answers `400`.
 
@@ -1227,7 +1284,7 @@ URL Syntax: `/api/v1/exists/{database}`
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
-* https://httpstatuses.io/400[`400`] no database passed
+* https://httpstatuses.io/400[`400`] no database passed: the name is empty or blank (`"error": "Database parameter is null"`, as `GET /api/v1/progress/{database}` answers). _(Since v26.12.1: before, `GET /api/v1/exists/` answered `200` `{"result": false}`.)_
 
 Example:
 
@@ -1311,7 +1368,7 @@ Responses:
 * https://httpstatuses.io/200[`200`] OK - returns token and username
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/503[`503`] the server holds the maximum number of concurrent authentication
-sessions and none could be reclaimed - see <<settings-sql,`server.httpAuthSessionMax`>> _(since v26.9.1)_
+sessions and none could be reclaimed - see <<settings-sql,`server.httpAuthSessionMax`>>
 
 Example:
 
@@ -1423,7 +1480,7 @@ Responses:
 * https://httpstatuses.io/403[`403`] forbidden (non-root user)
 * https://httpstatuses.io/409[`409`] a token with that name already exists. _(Since v26.10.2)_ the body also names the exception in `exception`, like the other error bodies
 * https://httpstatuses.io/412[`412`] the request did not arrive over a protected transport and
-  `arcadedb.server.apiTokenRequireSecureTransport` is on _(since v26.10.1)_
+  `arcadedb.server.apiTokenRequireSecureTransport` is on
 
 [source,shell]
 ----
@@ -1432,12 +1489,12 @@ $ curl -X POST https://localhost:2490/api/v1/server/api-tokens \
        -d '{"name":"etl-job","database":"mydb"}'
 ----
 
-*Transport check (since v26.10.1).* The token authenticates whoever holds it, so the server checks how the mint reached
+*Transport check.* The token authenticates whoever holds it, so the server checks how the mint reached
 it. The transport counts as protected when the request came over HTTPS, from a loopback address, or from a reverse proxy
 listed in `arcadedb.server.apiTokenTrustedProxies` that reports `https` for every hop through `X-Forwarded-Proto` or the
 RFC 7239 `Forwarded` header. What happens otherwise depends on `arcadedb.server.apiTokenRequireSecureTransport`:
 
-* `false` (the default in 26.10.1): the token is minted and the server logs `Minting an API token over an unprotected
+* `false` (the default): the token is minted and the server logs `Minting an API token over an unprotected
   transport (scheme=..., peer=...)` at WARNING.
 * `true`: the mint is refused with `412` and a body explaining the three ways out: connect over TLS, list the proxy, or
   turn the check off.
@@ -1502,36 +1559,53 @@ are send in the body.
 
 NOTE: Even though a `POST` method is used, the query in `command` has to be idempotent.
 
+_(Since v26.12.1.)_ `/api/v1/query` does not accept `"awaitResponse": false`, whatever the statement: the request is refused with `400` before anything runs, because nobody would receive the rows of an asynchronous query. Before, such a request answered `202` and ran the statement even when it was a write or a schema change (issue #14680). For a fire-and-forget statement send it to <<http-executecommand,`/api/v1/command`>>.
+
+_(Since v26.12.1.)_ A language that has no read-only mode, such as `js` or `java`, is refused by `/api/v1/query` with `400` (the query is not idempotent, `Use command instead`); it answered `500` before (issue #12904). Send it to <<http-executecommand,`/api/v1/command`>>.
+
 _(Since v26.10.2.)_ A SQL statement is classified by everything it runs, not only by its outermost statement. A write
 nested in a `LET`, a projection, a `FROM` subquery, a `CASE`, a `RETURN` or a script block (`IF`, `FOREACH`, `WHILE`)
 makes the whole statement a write, so `/api/v1/query` refuses it with `400` (the query is not idempotent) and writes
 nothing, for example `SELECT FROM Account LET $x = (INSERT INTO Log SET a = 1)` or `SELECT FROM (INSERT INTO Log SET a = 1)`.
 Send such a statement to <<http-executecommand,`/api/v1/command`>>. A nested read, such as
-`SELECT $c FROM Account LET $c = (SELECT count(*) FROM Account)`, still runs. In v26.10.1 and earlier these nested
-writes ran through the query endpoint.
+`SELECT $c FROM Account LET $c = (SELECT count(*) FROM Account)`, still runs.
 
-NOTE: _(since v26.10.1)_ `POST /api/v1/query` runs without an implicit transaction, like `GET /api/v1/query`, so a full scan of a large type can use several threads and is as fast as with `GET`. Inside a session (`/begin`) a scan stays sequential to keep it consistent with the transaction. `POST /api/v1/command` still runs in a transaction.
+NOTE: `POST /api/v1/query` runs without an implicit transaction, like `GET /api/v1/query`, so a full scan of a large type can use several threads and is as fast as with `GET`. Inside a session (`/begin`) a scan stays sequential to keep it consistent with the transaction. `POST /api/v1/command` still runs in a transaction.
 
 `EXPLAIN` is answered the same way by the `GET` and the `POST` variants and by `/api/v1/command`: the plan arrives
 in the `explain` (indented text) and `explainPlan` (structured) members of the response envelope, and `result` is
 empty -- the plan is the answer, not a row. Requesting it with `Accept: application/x-ndjson` is refused with `400`
 ("EXPLAIN produces a plan, not a row stream"), because a stream of rows plus a stats trailer has nowhere to carry
-one. Before 26.10.1 the `GET` variant reached neither rule: it serialized the plan as an ordinary result row, and
-streamed it as an ndjson `record` line that no consumer of that encoding can read.
+one.
 
 To receive the rows one at a time as they are produced, instead of one JSON document at the end, send
 `Accept: application/x-ndjson`. See <<http-streaming-results,Stream query results (NDJSON)>>.
 
+[[http-answer-memory]]
+_(Since v26.12.1.)_ *Memory taken by an answer.* The buffered answer (`application/json`) of `GET /api/v1/query`, `POST /api/v1/query`
+and `POST /api/v1/command` is held in the server heap until it has been sent, and a client that reads slowly keeps it there for as long as it
+takes. That heap counts against the query memory budget that all the queries of the server share
+(<<setting-table,`arcadedb.queryMaxHeapRAM`>>, half of the JVM maximum heap by default): each row is charged as it is added to the answer,
+and the text of the answer is charged until the exchange completes. Any other response body of 256KB or more is charged while it is sent.
+
+* An answer that does not fit what the other running queries leave of the budget is refused with `503` and can be retried as it is
+(`QueryHeapBudgetExceededException`).
+* An answer that alone needs more than the whole budget fails with `HeapLimitExceededException`, which no retry can fix: ask for fewer rows
+or columns (`limit`, a `LIMIT` in the statement, a narrower `SELECT`), stream it with `Accept: application/x-ndjson`, or raise the setting when the heap allows.
+* A stream holds one row at a time and is charged for that row only, so the number of rows it carries does not matter.
+* Setting `arcadedb.queryMaxHeapRAM` to `0` or a negative value disables the budget, and with it this accounting.
+
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
-* https://httpstatuses.io/400[`400`] invalid language, invalid query
+* https://httpstatuses.io/400[`400`] invalid language, invalid query, `"awaitResponse": false` _(since v26.12.1)_
+* https://httpstatuses.io/400[`400`] _(since v26.12.1)_ the statement ran out of its time limit: its `TIMEOUT` clause, the `readTimeout` of the user's <<groups,group>> or `arcadedb.command.timeout`. `error` is `"Timeout"` and `exception` is `com.arcadedb.exception.TimeoutException`; the label is generic because the same exception also reports a lock or compaction wait that ran out. Not a server fault: the same request with a larger limit, or a narrower query, can succeed. Before v26.12.1 this answered `500`. It is not `408`, because a browser resends a `408` by itself, and not `504`, which says the outcome is unknown. A `COMMIT RETRY` block that committed part of its work before the deadline still answers `500`, and a timeout that comes with another classified failure (a conflict, a duplicated key, an unknown outcome) is not reported as a timeout: it keeps the answer it had
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/404[`404`] database does not exist (`Database not found`)
 * https://httpstatuses.io/503[`503`] the database is there and cannot serve the request now: closed, being restored, dropped or recovered (see <<http-unavailable-database,a database that is not available>>)
 * https://httpstatuses.io/500[`500`] cannot execute query
-* https://httpstatuses.io/503[`503`] the server is busy and the query can be retried as it is: the running queries hold the heap budget (`QueryHeapBudgetExceededException`, see <<setting-table,`queryMaxHeapRAM`>>), or the query admission gate did not start it, because it waited longer than `queryQueueTimeout` or found the queue full (`QueryAdmissionException`, see <<setting-table,`queryMaxConcurrent`>>)
-* https://httpstatuses.io/503[`503`] the database was closed while the request was running because it is being reinstalled from a snapshot on an HA replica (`DatabaseIsReopeningException`), or the server is shutting down: retry as it is
+* https://httpstatuses.io/503[`503`] the server is busy and the query can be retried as it is: the running queries hold the heap budget (`QueryHeapBudgetExceededException`, see <<setting-table,`queryMaxHeapRAM`>>), or the query admission gate did not start it, because it waited longer than `queryQueueTimeout` or found the queue full (`QueryAdmissionException`, see <<setting-table,`queryMaxConcurrent`>>). The answer carries `Retry-After: 1` _(since v26.12.1)_
+* https://httpstatuses.io/503[`503`] the database was closed while the request was running because it is being reinstalled from a snapshot on an HA replica (`DatabaseIsReopeningException`, with `Retry-After: 0` since v26.12.1), or the server is shutting down (no `Retry-After`): retry as it is
 * https://httpstatuses.io/503[`503`] the database was closed (`CLOSE DATABASE`, a restore) while the request was running and is still there (`DatabaseNotAvailableException`, `exceptionArgs` `CLOSED`) _(since v26.11.1, before it was `404`)_, or https://httpstatuses.io/404[`404`] it was dropped (`DatabaseIsClosedException`)
 
 Example:
@@ -1598,14 +1672,23 @@ The payload, as a JSON, accepts the following parameters:
 - `command` the command to execute in encoded format
 - `awaitResponse` (optional) a boolean which is by default "true", if set to "false" the command will be executed asynchronously and only acknowledgement of receiving the command is responded.
 The completion of the command is noted in the log, yet no results of the command can be returned.
-- `limit` (optional) is the maximum number of results to return
+- `limit` (optional) is the maximum number of results to return. _(Since v26.12.1)_ this cap, or
+<<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> when neither the request nor the statement sets one, is no
+longer added to the text of a SQL `SELECT` or `MATCH` as a `LIMIT`: the statement is planned and cached exactly as an
+embedded or Postgres client would send it, so a `SELECT DISTINCT` keeps its parallel plan and a `GROUP BY` its columnar
+plan over HTTP too. The engine still stops early where the cap allows it, for example by keeping only the first rows of
+an `ORDER BY` sort. A `LIMIT` written in the statement decides the rows returned, as before.
 - `params` (optional), is the map of parameters to pass to the query engine, where parameters are prefixed with a colon `:`, or a JSON array of <<http-positional-params,positional parameters>>. Parameter values may include the typed-marker objects described in <<vector-http-typed-markers,Typed parameter markers>> to send `byte[]` -- e.g. INT8-encoded vectors -- without a float32 round trip.
 - `retries` (optional), is the number of times the command (transaction) is retried. When omitted it follows the
 `arcadedb.txRetries` <<setting-database,database setting>> (3 by default), the same attempt count the embedded and
-the remote Java APIs take it from; up to v26.9.0 it was hard-coded to 1, so nothing was ever retried.
+the remote Java APIs take it from.
 Only a concurrent-modification conflict is retried (`NeedRetryException` and `DuplicatedKeyException`, the latter
 capped at a single retry), and always after a full rollback, so a retried attempt starts from committed state with
-nothing of the failed one surviving. Note the consequence for side effects *outside* the database: a SQL or
+nothing of the failed one surviving. A command or script that changed the schema with a SQL statement is not retried
+_(since v26.12.1)_, because a rollback does not undo the schema: the failure of its first attempt, such as the `409` of a
+duplicated key, is the answer, instead of `Type already exists` from a second run. `DEFINE FUNCTION`, `DELETE FUNCTION` and the
+openCypher `CREATE`/`DROP` `INDEX` and `CONSTRAINT` statements count as well _(since v26.12.1, issue #15233)_. A
+`CREATE ... IF NOT EXISTS` of what exists changes nothing and keeps its retry. Note the consequence for side effects *outside* the database: a SQL or
 JavaScript function that calls another system can now run more than once per request. Send `"retries": 1` to keep
 the previous single-attempt behavior for such a command.
 - `autoCommit` (optional) controls transaction behavior:
@@ -1623,21 +1706,49 @@ A read-only command can stream its rows as newline-delimited JSON with `Accept: 
 query. See <<http-streaming-results,Stream query results (NDJSON)>>.
 
 NOTE: Asynchronous commands (using `"awaitResponse": false`) are queued, and their processing is configurable via <<setting-database,`async*` database settings>>.
+The `202` means the command was accepted, not that it is committed: an async worker commits the writes it has received together, when
+`arcadedb.asyncTxBatchSize` operations have piled up or when it has had nothing to run for half a second. _(Since v26.12.1; before, a
+lone command stayed uncommitted, invisible to other requests and lost with a server that stopped without a clean close, until the batch
+filled or the database closed.)_
 
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
 * https://httpstatuses.io/200[`202`] Accepted
 * https://httpstatuses.io/400[`400`] invalid language, invalid command
+* https://httpstatuses.io/400[`400`] _(since v26.12.1)_ a SQL or openCypher function called with an argument it is not defined for: a value
+of the wrong kind (`toIntegerList(1)`, `geo.lineString(1)`, `point.distance(1, 2)`; `exception` is
+`com.arcadedb.exception.TypeMismatchException`), or a value of the right kind it does not accept (a timestamp text that does not parse
+in `ts.rate()`, an unknown unit in `duration()`, a percentile outside `[0, 1]`, a `null` where a value is required; `exception` is
+`com.arcadedb.exception.InvalidArgumentException`). Before v26.12.1 these answered `500`, some with a raw `NullPointerException`,
+`ClassCastException` or `DateTimeParseException`. Over Bolt they are `Neo.ClientError.Statement.TypeError` and
+`Neo.ClientError.Statement.ArgumentError`, over the Postgres protocol `42804` and `22023`
+* https://httpstatuses.io/400[`400`] _(since v26.12.1)_ an openCypher `LOAD CSV` of a URL that cannot be opened or read, such as a file that does
+not exist (`exception` is `com.arcadedb.exception.ExternalResourceException`). Before v26.12.1 this answered `500`. Over Bolt it is
+`Neo.ClientError.Statement.ExternalResourceFailed`
+* https://httpstatuses.io/400[`400`] _(since v26.12.1)_ the statement ran out of its time limit: its `TIMEOUT` clause, the `readTimeout` of the user's <<groups,group>> or `arcadedb.command.timeout`. `error` is `"Timeout"` and `exception` is `com.arcadedb.exception.TimeoutException`; the label is generic because the same exception also reports a lock or compaction wait that ran out. Not a server fault: the same request with a larger limit, or a narrower query, can succeed. Before v26.12.1 this answered `500`. It is not `408`, because a browser resends a `408` by itself, and not `504`, which says the outcome is unknown. A `COMMIT RETRY` block that committed part of its work before the deadline still answers `500`, and a timeout that comes with another classified failure (a conflict, a duplicated key, an unknown outcome) is not reported as a timeout: it keeps the answer it had
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/409[`409`] _(since v26.11.1)_ the command creates, or renames onto, a schema object name that is already taken: a type,
 property, index, constraint, bucket, trigger, view or function. `error` names the kind (for example `"Type already exists"`, kept in production mode),
 `exception` is `com.arcadedb.exception.AlreadyExistsException` and `exceptionArgs` the kind (`TYPE`, `PROPERTY`, `INDEX`, ...). Not retryable.
 Before v26.11.1 these answered `500` (`"Cannot execute command"` or `"Internal error"`), and a rename onto a taken type name `400`
-* https://httpstatuses.io/503[`503`] the server is busy and the command can be retried as it is: the running queries hold the heap budget (`QueryHeapBudgetExceededException`, see <<setting-table,`queryMaxHeapRAM`>>), or the query admission gate did not start it, because it waited longer than `queryQueueTimeout` or found the queue full (`QueryAdmissionException`, see <<setting-table,`queryMaxConcurrent`>>)
-* https://httpstatuses.io/503[`503`] the database was closed while the request was running because it is being reinstalled from a snapshot on an HA replica (`DatabaseIsReopeningException`), or the server is shutting down: retry as it is
+* https://httpstatuses.io/409[`409`] _(since v26.12.1)_ the command is refused for what the database holds now: `TRUNCATE TYPE`, `TRUNCATE BUCKET`
+or `DROP TYPE` of a vertex or edge type that still has records (without `UNSAFE`), `DROP PROPERTY` of a property an index uses (without `FORCE`),
+an openCypher `DELETE` of a node that still has relationships (use `DETACH DELETE`).
+`error` is `"Object in use"` and `exception` `com.arcadedb.exception.ObjectInUseException`; the detail says how to resolve it. Not retryable. Before
+v26.12.1 these answered `500`. In the same release a `LIMIT`/`SKIP` that is not a number, a `CREATE EDGE`/`CREATE VERTEX` on a type of the other
+kind, a `CREATE EDGE` endpoint that is not a vertex, a SQL `MATCH` `rid:` that is not a RID, a bare `ORDER BY @rid` on the rows of a SQL `MATCH`
+that returns columns, `REBUILD INDEX` of an index that does not exist, `ALTER PROPERTY` of a setting it cannot change (the type of a property included) and
+`IMPORT DATABASE` of a source that does not exist answer `400` instead of `500`. The same holds for the command `import database` of the `/api/v1/server` endpoint: a refusal the importer raises for the data it reads (a schema, validation or parsing error, a record that is not found or already exists) answers its own `400`, `404` or `409`, and a retryable one `503`, instead of `500`
+* https://httpstatuses.io/503[`503`] the command's transaction conflicted with a concurrent commit and the server's own retries did not get past it (`ConcurrentModificationException`), or another retryable refusal (`NeedRetryException`, a write refused by a leader that is stepping down included _(since v26.12.1)_, see <<ha-writes-during-leadership-transfer,Writes during a leadership transfer>>): retry as it is. The answer carries `Retry-After: 0` _(since v26.12.1)_: the conflict clears as soon as the competing commit has landed
+* https://httpstatuses.io/503[`503`] the server is busy and the command can be retried as it is: the running queries hold the heap budget (`QueryHeapBudgetExceededException`, see <<setting-table,`queryMaxHeapRAM`>>), or the query admission gate did not start it, because it waited longer than `queryQueueTimeout` or found the queue full (`QueryAdmissionException`, see <<setting-table,`queryMaxConcurrent`>>). The answer carries `Retry-After: 1` _(since v26.12.1)_
+* https://httpstatuses.io/503[`503`] the database was closed while the request was running because it is being reinstalled from a snapshot on an HA replica (`DatabaseIsReopeningException`, with `Retry-After: 0` since v26.12.1), or the server is shutting down (no `Retry-After`): retry as it is
 * https://httpstatuses.io/503[`503`] the database was closed (`CLOSE DATABASE`, a restore) while the request was running and is still there (`DatabaseNotAvailableException`, `exceptionArgs` `CLOSED`) _(since v26.11.1, before it was `404`)_, or https://httpstatuses.io/404[`404`] it was dropped (`DatabaseIsClosedException`)
+* https://httpstatuses.io/404[`404`] _(since v26.12.1)_ an openCypher statement reads, sets or links a node it deleted earlier in the same statement
+(`MATCH (n:A) DELETE n RETURN n.x`). `error` is `"Entity deleted"` and `exception` is `com.arcadedb.exception.DeletedEntityException`. Not retryable.
+Before v26.12.1 this answered `500`. Over Bolt it is `Neo.ClientError.Statement.EntityNotFound`
 * https://httpstatuses.io/404[`404`] the database does not exist (`Database not found`), or https://httpstatuses.io/503[`503`] it is there and cannot serve the command now: closed, being restored (a write while a restore holds an open database is refused this way), dropped or recovered (see <<http-unavailable-database,a database that is not available>>)
+* https://httpstatuses.io/504[`504`] _(since v26.12.1)_ in an HA cluster, the write was handed to the replication, or forwarded by a follower to a leader that died or did not answer, and its outcome is unknown: it may or may not have been applied. `error` is `"Transaction outcome unknown: the write may have been applied, check before retrying it"` (kept in production mode) and `exception` is `com.arcadedb.exception.TransactionOutcomeUnknownException` (`com.arcadedb.server.ha.raft.ReplicationDispatchedTimeoutException` on the node that handed the write to the replication). No `Retry-After`: check whether the write landed before sending it again, see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>. Before v26.12.1 these answered `500`
 
 Example of insertion of a new Client by using parameters:
 
@@ -1672,7 +1783,7 @@ $ curl -X POST http://localhost:2480/api/v1/command/mydb \
 [[http-streaming-results]]
 ===== Stream query results (NDJSON)
 
-_(Since v26.10.1.)_ `GET /api/v1/query`, `POST /api/v1/query` and `POST /api/v1/command` can stream the result as
+`GET /api/v1/query`, `POST /api/v1/query` and `POST /api/v1/command` can stream the result as
 newline-delimited JSON (NDJSON, also called JSON Lines) instead of building one JSON document. Send the request header
 `Accept: application/x-ndjson`; the response comes back with `Content-Type: application/x-ndjson` and
 `Transfer-Encoding: chunked`. The server holds one row in memory at a time, and the client can process each row as soon
@@ -1741,7 +1852,7 @@ extra row before it says so, so a result that has exactly `limit` rows ends with
 
 The row limits of the buffered response apply to a stream too:
 
-* With no `limit` in the request and no `LIMIT` in the statement, the stream stops at
+* With no `limit` in the request and no `LIMIT` in the statement (a SQL `LIMIT`, or the `LIMIT` of an openCypher `RETURN`), the stream stops at
 <<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> rows (20,000 by default) and ends with `"truncated": true`.
 To stream the whole result, send `"limit": -1` (`?limit=-1` on the `GET` variant).
 * Whatever the request asks for, one response carries at most
@@ -1856,7 +1967,9 @@ The gRPC service carries the same counters in the write-result summary of `Execu
 
 ==== Numbers and arrays in `params`
 
-Parameters keep the numbers as written: an integer beyond the `long` range, or a decimal with more than 17 significant digits, is read as a `DECIMAL` (`BigDecimal`) instead of being wrapped or rounded to a double. A number token with more than 1000 characters or an exponent beyond 1000 is refused with `400`. A JSON array given as a parameter is a list, as when the statement runs embedded: written to a `LIST` property it is stored as that list, and `[0.1, 3.141592653589793]` keeps both doubles. _(Since v26.10.1: before, such integers wrapped around and arrays with a fraction were narrowed to float32.)_
+Parameters keep the numbers as written: an integer beyond the `long` range, or a decimal with more than 17 significant digits, is read as a `DECIMAL` (`BigDecimal`) instead of being wrapped or rounded to a double. A number token with more than 1000 characters or an exponent beyond 1000 is refused with `400`. A JSON array given as a parameter is a list, as when the statement runs embedded: written to a `LIST` property it is stored as that list, and `[0.1, 3.141592653589793]` keeps both doubles.
+
+A list of numbers nested inside a map parameter (`INSERT ... CONTENT :map`, openCypher `SET n = $map`, `UNWIND $rows`) is kept in the compact array form vectors use, so an undeclared property stores it as `ARRAY_OF_LONGS` or `ARRAY_OF_DOUBLES`. The SQL list operators and functions read such a value as a list (see <<sql-update,`UPDATE`>>). Written to a property declared `STRING`, it is stored as the text of its elements, `"[1, 2]"`, the text the same list gets. _(Since v26.12.1, issue #12896; before, a `STRING` property refused it with "Cannot convert type 'class [J' to 'STRING'".)_
 
 [[http-positional-params]]
 ===== Positional parameters
@@ -1883,19 +1996,30 @@ NOTE: _(since v26.11.1)_ Before, a surplus value was silently dropped (`"params"
 `where name in ?` answered only the `English` rows) and a missing value was bound to `null`.
 
 [[vector-http-typed-markers]]
-===== Typed parameter markers (`$bytes`, `$int8`)
+===== Typed parameter markers (`$bytes`, `$int8`, `$rid`, `$decimal`, dates)
 
-JSON has no native `byte[]` type, so HTTP/JSON clients cannot send binary parameters with the standard scalar/array shapes. The `query` and `command` endpoints recognise two reserved single-key marker objects in any parameter value (named or positional) and decode them to a Java `byte[]` before the parameter binder sees them. The primary use case is sending an INT8-encoded vector to a `LSM_VECTOR` index without the float32 round trip -- see <<vector-encoding,Vector Encoding>>.
+JSON has no native type for binary data, links, exact decimals or dates, so HTTP/JSON clients cannot send these parameters with the standard scalar/array shapes: a record id would arrive as a string, a decimal as a double and a date as a number. The `query` and `command` endpoints recognise reserved single-key marker objects in any parameter value (named or positional) and decode them to the Java type before the parameter binder sees them. One use case is sending an INT8-encoded vector to a `LSM_VECTOR` index without the float32 round trip -- see <<vector-encoding,Vector Encoding>>.
 
 [cols="1,2"]
 |===
 | Marker | Decodes to
 
-| `{"$bytes": "<base64>"}` | `byte[]` from a base64 string. Both standard (RFC 4648 section 4) and URL-safe (section 5, with `-` and `_` in place of `+` and `/`) alphabets are accepted.
+| `{"$bytes": "<base64>"}` | `byte[]` (BINARY) from a base64 string. Both standard (RFC 4648 section 4) and URL-safe (section 5, with `-` and `_` in place of `+` and `/`) alphabets are accepted.
 | `{"$int8":  [v0, v1, ...]}` | `byte[]` from an array of integers. Each element must round to an integer in `[-128, 127]`; fractional or out-of-range values are rejected with HTTP 400.
+| `{"$date": "2024-01-15"}` | `LocalDate` (DATE) from an ISO-8601 date.
+| `{"$rid": "#12:0"}` | a link to the record (LINK), rather than its text. _(Since v26.12.1)_
+| `{"$decimal": "0.10"}` | `BigDecimal` (DECIMAL) from its text, scale kept, rather than a double. The text is held to the limits of a JSON number (1000 characters, an exponent up to 1000). _(Since v26.12.1)_
+| `{"$datetime": 1700000000123}` | `java.util.Date` (DATETIME) from epoch milliseconds, as a JSON integer. The Java remote client sends a `java.util.Calendar` as this marker too. _(Since v26.12.1)_
+| `{"$localDateTime": "2024-02-29T13:14:15"}` | `LocalDateTime` (DATETIME) from ISO-8601 text, nanoseconds kept. _(Since v26.12.1)_
+| `{"$instant": "2023-11-14T22:13:20.123Z"}` | `Instant` (DATETIME) from ISO-8601 text. _(Since v26.12.1)_
+| `{"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"}` | `ZonedDateTime` (ZONED_DATETIME) from ISO-8601 text, zone kept. _(Since v26.12.1)_
+| `{"$localTime": "10:15:30"}` | `LocalTime` (LOCAL_TIME) from ISO-8601 text. _(Since v26.12.1)_
+| `{"$offsetTime": "10:15:30+02:00"}` | `OffsetTime` (OFFSET_TIME) from ISO-8601 text, offset kept. _(Since v26.12.1)_
 |===
 
-A single-key map whose key is one of these is decoded; multi-key maps that happen to contain a `$bytes` or `$int8` key are passed through unchanged so user data with leading-`$` keys is not silently transformed. The decoder also recurses into nested arrays and maps, so a list of typed markers (e.g. a batch of int8 vectors as a single parameter) works.
+The Java remote client sends its parameters, the values of a record it saves, and the property values of a bulk load through `RemoteGraphBatch` (see <<http-batch,Batch import>>), with these markers. A server older than a marker receives it as a one-key map.
+
+A single-key map whose key is one of these is decoded; multi-key maps that happen to contain such a key are passed through unchanged so user data with leading-`$` keys is not silently transformed. The decoder also recurses into nested arrays and maps, so a list of typed markers (e.g. a batch of int8 vectors as a single parameter) works.
 
 Examples:
 
@@ -1926,12 +2050,12 @@ curl -X POST http://localhost:2480/api/v1/query/mydb \
      }'
 ----
 
-Malformed markers (invalid base64, non-numeric `$int8` element, value out of `[-128, 127]`, `null` payload) return `400 Bad Request` with a message naming the marker and the offending value.
+Malformed markers (invalid base64, non-numeric `$int8` element, value out of `[-128, 127]`, a `$rid` that is not a record id, a `$decimal` that is not a number or is too large, a date that is not valid ISO-8601, `null` payload) return `400 Bad Request` with a message naming the marker and the offending value, before the statement runs.
 
 [[http-vector-search]]
 ===== Vector search (POST)
 
-_(Since v26.10.1)_ Returns the nearest neighbors of a query vector in a dense `LSM_VECTOR` or sparse `LSM_SPARSE_VECTOR` index, without writing the `vector.neighbors` SQL by hand. ArcadeDB does not compute embeddings: the caller supplies the vector. The same request body and limits apply to the MCP `vector_search` tool and the gRPC `VectorSearch` RPC.
+Returns the nearest neighbors of a query vector in a dense `LSM_VECTOR` or sparse `LSM_SPARSE_VECTOR` index, without writing the `vector.neighbors` SQL by hand. ArcadeDB does not compute embeddings: the caller supplies the vector. The same request body and limits apply to the MCP `vector_search` tool and the gRPC `VectorSearch` RPC.
 
 URL Syntax: `/api/v1/vector/{database}/search`
 
@@ -1962,6 +2086,9 @@ Responses:
 * https://httpstatuses.io/404[`404`] the database does not exist (`{"error": "Database not found"}`). A user without a grant on that name gets the `403` instead, so the answer does not reveal which databases exist
 
 The route runs without a transaction. A `400` caused by a bad argument does not roll back a transaction the client opened with <<http-begin,`/begin`>>.
+
+[[http-search-index-permissions]]
+_(Since v26.12.1)_ Index names in vector, <<http-vector-hybrid,hybrid>> and <<http-vector-fulltext,full-text>> search follow the `readRecord` permission of the user's <<groups,group>>, on these routes as in the matching MCP tools and gRPC RPCs. An error message that lists the available indexes names only the indexes of the types the user may read, and the name of an index of a type the user may not read is answered like a name that matches no index. An index over several types is answered that way only when the user may read none of them.
 
 Example:
 
@@ -1994,7 +2121,7 @@ Return:
 [[http-vector-hybrid]]
 ===== Hybrid search (POST)
 
-_(Since v26.10.1)_ Fuses a vector leg, an optional full-text leg and an optional graph expansion leg into one ranked list, using the engine's `vector.fuse` function. The same request body and limits apply to the MCP `hybrid_search` tool and the gRPC `HybridSearch` RPC.
+Fuses a vector leg, an optional full-text leg and an optional graph expansion leg into one ranked list, using the engine's `vector.fuse` function. The same request body and limits apply to the MCP `hybrid_search` tool and the gRPC `HybridSearch` RPC.
 
 URL Syntax: `/api/v1/vector/{database}/hybrid`
 
@@ -2020,6 +2147,8 @@ The response carries `vectorIndexName`, `sparse`, `scoring`, `fused`, `truncated
 - `legs`: per-leg accounting. `vector.count` always; `fulltext` with `indexName`, `similarity` (`BM25` or `CLASSIC`) and `count` when that leg ran; `expand` with `direction`, `edgeTypes`, `maxDepth`, `truncated` (fan-out cap reached), `seedCount`, `seedsTruncated` and `count` when `expand` was given
 
 Fusion needs at least two legs that returned rows. When only the vector leg did, `fused` is `false` and each hit carries the native `distance` (dense) or `score` (sparse) instead of a fused score. Otherwise each hit has `rid`, `fusedScore` (higher is better), `sources` (the legs that produced it: `vector`, `fulltext`, `expand`) and `properties`, plus `depth` and `path` (RIDs from the seed, seed included) for a hit found by the expansion.
+
+Both `vectorIndexName` and `fulltextIndexName` follow the <<http-search-index-permissions,type permissions on index names>>.
 
 Responses:
 
@@ -2075,7 +2204,7 @@ Return (abridged):
 [[http-vector-fulltext]]
 ===== Full-text search (POST)
 
-_(Since v26.10.1)_ Runs a Lucene-syntax query against a `FULL_TEXT` index and returns the matching documents, highest score first (ties ordered by RID). The same request body and limits apply to the MCP `full_text_search` tool and the gRPC `FullTextSearch` RPC.
+Runs a Lucene-syntax query against a `FULL_TEXT` index and returns the matching documents, highest score first (ties ordered by RID). The same request body and limits apply to the MCP `full_text_search` tool and the gRPC `FullTextSearch` RPC.
 
 URL Syntax: `/api/v1/vector/{database}/fulltext`
 
@@ -2083,11 +2212,13 @@ The JSON body accepts:
 
 - `queryText` (required) Lucene-syntax query, for example `java` or `+java -python`. Must not be blank
 - `indexName` (optional) the full-text index to search. Wins over `typeName` when both are given
-- `typeName` (optional) the type whose full-text index to search. Alone, it works only when the type has exactly one full-text index. An index declared on a supertype is named after the supertype
+- `typeName` (optional) the type whose full-text index to search. Alone, it works only when the type has exactly one full-text index. An index declared on a supertype is named after the supertype. A TEXT index (the trigram index of the openCypher `CREATE TEXT INDEX`) is not a full-text index: it is not counted, so adding one to the type does not change the answer, and naming it in `indexName` is a `400` _(since v26.12.1, issue #15231)_
 - `properties` (optional) array of indexed property names, to pick one of several full-text indexes on `typeName`
 - `limit` (optional, default `10`) maximum number of results, between `1` and `1000`
 
-One of `indexName` or `typeName` is required. The response carries `indexName`, `similarity` (`BM25` or `CLASSIC`), `count` and `results`, where each hit has `rid`, `score` and `properties`. The limit is applied per bucket, so a record deleted between the index scan and the load is skipped rather than replaced, and a search can return fewer than `limit` hits.
+One of `indexName` or `typeName` is required. The response carries `indexName`, `similarity` (`BM25` or `CLASSIC`), `count` and `results`, where each hit has `rid`, `score` and `properties`. The limit is applied inside the index (across all buckets for a query of OR-ed terms, _since v26.12.1_, per bucket otherwise), so a record deleted between the index scan and the load is skipped rather than replaced, and a search can return fewer than `limit` hits.
+
+Index names follow the <<http-search-index-permissions,type permissions on index names>>. Likewise, a `typeName` the user may not read is answered like a type that has no full-text index.
 
 Responses:
 
@@ -2183,13 +2314,13 @@ If the session (and therefore the server side transaction) is unknown, expired o
 
 The commit ends the session, whether it succeeds or fails: a commit that fails rolls the transaction back, and the
 answer carries the header `arcadedb-session-closed: true`, so there is no need to send a <<http-rollback,/rollback>>
-afterwards. _(Since v26.10.1: before, the session of a failed commit stayed registered until it timed out.)_
+afterwards.
 
 A command that fails inside a session rolls the session's transaction back. When the transaction held changes, they are
 lost, so the session is marked as rolled back: the next command naming it is refused with `404`, and `/commit` answers
 `404` with a message saying that the transaction was rolled back, instead of `204`. Send a <<http-rollback,/rollback>> (or
 the `/commit`) to end it. When nothing was lost (a failed read, an error before the first write) the session goes on in a
-fresh transaction. _(Since v26.10.1: before, the commands after the failure ran in autocommit and `/commit` answered `204`.)_
+fresh transaction.
 
 A `/commit` retried while the first one is still running (a client that timed out and sent it again) waits up to 5
 seconds for the first one to finish, then answers `204` if that commit succeeded and `404` if it failed. A retry that
@@ -2203,7 +2334,16 @@ Response:
 
 * https://httpstatuses.io/204[`204`] OK
 * https://httpstatuses.io/401[`401`] invalid credentials
-* https://httpstatuses.io/404[`404`] the session is unknown, expired or already ended, or its transaction was rolled back by a failed command
+* https://httpstatuses.io/404[`404`] the session is unknown, expired or already ended, its transaction was rolled back by a failed command, or the session was begun on another database _(since v26.12.1)_: nothing was committed, and that session is left as it was
+* https://httpstatuses.io/503[`503`] the commit conflicted with a concurrent commit that changed the same records (`ConcurrentModificationException`), or met another retryable refusal: nothing was committed and the session is closed. Begin a new transaction, read the records again and re-apply the change. The answer carries `Retry-After: 0` _(since v26.12.1, before it carried none)_: the conflict clears as soon as the competing commit has landed
+* https://httpstatuses.io/504[`504`] _(since v26.12.1)_ in an HA cluster, the commit was handed to the replication and its outcome is unknown: it may or may not have been applied. No `Retry-After`: read the records to see whether it landed before sending the work again, see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>
+
+A conflict surfaces at the commit, not at the write: the write of the transaction that loses the race is answered `200`,
+and the conflict is detected when it commits, which is where the server can see the competing commit. A transaction at
+`REPEATABLE_READ` that read a record a concurrent transaction then changed and committed is the typical case (see
+<<transactions,Transactions>>). The Java remote client's `transaction()` runs the whole block again on it; any other
+client reads the `503` and the `Retry-After` header. The header is a floor, not a schedule: a client that retries in a
+loop still backs off, with jitter, when the same conflict comes back, as it does on a record many writers update.
 
 Example:
 
@@ -2232,12 +2372,13 @@ If the session (and therefore the server side transaction) is expired, then an i
 
 The commit ends the session, whether it succeeds or fails: a commit that fails rolls the transaction back, and the
 answer carries the header `arcadedb-session-closed: true`, so there is no need to send a <<http-rollback,/rollback>>
-afterwards. _(Since v26.10.1: before, the session of a failed commit stayed registered until it timed out.)_
+afterwards.
 
 Response:
 
 * https://httpstatuses.io/204[`204`] OK
 * https://httpstatuses.io/401[`401`] invalid credentials
+* https://httpstatuses.io/404[`404`] _(since v26.12.1)_ the session was begun on another database: the request does nothing and that session is left as it was
 * https://httpstatuses.io/500[`500`] transaction expired, not found, not begun
 
 Example:
@@ -2287,7 +2428,7 @@ Each line is a JSON object with the following meta fields:
 
 | `@id`
 | No
-| Client-assigned temporary ID for vertices. Used by edges to reference newly created vertices.
+| Client-assigned temporary ID for vertices. Used by edges to reference newly created vertices. Each ID names one vertex: a vertex declaring an ID an earlier vertex of the same payload already declared is refused with `400`, naming both lines (since 26.12.1; before, the later vertex silently took the ID over and the edges naming it attached to it).
 
 | `@from`
 | Edges only
@@ -2298,12 +2439,33 @@ Each line is a JSON object with the following meta fields:
 | Destination vertex reference: a temporary ID or an existing RID
 |===
 
+An endpoint written as a RID must be an existing vertex. A RID that does not exist, or that names a document or an
+edge, is refused with `400` on the line that names it (`Edge endpoint '#99:0' at line 4: Vertex #99:0 does not exist`),
+with the `verticesCreated`, `edgesCreated` and `partialCommit` counters, and the edges loaded before that line stay
+reachable (since 26.12.1; before, the load failed only at its end with `404` or `500`, without the counters, and left
+every edge of the load unreachable by traversal).
+
 All other fields are treated as properties.
 
+JSON has no number for `NaN` and the infinities, and a bare `NaN` or `Infinity` token is read as the _string_ of that name. A non-finite
+`DOUBLE` or `FLOAT` property is therefore sent as a marker: `{"$double": "NaN"}`, `{"$double": "PosInfinity"}`, `{"$double": "NegInfinity"}`, or
+the same under `$float`, alone or as an item of a list or a map. The Java driver's `RemoteGraphBatch` sends them automatically. A marker whose
+value is any other text is refused with `400`, naming the line, and a map that holds `$double` next to other keys is data, left as it is
+_(since v26.12.1; before, such a value was stored as the string `"NaN"` on an undeclared property, and a `float[]` holding a `NaN` failed the
+whole load with `400`)_.
+
+The same goes for the other <<vector-http-typed-markers,typed markers>> (`$datetime`, `$localDateTime`, `$instant`, `$zonedDateTime`, `$date`,
+`$localTime`, `$offsetTime`, `$decimal`, `$rid`, `$bytes`, `$int8`): a property whose value is one of them, alone or as an item of a list or a map,
+is decoded into the value it stands for, as it is in a query parameter, so `{"@type":"vertex","@class":"Event","at":{"$datetime":1709212455123}}`
+stores a DATETIME. The Java driver's `RemoteGraphBatch` sends a `java.util.Date`, `Calendar`, `LocalDateTime`, `Instant`, `ZonedDateTime`,
+`OffsetDateTime`, `LocalDate`, `LocalTime`, `OffsetTime`, `BigDecimal` and `RID` this way automatically. A marker that does not decode is refused
+with `400`, naming the property and the line. A map that holds a marker key next to other keys is data, left as it is, but a map whose only key is
+a marker name is decoded _(since v26.12.1; before, a date-time sent as text was refused by a DATETIME property and failed the whole load, and was
+stored as a STRING by an undeclared one)_.
+
 IMPORTANT: A control key sent on the kind of line that cannot use it is refused with `400`, naming the line:
-`@id` on an edge, `@from` or `@to` on a vertex. Before 26.10.1 such a key was silently dropped -- neither stored
-nor reported -- so a client that models both line shapes with one struct got a load that looked clean while the
-value was gone. A key carrying *nothing* is still accepted, so JSON `null` and the empty string are ignored.
+`@id` on an edge, `@from` or `@to` on a vertex.
+A key carrying *nothing* is still accepted, so JSON `null` and the empty string are ignored.
 
 Example:
 
@@ -2331,7 +2493,13 @@ vertex,Person,t2,Bob,25
 edge,KNOWS,t1,t2,2020
 ----
 
-CSV parsing supports RFC 4180 quoting (double-quote escaping). Numeric values are auto-detected as integers or floats. Boolean values (`true`/`false`) are also auto-detected.
+CSV parsing supports RFC 4180 quoting (double-quote escaping). A CSV field is text, and the declared type of the property it is written to decides how it is read (since 26.12.1):
+
+* a `STRING` or `DECIMAL` property stores the text exactly as sent: `007`, `1.50` and `False` stay `007`, `1.50` (scale 2 for a `DECIMAL`) and `False`;
+* any other declared type reads the text as leniently as before and converts it: `007` and `+5` for an `INTEGER`, `TRUE` for a `BOOLEAN`, `1e3` for a `DOUBLE`;
+* a property the schema does not declare is read as the JSON literal the text spells, if it spells one: `true` and `false` become booleans, a JSON number (`42`, `-2.5E-3`, `1e3`) a `Long` when it is an integer that fits one and a `Double` otherwise. Anything else stays text, so `007`, `+5`, `5.`, `TRUE` and an integer beyond the `Long` range are not rewritten.
+
+Before 26.12.1 every field was converted by its shape before the declared type was applied, so a `STRING` property stored `7` for `007` and `1000.0` for `1e3`.
 
 The same rule as JSONL applies to a control *value*, not to the column: a row carrying a value in a control column
 its kind cannot use -- `@id` on an edge row, `@from`/`@to` on a vertex row -- is refused with `400`, while an empty
@@ -2340,7 +2508,7 @@ the inapplicable columns are left empty on each row.
 
 ====== Query Parameters
 
-All parameters are optional and map directly to <<java-batch-importer,GraphBatch>> builder options:
+All parameters are optional. Most of them map directly to <<java-batch-importer,GraphBatch>> builder options:
 
 [cols="2,1,4"]
 |===
@@ -2348,7 +2516,15 @@ All parameters are optional and map directly to <<java-batch-importer,GraphBatch
 
 | `batchSize`
 | 100000
-| Maximum edges buffered before auto-flush
+| Maximum edges buffered before auto-flush. The buffers grow as edges arrive. At most 5000000: a larger value is lowered to it and the server logs a warning _(since v26.12.1)_
+
+| `vertexBatchSize`
+| 10000
+| Vertices accumulated before they are created and committed in one transaction. On a replicated database that transaction becomes one Raft entry. At most 1000000: a larger value is lowered to it and the server logs a warning _(since v26.12.1)_
+
+| `expectedVertexCount`
+| 0
+| Hint for pre-sizing the vertex references. Honored up to 1048576 _(since v26.12.1)_; past it the references grow as vertices arrive, and the payload may carry more or fewer vertices than the hint
 
 | `lightEdges`
 | false
@@ -2372,7 +2548,7 @@ All parameters are optional and map directly to <<java-batch-importer,GraphBatch
 
 | `bidirectional`
 | true
-| Connect the incoming side of the edges whose type is declared bidirectional; a `UNIDIRECTIONAL` type never gets it. Set to `false` only to load unidirectional edge types: an edge of a bidirectional type is then refused with HTTP 400 (since 26.10.1)
+| Connect the incoming side of the edges whose type is declared bidirectional; a `UNIDIRECTIONAL` type never gets it. Set to `false` only to load unidirectional edge types: an edge of a bidirectional type is then refused with HTTP 400
 
 | `commitEvery`
 | 50000
@@ -2427,8 +2603,10 @@ NOTE: The Java driver's `RemoteGraphBatch` uses this encoding automatically, so 
 Responses:
 
 * https://httpstatuses.io/200[`200`] OK
-* https://httpstatuses.io/400[`400`] invalid input format, missing required fields, unknown temporary ID, vertices after edges
+* https://httpstatuses.io/400[`400`] invalid input format, missing required fields, unknown temporary ID, an edge endpoint RID that does not exist or is not a vertex, vertices after edges
 * https://httpstatuses.io/401[`401`] invalid credentials
+* https://httpstatuses.io/403[`403`] the user cannot access the database, or lacks a permission the load needs, such as `createRecord` on an edge type or `updateRecord` on a vertex type the edges connect (see <<groups,Groups>>); the records committed before the refusal *stay loaded*
+* https://httpstatuses.io/409[`409`] _(since v26.12.1)_ another batch load is already running on the database (`"error": "A GraphBatch load is already in progress on this database"`, `"exception": "com.arcadedb.exception.GraphBatchInProgressException"`). A database accepts one batch load at a time, and nothing of the refused load ran. No `Retry-After` is sent, because the server cannot know when the other load ends: send the load again once it has finished. Before v26.12.1 the same refusal answered `500` `"Internal error"`
 * https://httpstatuses.io/413[`413`] the body exceeds `server.httpBodyContentMaxSize`; the load is cut short and the records loaded before the cut *stay loaded*
 * https://httpstatuses.io/503[`503`] / https://httpstatuses.io/504[`504`] the request could not be forwarded (for example from a follower to the leader); the records loaded before the failure *stay loaded*
 

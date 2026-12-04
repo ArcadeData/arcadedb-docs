@@ -19,7 +19,7 @@ NOTE: _(Since v26.10.2)_ a value outside the range its precision can represent i
 [discrete]
 #### Dates Inside Lists and Maps over HTTP
 
-A datetime stored inside a `LIST` or a `MAP` is returned by the HTTP API as a formatted string that keeps its full precision (for example `"2026-10-03 12:34:56.123457"`), exactly like a scalar datetime property. Before 26.10.1 list items were returned as epoch milliseconds, and map values lost their fractional seconds. _(Available since v26.10.1)_
+A datetime stored inside a `LIST` or a `MAP` is returned by the HTTP API as a formatted string that keeps its full precision (for example `"2026-10-03 12:34:56.123457"`), exactly like a scalar datetime property.
 
 [discrete]
 #### Datetimes in the JSON of a Record
@@ -31,9 +31,9 @@ A `DATE` in JSON is a number of epoch milliseconds at UTC midnight, as long as t
 [discrete]
 #### Precision on Undeclared Properties
 
-If a property is not declared in the schema, ArcadeDB stores every datetime at the precision of the value itself, so a microsecond value keeps its microseconds without any declaration.
+If a property is not declared in the schema, ArcadeDB stores every datetime at the precision of the value itself, so a microsecond value keeps its microseconds without any declaration. _(Since v26.12.1)_ This holds for a nanosecond value outside 1677-09-21..2262-04-11 too, the range of a `DATETIME_NANOS` count: `localdatetime("9999-12-31T23:59:59.999999999")` is stored exactly and reads back as a local datetime. Before 26.12.1 it was refused with "outside the range a nanos-precision timestamp can represent", and before 26.11.1 it was stored as `2262-04-11T23:47:16.854775807`. A database holding such a value cannot be opened by a version older than 26.12.1.
 
-Creating an index or a constraint on such a property with Cypher (`CREATE INDEX`, `CREATE CONSTRAINT`) declares it in the schema, and the type is inferred from the data already stored: ArcadeDB picks the highest precision it finds, so existing microsecond values give `DATETIME_MICROS`. Milliseconds are the minimum, so a property holding only whole seconds is declared `DATETIME` and not `DATETIME_SECOND`.
+Creating an index or a uniqueness constraint on such a property with Cypher (`CREATE INDEX`, `CREATE CONSTRAINT ... IS UNIQUE`) leaves it undeclared, so every value keeps its own precision (see <<cypher-create-index-property-types,property types of a Cypher index>>). _(Since v26.12.1)_ An existence constraint (`IS NOT NULL`, `IS NODE KEY`) declares it in the schema, and the type is inferred from the data already stored: ArcadeDB picks the highest precision it finds, so existing microsecond values give `DATETIME_MICROS`. Milliseconds are the minimum, so a property holding only whole seconds is declared `DATETIME` and not `DATETIME_SECOND`. Before 26.12.1 `CREATE INDEX` and `IS UNIQUE` declared the property the same way.
 
 To choose the precision yourself rather than relying on the inference, declare the property before creating the index:
 
@@ -48,13 +48,13 @@ The supported implementations are:
 - for `DATE`: `java.time.LocalDate` (default), `java.util.Date`, `java.util.Calendar`, `java.time.LocalDateTime` (midnight of the day)
 - for `DATETIME`: `java.time.LocalDateTime` (default), `java.util.Date`, `java.util.Calendar`, `java.time.ZonedDateTime`, `java.time.Instant`
 
-NOTE: `java.util.Date` and `java.util.Calendar` can only handle precision down to the millisecond. When `arcadedb.dateTimeImplementation` is set to one of them, `DATETIME_MICROS` and `DATETIME_NANOS` values are returned as `java.time.LocalDateTime`, so no precision is lost; `DATETIME` and `DATETIME_SECOND` values are returned as the configured class. Before 26.10.1 such `DATETIME_MICROS`/`DATETIME_NANOS` values were read back as `NULL` (the data on disk was intact and reads correctly after the upgrade).
+NOTE: `java.util.Date` and `java.util.Calendar` can only handle precision down to the millisecond. When `arcadedb.dateTimeImplementation` is set to one of them, `DATETIME_MICROS` and `DATETIME_NANOS` values are returned as `java.time.LocalDateTime`, so no precision is lost; `DATETIME` and `DATETIME_SECOND` values are returned as the configured class.
 
-NOTE: before 26.10.2, `arcadedb.dateImplementation=java.time.LocalDateTime` read every `DATE` as a timestamp in January 1970 and the value read could not be written back. A `DATE` now reads as midnight of its day, and writing a `LocalDateTime` to a `DATE` property keeps only the day. The data on disk was never affected. _(Since v26.10.2)_ openCypher reads a property declared `DATE` as a Cypher `Date` under every `arcadedb.dateImplementation` (`java.util.Date`, `java.util.Calendar` and `java.time.LocalDateTime` included), and a `DATETIME` as a datetime under every `arcadedb.dateTimeImplementation`, so `WHERE n.d = date('2024-02-29')`, inline patterns, ranges and `toString(n.d)` (`2024-02-29`) behave the same whichever Java class the setting picks. In v26.10.1 and earlier a `DATE` read through one of those classes matched no `date()` predicate, and a `java.util.Calendar` `DATETIME` matched no Cypher comparison.
+NOTE: before 26.10.2, `arcadedb.dateImplementation=java.time.LocalDateTime` read every `DATE` as a timestamp in January 1970 and the value read could not be written back. A `DATE` now reads as midnight of its day, and writing a `LocalDateTime` to a `DATE` property keeps only the day. The data on disk was never affected. _(Since v26.10.2)_ openCypher reads a property declared `DATE` as a Cypher `Date` under every `arcadedb.dateImplementation` (`java.util.Date`, `java.util.Calendar` and `java.time.LocalDateTime` included), and a `DATETIME` as a datetime under every `arcadedb.dateTimeImplementation`, so `WHERE n.d = date('2024-02-29')`, inline patterns, ranges and `toString(n.d)` (`2024-02-29`) behave the same whichever Java class the setting picks.
 
 NOTE: stored `DATETIME` values keep no time zone. In an openCypher comparison a stored value takes the zone of the datetime it is compared with, so `e.ts = datetime('2026-01-01T11:00:00Z')` and `e.ts = datetime('2026-01-01T12:00:00+01:00')` both match the same instant, whatever `arcadedb.dateTimeImplementation` is set to. Before 26.10.2, with `java.time.ZonedDateTime` a stored value did not equal the `Z` literal for its own instant, and with `java.util.Date` or `java.time.Instant` it matched `Z` but not the same instant in another zone.
 
-NOTE: before 26.10.1, setting `arcadedb.dateImplementation` to `java.util.Date` or `java.util.Calendar` was not applied to `DATE` properties: values were stored as a full timestamp and read back as a `java.time.LocalDateTime`. If you used that setting, `DATE` properties written by an earlier version hold a timestamp rather than a day, and the extra time of day is still there when you read them.
+NOTE: `DATE` properties written by an earlier version with `arcadedb.dateImplementation` set to `java.util.Date` or `java.util.Calendar` may hold a timestamp rather than a day, and the extra time of day is still there when you read them.
 
 If you prefer the legacy `java.util.Date` (for example, for compatibility with existing code), you can change the defaults at the database level:
 
@@ -80,11 +80,19 @@ _(Available since v26.10.2)_ Four more types hold what the openCypher `time()`, 
 
 A `DURATION` given as text, to `duration('...')` or to a `DURATION` property, is read with the ISO 8601 grammar Neo4j applies: `P[nY][nM][nW][nD][T[nH][nM][nS]]`, or the date-based `PYYYY-MM-DDThh:mm:ss`. Each component is a signed integer, only the last one present may carry a fraction (`P1.5Y`, `PT1,5S`), a sign before the `P` negates the whole duration (`-P1Y2D`), and the text must carry at least one component: `P`, `PT` and `P1YT` are refused _(since v26.10.2)_.
 
-openCypher stores these four natively, so a value always reads back as what it was written as, with no guessing from its text. A String that merely looks temporal, such as the opening hours `09:00-17:00` or a code like `P100D`, is a String and stays a String (on a database upgraded from v26.10.1 or earlier, only once it is migrated, see <<cypher-temporal-migration,below>>). Before 26.10.2 these four types were stored as Strings and openCypher guessed their type when reading an undeclared property, so `09:00-17:00` came back as a time and `WHERE l.hours = '09:00-17:00'` matched nothing.
+openCypher stores these four natively, so a value always reads back as what it was written as, with no guessing from its text. A String that merely looks temporal, such as the opening hours `09:00-17:00` or a code like `P100D`, is a String and stays a String (on a database upgraded from a version before v26.10.2, only once it is migrated, see <<cypher-temporal-migration,below>>). Before 26.10.2 these four types were stored as Strings and openCypher guessed their type when reading an undeclared property, so `09:00-17:00` came back as a time and `WHERE l.hours = '09:00-17:00'` matched nothing.
 
 All four can be indexed, with both `LSM_TREE` and `HASH`. A `ZONED_DATETIME` and an `OFFSET_TIME` compare as in openCypher and Neo4j: the same instant in two zones is two different values, so `12:00:00+01:00` does not equal `11:00:00Z`, with or without an index, and a unique index accepts both. Values are ordered by instant, then by UTC offset from west to east, then by zone name.
 
 If a property is declared with one of these types and a record holds a String for it, the String is converted when the record is read and saved in the native type the next time the record is written. A String that cannot be converted is read as it is.
+
+_(Since v26.12.1)_ A value written to an `OFFSET_TIME`, `LOCAL_TIME` or `DURATION` property is converted to the declared type, or the `INSERT`, `UPDATE`, `CREATE` or `SET` fails with an error naming the property, as it does for `DATE`, `DATETIME` and `ZONED_DATETIME`:
+
+- `OFFSET_TIME` takes a time with an offset as it is. A time of day without an offset (`localtime()`, or text such as `'10:00'`) is taken at UTC. A datetime keeps its time of day and its offset: `datetime('2020-01-02T10:00+01:00')` is stored as `10:00+01:00`, and a `localdatetime()` as its time at UTC.
+- `LOCAL_TIME` takes a local time as it is. A value that carries an offset is read on the UTC clock, as a `DATETIME` reads one: `time('10:00+01:00')` and the text `'10:00+01:00'` are stored as `09:00`. A datetime keeps its time of day, on the UTC clock when it carries an offset.
+- `DURATION` takes a duration, its ISO 8601 text, a `java.time.Duration` or a `java.time.Period`.
+
+Anything else is refused: text that does not parse, a number, a boolean, a list, a `date()` and, for a `DURATION`, any point in time or time of day. Before 26.12.1 an unparseable String was stored as `NULL` (on a `NOT NULL` property the write failed with "cannot be null"), a number, a boolean, a list or a date was stored as it was, and another temporal kind failed with an internal `ClassCastException`.
 
 NOTE: a zoned `datetime()` written to a property declared `DATETIME` is stored as an instant and reads back as the UTC wall clock, like any other `java.time` value. Before 26.10.2 it kept the local wall clock of its zone.
 
@@ -93,7 +101,7 @@ In JSON, these four types are written as their ISO text, for example `"2026-01-0
 [[cypher-temporal-migration]]
 ##### Migrating Cypher Temporals Stored as Strings
 
-A database written by v26.10.1 or earlier holds these values as Strings in undeclared properties. Such a database keeps the old reading after the upgrade: openCypher still turns a String with the shape of a time, a zoned datetime or a duration on an undeclared property into a temporal value when it reads it, as before, and a new database created with v26.10.2 does not. The legacy reading ends when you run the one-off migration:
+A database written by a version before v26.10.2 holds these values as Strings in undeclared properties. Such a database keeps the old reading after the upgrade: openCypher still turns a String with the shape of a time, a zoned datetime or a duration on an undeclared property into a temporal value when it reads it, as before, and a new database created with v26.10.2 does not. The legacy reading ends when you run the one-off migration:
 
 [source,cypher]
 ----
@@ -136,7 +144,7 @@ In order to make the internal count from the Unix Epoch into something human rea
 
 A `DATE` is a calendar day, not an instant, so it is always rendered as the day it was stored: the result does not change with the time zone of the server that answers the request. Only `DATETIME` values carry a time of day.
 
-When a `DATE` is written as a JSON number (for example in the result of a projection such as `SELECT day FROM Event`), it is the milliseconds of that day at midnight UTC, whatever the time zone of the server. Before 26.10.1 the midnight was taken in the server's own time zone, so the number changed from one server to another.
+When a `DATE` is written as a JSON number (for example in the result of a projection such as `SELECT day FROM Event`), it is the milliseconds of that day at midnight UTC, whatever the time zone of the server.
 
 [discrete]
 #### Accepted Input Strings
@@ -161,8 +169,6 @@ The database's own time zone (`setZoneId()`) plays no part in where an instant i
 
 A string that matches *none* of these is rejected: the `INSERT` or `UPDATE` fails with an error naming the property. It is never stored as `NULL`. The same applies to the `date()` function and the `.asDatetime()` method when called without an explicit format, except that `date()` keeps its documented `NULL` answer for a value it cannot read.
 
-NOTE: Before 26.10.1 an unparsable date string was silently stored as `NULL` and the write reported success.
-
 Every format, built in or configured, and every pattern passed to `.asDate()`, `.asDatetime()` or `date()`, is read strictly: a day or an hour that does not exist is refused, never moved to one that does. `'2021-02-30'` and `'2021-04-31'` are not dates, and `'2021-02-03 24:00:00'` is not a datetime: a write of one fails, and `.asDate()`, `.asDatetime()` and `date()` answer `NULL` for it. A comparison with such a literal, as in `WHERE day = '2021-02-30'`, matches no record.
 
 In a pattern, `yyyy` is the proleptic year, the year the ISO formats read, unless the pattern also names the era (`G`): so `'0000-01-01'.asDate('yyyy-MM-dd')` is the year 0 (1 BC), exactly as `'0000-01-01'.asDate()`, and formats back as `0000`. A pattern with a 12-hour field (`hh`, `KK`) reads the AM/PM marker `a` when it has one, and the morning when it does not.
@@ -175,6 +181,8 @@ NOTE: Before 26.11.1 an impossible date was moved to the last day of its month (
 A `DATE` compared with a `DATETIME` (of any precision) is that day at midnight, as SQL compares a date with a timestamp: with `day = 2021-02-03` and `time = 2021-02-03 12:00`, `day < time` is true and `day = time` is false, whichever side of the operator each is on, and with an index on `day` or without one. Before 26.11.1 the datetime was narrowed to its day when it was on the right of the operator, so `day = time` was true there and false the other way round.
 
 A `DATETIME` (of any precision) compared with a number reads the number as epoch milliseconds, and compares it exactly, whichever side of the operator it is on: with `time` at 2,000 milliseconds after the epoch, `time = 2000` and `2000 = time` are true, `time < 2000.5` and `2000.5 > time` are true, `time = 2000.5` is false, and `time <= 1e19`, `time > -1e19` are true (a number beyond the range of a `long` is above or below every datetime; a `NaN` is above every datetime, as it is above every number). An index on the `DATETIME` follows the same rule, so the indexed and the unindexed query return the same rows. `BETWEEN` and a `TIMESERIES` timestamp bound follow the same rule, so `DELETE FROM sensor WHERE ts >= 2000.5` removes exactly the samples `SELECT FROM sensor WHERE ts >= 2000.5` returns. Before 26.11.1 a number on the left of the operator matched no datetime (`2000 <> time` was true for the datetime at 2,000 milliseconds, `2000 = time` false), a fractional number was read as the millisecond it falls in (`time = 2000.5` and `time >= 2000.5` were true for the datetime at 2,000 milliseconds), and a number beyond the range of a `long` matched nothing. In a `TIMESERIES` type, `ts >= 2000.5` selected the sample at 2,000 milliseconds, `DELETE ... WHERE ts = 2000.5` removed it, and `ts <= 1e19` selected nothing. _(Available since v26.11.1)_
+
+A `DATETIME` compared with a text made only of digits, with `<`, `<=`, `>`, `>=` or `BETWEEN`, reads the text as a count since the epoch whose unit the number of digits tells: up to 10 digits are seconds, 11 to 13 milliseconds, 14 to 16 microseconds, more are nanoseconds. So `time > '2023'` means after 2,023 seconds past the epoch (not after the year 2023), and `'1704067200'` and `'1704067200000'` both mean `2024-01-01 00:00:00`. An index on the `DATETIME` follows the same rule, so the indexed and the unindexed query return the same rows. An equality with such a text (`time = '5'`) matches nothing, and a write of such a text to a `DATETIME` property is refused, because it is as likely a year or a compact date as a count. _(Since v26.12.1, issue #12936)_ Before, an index on the `DATETIME` answered no row for such a comparison (`time > '2023'`) where the scan answered the matching ones.
 
 Subtracting two dates answers the exact duration between them, whatever their precision: `day - time` with a `DATETIME_NANOS` operand three centuries away no longer overflows.
 
@@ -306,7 +314,7 @@ arcadedb> SELECT @RID, city, date.asLong() FROM #9:4
 Meaning that, ArcadeDB represents the date of April 21, 753 BC, as -85889120400000 in Unix time.
 You can also work with dates directly as longs.
 
-_Since v26.10.1_, a number with a fractional part is rounded down to the unit that contains it (for a
+A number with a fractional part is rounded down to the unit that contains it (for a
 datetime in milliseconds, `-1.5` is millisecond `-2`), and a number that is not a real instant (`NaN`,
 `Infinity`, or a value outside the supported range) is refused with an error instead of being stored as
 1970-01-01 or as an unrelated date.
@@ -342,6 +350,18 @@ SELECT sysdate() - lastActivity as secondsFromLastActivity FROM UserActivity
 Returns `1212113.232000000`.
 
 if the date supports the fractional part of the second, then it's returned as nanoseconds as decimal part. In the example above, `sysdate()` function returns a datetime with, by default, precision to the millisecond.
+
+The difference is a duration (a `java.time.Duration` in Java). Over HTTP and in JSON it is written as its exact number of seconds, to the nanosecond. _(Since v26.12.1)_ it is a number of seconds in SQL too, so it can be compared and computed with:
+
+- compared with a number, the number is a count of seconds, on either side of the operator and with `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN` and `BETWEEN`: `WHERE sysdate() - lastActivity < 3600` selects the activities of the last hour. A duration also compares with another duration: `WHERE sysdate() - lastActivity < duration(1, 'hour')`;
+- `+` and `-` with a number of seconds or with another duration answer a duration: `(sysdate() - lastActivity) + 60`;
+- `*`, `/` and `%` with a number scale it into a duration: `(sysdate() - lastActivity) / 3600` is the hours, shown as their number. A duration divided by a duration is a plain number: `(sysdate() - lastActivity) / duration(1, 'hour')`;
+- a datetime plus or minus a duration is the datetime that much later or earlier, of the same type: `sysdate() - duration(7, 'day')` is a week ago. A `DATE` moved by whole days stays a `DATE`, and is otherwise that day at midnight moved by the duration;
+- a datetime plus or minus a number moves it by that many *milliseconds*, the unit a number has against a datetime everywhere else in SQL (comparisons, a number written into a `DATETIME` property, JSON): `lastActivity + 1000` is one second later. Prefer a `duration()`, which names its unit.
+
+Adding two datetimes, subtracting a datetime from a number or from a duration, multiplying two durations and dividing a duration by zero are refused with an error. A result out of the range of a datetime or of a duration is refused too.
+
+Before 26.12.1 a duration compared greater than every number and less than none, so `WHERE sysdate() - lastActivity < 3600` never matched; `+` with a number concatenated the two as text (`'PT24H1'`); `-`, `*`, `/` and `%` with a number answered `null`; a datetime plus or minus a number answered a duration counted from 1970 instead of a datetime; and a datetime plus or minus a `duration()` failed with an internal error. JSON wrote a duration as a floating point number, which lost the last digits of a duration longer than about 100 days.
 
 [[time-units]]
 [discrete]

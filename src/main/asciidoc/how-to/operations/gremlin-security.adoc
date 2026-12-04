@@ -38,7 +38,7 @@ The Groovy engine provides dynamic scripting capabilities but has critical secur
 ===== Who Can Evaluate Groovy
 
 Evaluating Groovy is running arbitrary code on the server host, so its reach is the whole server, not one database.
-Since 26.10.1 ArcadeDB reserves it to the server administrator (`root`) on every entry point. A per-database grant,
+ArcadeDB reserves it to the server administrator (`root`) on every entry point. A per-database grant,
 including a database administrator holding `updateSecurity`, is not enough:
 
 - *HTTP command endpoint* (`POST /api/v1/command/{database}` with `"language": "gremlin"`): when the database runs the
@@ -66,9 +66,17 @@ In embedded mode no user is bound to the request, so none of these checks apply.
 
 A Groovy script is code: only running it tells what it does, and it can write through any API it reaches
 (`g.getGraph().addVertex(...)`, the database itself), not only through traversal steps. Since 26.11.1 ArcadeDB never
-runs a script to find out whether it is read-only: a script the `gremlin-lang` grammar cannot read (so one the `auto`
-or `groovy` engine runs as Groovy) is treated as one that may do anything, a schema change or an administrative
-operation included. In practice:
+runs a script to find out whether it is read-only: a script that runs as Groovy is treated as one that may do
+anything, a schema change or an administrative operation included.
+
+The engine and the text of a script decide whether it runs as Groovy:
+
+- `java`: never. A script the `gremlin-lang` grammar cannot read is a parsing error;
+- `auto`: only a script the `gremlin-lang` grammar cannot read. Any other script runs on the `gremlin-lang` engine,
+  and an error it meets is the answer of the request _(since v26.12.1)_;
+- `groovy`: every script, a plain traversal such as `g.V().count()` included _(since v26.12.1)_.
+
+In practice, for a script that runs as Groovy:
 
 - the read-only query entry points (`GET`/`POST /api/v1/query`, `database.query("gremlin", ...)`, the MCP `query`
   tool, a chart drawn by the Studio AI assistant) refuse it as not idempotent, without running it. Send it as a
@@ -78,10 +86,10 @@ operation included. In practice:
 - on an HA follower it is always forwarded to the leader;
 - the streaming encoding refuses it, as it refuses any statement that may write.
 
-A script written as a plain traversal (`g.V().has('name', 'a').values('age')`) is read by the grammar on every engine
-and is classified exactly, as before. Note that a traversal can fall back to Groovy only because of where it places a
-parameter: `__.constant(p1)` is not a position the `gremlin-lang` grammar accepts a variable in, so on the `auto`
-engine such a read runs as Groovy and has to be sent as a command.
+On the `java` and `auto` engines, a script written as a plain traversal (`g.V().has('name', 'a').values('age')`) is
+read by the grammar and is classified from what it does. Note that a traversal can fall back to Groovy only because of
+where it places a parameter: `__.constant(p1)` is not a position the `gremlin-lang` grammar accepts a variable in, so
+on the `auto` engine such a read runs as Groovy and has to be sent as a command.
 
 ===== Configuration
 
@@ -180,5 +188,5 @@ If you explicitly enable the Groovy engine (`arcadedb.gremlin.engine=groovy`), y
 ====
 *Error messages in production mode*: when the server runs with `arcadedb.server.mode=production`, the Gremlin Server (WebSocket, default channelizer) answers engine failures with the generic message "The request failed. Check the server log for the details" and no stack trace, so stored key values are not sent to the client. The real message is written to the server log.
 
-Other channelizers (TinkerPop's `HttpChannelizer`, `WsAndHttpChannelizer`, `UnifiedChannelizer`, or a custom class) cannot conceal the engine's text. Since v26.10.2, with `arcadedb.server.mode=production` a non-default channelizer, selected by `channelizer:` in `gremlin-server.yaml` or by the `gremlin.channelizer` setting, makes the server fail to start, and a runtime switch of `arcadedb.server.mode` to `production` is refused while the Gremlin Server runs with one. Outside production mode the channelizer is used as configured and the server logs a WARNING at startup. To fix a refused start, remove the `channelizer` entry or set it to `org.apache.tinkerpop.gremlin.server.channel.WebSocketChannelizer`. In v26.10.1 and earlier the server only logged a warning and started. See also <<production-mode-errors,Error details in production mode>>.
+Other channelizers (TinkerPop's `HttpChannelizer`, `WsAndHttpChannelizer`, `UnifiedChannelizer`, or a custom class) cannot conceal the engine's text. Since v26.10.2, with `arcadedb.server.mode=production` a non-default channelizer, selected by `channelizer:` in `gremlin-server.yaml` or by the `gremlin.channelizer` setting, makes the server fail to start, and a runtime switch of `arcadedb.server.mode` to `production` is refused while the Gremlin Server runs with one. Outside production mode the channelizer is used as configured and the server logs a WARNING at startup. To fix a refused start, remove the `channelizer` entry or set it to `org.apache.tinkerpop.gremlin.server.channel.WebSocketChannelizer`. See also <<production-mode-errors,Error details in production mode>>.
 ====

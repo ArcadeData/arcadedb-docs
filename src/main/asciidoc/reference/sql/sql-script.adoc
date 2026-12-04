@@ -33,8 +33,9 @@ See <<schema-change-cost>>.
 [[sql-script-ddl-batching]]
 ===== Schema-only scripts run as one schema change
 
-Since v26.10.1 a script of two or more statements that are *all* schema definition DDL runs as a single schema change: the schema file is written once for the whole script and, under High Availability, the batch is replicated as one Raft entry instead of one per statement.
+A script of two or more statements that are *all* schema definition DDL runs as a single schema change: the schema file is written once for the whole script and, under High Availability, the batch is replicated as one Raft entry instead of one per statement.
 The database write lock is held for the whole script, so keep such scripts to schema definition and out of data loads.
+Before it takes the lock, the script lets the asynchronous workers (`database.async()`) commit what they have queued and pauses them until the script ends, so an index the script builds never waits on a pending async write.
 If a statement fails, the statements before it are kept and published to the cluster as one change, so every node agrees on the same partially applied schema, and the original error is returned.
 Set the database setting `schemaBulkDDLScript` to `false` to go back to one schema change per statement.
 
@@ -150,6 +151,8 @@ LET v2 = SELECT FROM Account WHERE id = 1;  -- guaranteed to match v1
 COMMIT;
 ----
 
+Transactions nest up to a limit (3 by default). A `BEGIN` inside a loop that never commits goes past it, and the script fails with `Cannot execute BEGIN: Exceeded number of 3 nested transactions...`, a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_.
+
 [[sql-script-commit]]
 ===== COMMIT -- commit, retry, fallback
 
@@ -160,10 +163,12 @@ COMMIT [RETRY <n> [ELSE { <statements> } [AND] (FAIL | CONTINUE)]]
 
 * Without arguments, `COMMIT` simply commits the current transaction.
 * `RETRY <n>` makes the server re-run the whole `BEGIN ... COMMIT` block on a retryable failure, up to `n` times. Retryable failures include `NeedRetryException` (concurrent modification, MVCC conflicts) and transient transaction-lock timeouts. A `DuplicatedKeyException` is retried once, as by the Java API's `db.transaction()`: for example an `UPSERT` that lost a race to a concurrent insert of the same key finds the committed record on the second attempt _(since v26.11.1)_. Between attempts the server waits a random delay capped by `arcadedb.txRetryDelay` (default 100 ms).
-* A refusal that holds on this server until something outside it changes is not retried: an HA follower that refuses leader-only work (a schema change, a security mutation) and names the leader raises its `ServerIsNotTheLeaderException` on the first attempt, without running `ELSE` and without `AND CONTINUE` suppressing it, so the client can send the work to the leader. A refusal raised during an election, which names no leader, is still retried. _(Since v26.10.2)_ In 26.10.1 and earlier such a refusal was retried the full `<n>` times, and the `ELSE` block then ran.
-* `ELSE { ... }` is the fallback block executed when retries are exhausted.
+* A refusal that holds on this server until something outside it changes is not retried: an HA follower that refuses leader-only work (a schema change, a security mutation) and names the leader raises its `ServerIsNotTheLeaderException` on the first attempt, without running `ELSE` and without `AND CONTINUE` suppressing it, so the client can send the work to the leader. A refusal raised during an election, which names no leader, is still retried. _(Since v26.10.2)_
+* `ELSE { ... }` is the fallback block executed when retries are exhausted. A duplicated key is retried once only, so the block runs once that retry has failed, whatever `<n>` is _(since v26.12.1, before it ran only with `RETRY 1` and a larger `<n>` raised the duplicated key instead)_. A failed attempt takes back the work of its own `BEGIN ... COMMIT` block only: what the script did before the `BEGIN` is kept, and `ELSE` runs inside the transaction the script was in _(since v26.12.1)_.
+* `RETRY 0` asks for a retry count no loop can run and fails with `Invalid retry number 0`, a client error (`400` over HTTP) _(since v26.12.1, issue #12809, before it was `500`)_.
 * `AND FAIL` (the default when `ELSE` is omitted) re-throws the original exception after the fallback runs.
 * `AND CONTINUE` swallows the exception and lets the script keep going.
+* A `COMMIT` with no transaction open fails with `Found COMMIT statement without a BEGIN`, a client error (`400` over HTTP). A top-level `COMMIT` is refused before the script runs; one inside an `IF`, `WHILE` or `FOREACH` is refused when it is reached, because only then is it known whether a transaction is open _(since v26.12.1, before the nested form answered `Transaction not begun` with `500`)_.
 
 This is the building block that makes server-side scripts safe to run from many concurrent clients: each conflict is resolved on the server, and the client only sees the final result.
 
@@ -174,14 +179,11 @@ A statement with an explicit batch boundary -- <<sql-update,`UPDATE`>>, <<sql-de
 <<sql-move-vertex,`MOVE VERTEX`>> with `BATCH <n>` -- commits as it goes, so part of the block is already stored by the
 time a later statement fails, and a rollback cannot take it back.
 
-Since 26.10.1, when that has happened the block is *not* retried: the conflict is raised to the caller, who is the
+When that has happened the block is *not* retried: the conflict is raised to the caller, who is the
 only one able to compensate for the part that is already stored. In that case the `ELSE` block does not run and
 `AND CONTINUE` does not suppress the error either -- `ELSE` statements are written for a block that did nothing,
 and returning an empty result would hide a conflict you need to see. A block that committed nothing before failing
 is still retried the full `<n>` times, as before.
-
-Before 26.10.1 the block was replayed, applying the already stored records a second time on every remaining
-attempt, and the script could still report success.
 ====
 
 Examples:
@@ -229,6 +231,8 @@ LET total = SELECT sum(balance) FROM Account;
 INSERT INTO Audit SET kind = 'snapshot', total = $total[0].sum, ts = sysdate();
 COMMIT;
 ----
+
+A `LOCK` has to come before the first modification of the transaction, and only one is allowed per transaction. A `LOCK` after a modification (or after the script ended its transaction), or a second `LOCK`, fails with `Cannot execute LOCK TYPE ...: Explicit lock must be acquired before any modification` (or `Explicit lock already acquired`), a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_. A lock that cannot be taken in time is still a retryable conflict.
 
 NOTE: Every type written in the transaction has to be locked. Committing a transaction that modified a type (or bucket) that was not locked fails with `Cannot commit transaction because not all the modified resources were locked`. In the example above `Audit` is written, so it is listed in `LOCK TYPE` together with `Account`.
 
@@ -319,6 +323,8 @@ RETURN [<expression>]
 * an array (HTTP only): `RETURN [ $a, $b ];`
 * a map (HTTP only): `RETURN { 'first': $a, 'second': $b };`
 * nothing -- exits the script with an empty result.
+
+A `RETURN` inside an `IF`, `FOREACH` or `WHILE` block ends the whole script, not only the block, and the statements after the block do not run. A block that finishes without executing its `RETURN` (an `IF` that is not taken, a loop with no iterations, or a loop that ends on `BREAK`) lets the script go on with the next statement _(since v26.12.1, before a `FOREACH` or `WHILE` holding a `RETURN` and followed by another statement failed with `NoSuchElementException`, and an `IF` whose branch ended with an `IF` that was not taken ended the script with an empty result)_.
 
 [NOTE]
 ====
@@ -455,6 +461,8 @@ SLEEP <milliseconds>
 
 Pauses the script for the given number of milliseconds. Mostly useful for tests, throttling, or staggering retries.
 
+The argument has to be a number. `SLEEP` of `null`, a string or a list fails with `Invalid value for SLEEP: ... SLEEP takes a number of milliseconds`, a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_.
+
 [source,sql]
 ----
 FOREACH ($url IN $urls) {
@@ -476,6 +484,8 @@ CONSOLE.debug  <expression>
 ----
 
 Writes a message from the server side. `log`/`warn`/`debug` go to the server log at the matching level, `output` to stdout, `error` to stderr (and the log at SEVERE level). Useful for debugging long-running or scheduled scripts.
+
+Any other level (`CONSOLE.nope`) is refused when the script is parsed, before any of its statements runs, with `Unsupported CONSOLE level 'nope': use one of log, output, error, warn, debug`, a client error (`400` over HTTP) _(since v26.12.1: the script used to run up to the `CONSOLE` statement and then fail with `500`)_.
 
 [source,sql]
 ----

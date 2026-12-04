@@ -119,7 +119,6 @@ _(Since v26.10.2)_ Every field is described as the GraphQL result serializes it:
 
 `JSON` and `BigDecimal` are custom scalars, listed by `+__schema { types }+` and resolved by `+__type(name:)+` like `Long`.
 They describe the value only: no coercion is applied to a result or to an argument.
-In 26.10.1 and earlier, `MAP`, `EMBEDDED`, `LINK`, `DECIMAL` and `BINARY` properties were described as `String`.
 
 A sub-selection on a `LINK` property, or on a list of links, resolves the linked records, as it does on an embedded document:
 
@@ -129,11 +128,16 @@ A sub-selection on a `LINK` property, or on a list of links, resolves the linked
 ----
 
 Without a sub-selection the same fields return the record ids (`"#28:0"`, `["#28:0"]`).
-_(Since v26.10.2)_ In 26.10.1 and earlier a sub-selection on a `LINK` property dropped the field from the response, and one on a list of links returned an empty list.
+_(Since v26.10.2)_
 
 Every selected field is in the response, with `null` when the record has no value for it, whether the field is a scalar or an object.
 A sub-selection on a scalar field, such as `{ books { name { first } } }` with `name: String`, is refused with an error naming the field.
 _(Since v26.11.1)_ In 26.10.2 and earlier an object field with no value (an unset `LINK`, for example) was left out of the response, and a sub-selection on a scalar field dropped the field without an error (issue #10762).
+
+_(Since v26.12.1)_ The answer to one introspection query is limited to the number of entries set by `arcadedb.graphql.maxIntrospectionEntries` (default 2000000, `0` or a negative number for no limit).
+A query whose answer would pass the limit is refused as a parse error naming the setting.
+The standard introspection query of the common GraphQL tools is answered as before, also on a schema of thousands of types.
+See the <<settings-sql,Settings>> appendix.
 
 ==== Query arguments
 
@@ -177,6 +181,48 @@ The standard GraphQL escape sequences (`+\"+`, `+\\+`, `+\/+`, `+\b+`, `+\f+`, `
 ----
 { bookByName(name: "Line one\nLine two") { id } }
 ----
+
+An argument value can be any GraphQL literal: a string, a block string, a number, a boolean, `null`, an enum value, a
+list or an object. A block string is written between triple quotes and taken as written, with no escape sequence but
+`+\"""+`; the indentation its lines share and its blank first and last lines are removed, which makes it convenient for
+the multi-line statement of a <<graphql-sql,@sql>> directive:
+
+[source,graphql]
+----
+type Query {
+  bookByName(name: String): [Book] @sql(statement: """
+    select from Book
+    where name = :name
+    """)
+}
+----
+
+An integer literal is checked against the type of the argument it is written for: an `Int` argument accepts only a
+32-bit value, while a `Long` or an `ID` argument accepts a wider one, such as a timestamp in milliseconds:
+
+[source,graphql]
+----
+{ eventsAt(ts: 1700000000000) { id } }
+----
+
+[[graphql-argument-defaults]]
+An argument can declare a default value, used when the query leaves the argument out or binds it to a
+<<graphql-variables,variable>> that received no value, whether the field has a directive or not. An argument declared
+non-null (for example `id: ID!`) with no default must be provided and cannot be `null`, otherwise the query is refused.
+A nullable argument with no default that is left out adds no condition:
+
+[source,graphql]
+----
+type Query {
+  books(name: String = "Mr. brain"): [Book]
+  bookById(id: ID!): Book
+}
+----
+
+NOTE: _(since v26.12.1)_ Before, a field without a directive ignored the default of an argument left out and accepted a
+non-null argument left out, so both returned every record of the type; an argument bound to a variable that received no
+value was compared with `null`; the `null` literal and block strings were syntax errors; and an integer literal beyond 32
+bits failed the whole query, whatever the type of its argument (issues #11447 and #11451).
 
 [[graphql-where]]
 ===== The `where` argument
@@ -240,6 +286,10 @@ A variable can declare a default value, used when no value is passed:
 query($name: String = "Mr. brain") { bookByName(name: $name) { id } }
 ----
 
+A variable declared with neither a value nor a default leaves out the argument it is bound to, which then takes its own
+<<graphql-argument-defaults,default>>. A variable passed as an explicit `null`, or with `null` as its default, is the
+value `null`.
+
 Variables can also be used in the arguments of a directive written in the query:
 
 [source,graphql]
@@ -253,6 +303,9 @@ The value passed must match the type the variable is declared with, otherwise th
 - `Float` accepts any number, but not `NaN` or infinity
 - `Boolean` accepts only a boolean, `String` only a string
 - `ID` accepts a string or a whole number of any size
+- `Long` accepts a whole number in the 64-bit range, or a string holding one (what a JSON client sends for a value wider
+  than a JavaScript number keeps exact); a decimal number such as `3.14` or `3.0` is refused, as for `Int`, in a variable
+  and in a literal alike _(since v26.12.1: a decimal was accepted and matched nothing)_
 - any other type name (a custom scalar, an enum, a list) is passed through unchecked
 
 A variable declared with `!` (for example `$name: String!`) must receive a value, and that value cannot be null.
@@ -309,7 +362,7 @@ A fragment applies when its type condition names the type the selection is writt
 the record or one of its super types, so `... on Novel { pageCount }` under a `Book` field returns `pageCount` only for
 the records that are novels. When the same field is selected more than once, directly or through fragments, the
 sub-selections are merged into one field. A fragment that is not defined, or fragments that spread each other in a
-cycle, are rejected before any record is read. _(Since v26.10.1)_
+cycle, are rejected before any record is read.
 
 ==== Supported directives
 
@@ -475,4 +528,4 @@ query($brief: Boolean!, $withName: Boolean = true) {
 The `if` argument is required and must be a Boolean: a missing, repeated or non-Boolean `if`, an argument other than
 `if`, the same directive written twice on one selection, or either directive written on a fragment definition rather
 than on its spread, is rejected before any record is read. When the only field of the query is left out, the result
-has no record. _(Since v26.10.1: before, both directives were ignored and every selection was returned.)_
+has no record.

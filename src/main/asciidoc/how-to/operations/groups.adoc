@@ -22,11 +22,12 @@ The wildcard "`*`" represents all the types that are not defined in this configu
 * `access` is the array containing the allowed permissions for the group.
 The supported permission at group level are:
 ** `updateSecurity`: to update the security settings (create, modify and delete users, groups, etc.). This also gates defining a JavaScript function via `DEFINE FUNCTION ... LANGUAGE js` — see <<user-functions,User Functions>>. `BACKUP DATABASE`, `EXPORT DATABASE` and `IMPORT DATABASE` require it too, because they work on the whole database regardless of the per-type permissions and read or write files on the server, so the `crud` and `readonly` groups cannot run them.
-** `updateSchema`: to update the database schema (create, modify and drop buckets, types and indexes, including every `ALTER TYPE` form and the `REBUILD TYPE` and `REBUILD INDEX` maintenance commands)
+** `updateSchema`: to update the database schema (create, modify and drop buckets, types and indexes, including every `ALTER TYPE` form and the `REBUILD TYPE` and `REBUILD INDEX` maintenance commands). _Since v26.12.1_ it also gates the repairs of `CHECK DATABASE`, `FIX` and `COMPRESS`, so the `crud` and `readonly` groups can run `CHECK DATABASE` only to report. Creating a trigger needs `updateSchema` too, and so does restoring the triggers, views, function libraries and extensions of a file with `IMPORT DATABASE`; a `JAVASCRIPT` or `JAVA` trigger needs `updateSecurity` as well.
 ** `updateDatabaseSettings`: to change per-database settings — e.g. `ALTER DATABASE`, `ALTER TYPE ... BUCKETSELECTIONSTRATEGY`, materialized-view / continuous-aggregate refresh and downsampling policies. The LOAD CSV access settings (`arcadedb.opencypher.loadCsv.allowRemoteUrls`, `allowFileUrls`, `importDirectory` and `blockedIpRanges`) are security controls, so changing them with `ALTER DATABASE` also requires `updateSecurity`.
 * `readTimeout` if present, specify the maximum timeout for read operations. -1 means no limits.
 If set, all the read operations (lookups and queries) will be limited to maximum `<readTimeout>` milliseconds.
 This is useful to limit users to execute expensive commands and queries impacting the performance of the server and therefore other connected users.
+_(Since v26.12.1.)_ A statement stopped by this limit answers HTTP `400` with `"error": "Timeout"`, not `500`.
 * `resultSetLimit` if present, specify the maximum number of entries in the result set returning from a command or query. -1 means no limits.
 If set, any query or command will be interrupted when this limit is reached.
 This is useful to limit users to retrieve huge result sets impacting the performance of the server and therefore other connected users.
@@ -43,7 +44,19 @@ You can profile the access of each group up to the type level.
 NOTE: creating an edge is technically 2 operations: (1) create a new edge record and (2) update the vertices with the reference.
 For this reason, if you want to allow a user to create edges, you have to grant the `createRecord` permission on the edge type and `updateRecord` on the vertex type.
 
-NOTE: _(Since v26.10.2)_ the same applies to a `LIGHTWEIGHT` edge type (see <<lightweight-edges,Lightweight Edges>>), even though it writes no edge record: creating such an edge needs `createRecord` on its edge type, deleting one needs `deleteRecord`, and deleting a vertex that holds lightweight edges needs `deleteRecord` on their edge type. In v26.10.1 and earlier both grants were ignored on a lightweight edge type.
+NOTE: _(Since v26.12.1)_ a bulk load of edges needs the same permissions, whether it runs through <<java-batch-importer,GraphBatch>>, the HTTP <<http-batch,batch endpoint>> or the gRPC `GraphBatchLoad`: `createRecord` on the edge type and `updateRecord` on the vertex type of the source vertex and, for a bidirectional edge type, on the vertex type of the destination vertex.
+
+NOTE: _(Since v26.10.2)_ the same applies to a `LIGHTWEIGHT` edge type (see <<lightweight-edges,Lightweight Edges>>), even though it writes no edge record: creating such an edge needs `createRecord` on its edge type, deleting one needs `deleteRecord`, and deleting a vertex that holds lightweight edges needs `deleteRecord` on their edge type.
+
+NOTE: _(Since v26.12.1)_ the `createRecord` and `updateRecord` permissions of a type are checked first when a record is created or updated, as `deleteRecord` already is: before its constraints are validated and before the before-create and before-update listeners and triggers of the type run (see <<java-events,Events>>). A user without the permission is refused with a security error whatever the record holds, and no listener or trigger of the type runs for the refused write. Creating an edge checks `createRecord` on its edge type before its destination vertex or an existing edge is looked up.
+
+NOTE: _(Since v26.12.1)_ a vector search needs `readRecord` on every type it searches, as a query of the type does: to search a super type, grant it on the sub-types too. See <<vector-search-permissions,Vector search permissions>>.
+
+NOTE: _(Since v26.12.1)_ a SQL statement that works directly on the entries of an index needs the permission on every type whose records the index holds: an index declared on a type holds the records of its sub-types too. `SELECT FROM INDEX:<index>`, also with `count(*)`, needs `readRecord`, and `DELETE FROM INDEX:<index>` needs `deleteRecord`. In the same way, `max()` and `min()` of a type need `readRecord` on the type and on its sub-types, also when an index answers them.
+
+NOTE: _(Since v26.12.1)_ the `types` permissions follow the schema. A type that is created or renamed, and a bucket that is added to a type, get the permissions granted to the current name of the type, or to `*`, as soon as the change is made: the groups do not need to be reloaded and users do not need to connect again.
+
+NOTE: _(Since v26.12.1)_ a <<graph-olap,Graph Analytical View>> serves a user only when the user has `readRecord` on every vertex and edge type the view holds, sub-types included; otherwise the user's queries read the records. See <<gav-permissions,Graph Analytical View read permissions>>.
 
 Example of the definition of the group for a Blog writer, where he can only read from the "Blog" type and have full access to the "Post" type:
 
@@ -125,13 +138,10 @@ In this way if there are any errors, it's easy to restore the previous file.
 
 [IMPORTANT]
 ====
-Since version 26.9.1, a change to a group takes effect immediately for users that are already connected,
+A change to a group takes effect immediately for users that are already connected,
 whether it is made through the `/api/v1/server/groups` endpoints or by editing `config/server-groups.json`.
-
-Before 26.9.1 the database-level permissions (`updateSchema`, `updateSecurity`, `updateDatabaseSettings`)
-and the `resultSetLimit` / `readTimeout` limits were read only the first time a user touched a database and
-never re-read, so a revoked permission stayed usable - and a newly granted one stayed unusable - until the
-server was restarted. If you have been restarting the server to apply group changes, you no longer need to.
+This covers the database-level permissions (`updateSchema`, `updateSecurity`, `updateDatabaseSettings`)
+and the `resultSetLimit` / `readTimeout` limits too: no server restart is needed.
 ====
 
 [[groups-listing]]

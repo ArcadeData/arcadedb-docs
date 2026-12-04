@@ -218,11 +218,11 @@ RETURN [DISTINCT] <expression> [ AS <alias> ] [, <expression> [ AS <alias> ]]*
 [ LIMIT <number> ]
 ----
 
-* *`&lt;type&gt;`* Defines a valid target type.
+* *`&lt;type&gt;`* Defines a valid target type. A node with no `type:`, `bucket:` or `rid:` matches every vertex, as `MATCH (n)` does in openCypher, so `MATCH {as: n} RETURN count(*)` counts all the vertices; documents and edges are not matched. _Since v26.12.1_: earlier versions failed such a pattern with HTTP 500 when no node of it had a `type:`, a `bucket:` or a `rid:`.
 * *`bucket: &lt;bucket&gt;`* Restricts the node to the records of one bucket.
 * *`rid: &lt;rid&gt;`* Binds the node to the record with that RID, written as a literal (`#12:0`) or a parameter (`:rid`, `?`). A node bound by RID is the preferred starting point of the pattern. When the same node also declares a `type:` or a `bucket:`, the record must satisfy them as well: `{type: Person, rid: #12:0}` matches only if `#12:0` is a `Person` or a subtype of it, and matches nothing otherwise.
-* *`as: &lt;alias&gt;`* Defines an alias for a node in the pattern.
-* *`&lt;whereCondition&gt;`* Defines a filter condition to match a node in the pattern. It supports the normal SQL <<filtering,`WHERE`>> clause. You can also use the `$currentMatch` and `$matched` <<match-context-variables,context variables>>.
+* *`as: &lt;alias&gt;`* Defines an alias for a node in the pattern. An alias written in several places (in more than one comma-separated pattern, or twice in a cyclic path) is one node, so the `where:` of every occurrence applies to it, whichever occurrence the engine reaches it through: `MATCH {type: V, as: z}.out(){as: y}, {as: y, where: (c = 0)}` returns only the rows where `y.c = 0`. The one exception is a `where:` that reads `$depth`, which belongs to the `while:` or `maxDepth:` hop it is written on. _Since v26.12.1_: earlier versions applied such a `where:` only when the engine reached the node through the occurrence that carried it, and could return rows that violate it, or, when another pattern closed back on the alias (`..., {as: y}-A2-{as: x}`) and the engine walked that pattern backwards to it, applied it with `$depth` unset and returned no rows (https://github.com/ArcadeData/arcadedb/issues/12960[#12960]). The `type:`, `bucket:` and `rid:` of every occurrence apply the same way: `MATCH {type: V, as: a}.outE('A').inV(){as: b}, {as: b, type: W}` returns only the `W` vertices for `b`. _Since v26.12.1_: earlier versions ignored them when the node was reached through a chained hop such as `outE().inV()`, `inE().outV()` or `bothE().bothV()`, and could return nodes of another type, bucket or RID.
+* *`&lt;whereCondition&gt;`* Defines a filter condition to match a node in the pattern. It supports the normal SQL <<filtering,`WHERE`>> clause. You can also use the `$currentMatch` and `$matched` <<match-context-variables,context variables>>. A condition that is a single value rather than a comparison, such as a function call (`where: (isActive(@this))`) or a boolean property (`where: (active)`), matches when the value is `true`, as in a SQL `WHERE`; the same applies to `while:`. _Since v26.12.1_: earlier versions silently ignored such a `where:` or `while:`.
 * *`&lt;functionName&gt;`* Defines a graph function to represent the connection between two nodes. For instance, `out()`, `in()`, `outE()`, `inE()`, etc.
 For out(), in(), both() also a shortened _arrow_ syntax is supported:
 * `{...}.out(){...}` can be written as `{...}--&gt;{...}`
@@ -230,11 +230,12 @@ For out(), in(), both() also a shortened _arrow_ syntax is supported:
 * `{...}.in(){...}` can be written as `{...}&lt;--{...}`
 * `{...}.in(&quot;EdgeType&quot;){...}` can be written as `{...}&lt;-EdgeType-{...}`
 * `{...}.both(){...}` can be written as `{...}--{...}`
-* `{...}.both(&quot;EdgeType&quot;){...}` can be written as `{...}-EdgeType-{...}`
+* `{...}.both(&quot;EdgeType&quot;){...}` can be written as `{...}-EdgeType-{...}`, or as `{...}&lt;-EdgeType-&gt;{...}`, a head on both sides reading as either direction like openCypher's `&lt;-[:EdgeType]-&gt;`
+Every arrow form means the same inside a nested path `.( )` as at the top level of the pattern. _Since v26.12.1_: earlier versions read `.(&lt;-EdgeType-&gt;)` as `.(in(&quot;EdgeType&quot;))`.
 * *`&lt;whileCondition&gt;`* Defines a condition that the statement must meet to allow the traversal of this path. It supports the normal SQL <<filtering,`WHERE`>> clause. You can also use the `$currentMatch`, `$matched` and `$depth` <<match-context-variables,context variables>>. For more information, see <<deep-traversal,Deep Traversal While Condition>>, below.
 * *`&lt;maxDepth&gt;`* Defines the maximum depth for this single path.
 * *`&lt;depthAlias&gt;`* This is valid only if you have a `while` or a `maxDepth`. It defines the alias to be used to store the depth of this traversal. This alias can be used in the `RETURN` block to retrieve the depth of current traversal.
-* *`&lt;pathAlias&gt;`* This is valid only if you have a `while` or a `maxDepth`. It defines the alias to be used to store the elements traversed to reach this alias. This alias can be used in the `RETURN` block to retrieve the elements traversed to reach this alias.
+* *`&lt;pathAlias&gt;`* This is valid only if you have a `while` or a `maxDepth`. It defines the alias to be used to store the elements traversed to reach this alias. This alias can be used in the `RETURN` block to retrieve the elements traversed to reach this alias. The list starts at the first vertex reached from the source of the hop and ends at this alias (it is empty at depth 0), and it is the same whichever end the engine starts the walk from. _Since v26.12.1_: earlier versions returned it from this alias back towards the source when the engine walked the hop backwards from its target, as it does when the target has a selective `where:`.
 * *`RETURN &lt;expression&gt; [ AS &lt;alias&gt; ]`* Defines elements in the pattern that you want returned. It can use one of the following:
 * Aliases defined in the `as:` block.
 * `$matches` Indicating all defined aliases.
@@ -244,6 +245,7 @@ For out(), in(), both() also a shortened _arrow_ syntax is supported:
 * *`optional`* if set to true, allows to evaluate and return a pattern even if that particular node does not match the pattern itself (ie. there is no value for that node in the pattern). In current version, `optional` is supported only on right terminal nodes, eg. `{} --&gt; {optional:true}`. On any other node (the first node or a node in the middle of the pattern, eg. `{optional:true} &lt;-- {}`) the engine does not raise an error, but the flag is not applied, so do not rely on it there.
 * *`NOT` patterns* Together with normal patterns, you can also define negative patterns. A result will be returned only if it also DOES NOT match any of the negative patterns, ie. if it matches at least one of the negative patterns it won't be returned.
 * *<<sql-select-unwind,`UNWIND`>>* Designates the field on which to unwind the collection.
+* *`SKIP`* Number of results to skip. A negative value raises a `CommandExecutionException` (`Cannot execute a query with a negative SKIP`) whatever the `RETURN` is _(since v26.12.1; before, it was ignored)_.
 
 ===== Arrow notation
 
@@ -368,16 +370,11 @@ RETURN n.@rid AS noteRid, p.name AS patient
 ORDER BY noteRid           -- or ORDER BY n.@rid
 ----
 
-A bare record attribute such as `ORDER BY @rid` is refused on these rows with an error that suggests the two forms above. With `RETURN $elements` or `$pathElements` the rows are the records themselves, so `ORDER BY @rid` sorts them as expected.
-
-[NOTE]
-====
-Up to version 26.10.1 a bare `ORDER BY @rid` on a `RETURN` projection was accepted and silently ignored: every sort key was null, so the rows came back in pattern order. Queries that relied on it (for example keyset pagination) must switch to `ORDER BY <alias>.@rid` or to a projected column.
-====
+A bare record attribute such as `ORDER BY @rid` is refused on these rows with an error that suggests the two forms above (a `CommandSQLParsingException`, answered `400` over HTTP since v26.12.1, `500` before). With `RETURN $elements` or `$pathElements` the rows are the records themselves, so `ORDER BY @rid` sorts them as expected.
 
 *Starting point and indexed functions*
 
-The engine starts the pattern from the node it expects to produce the fewest records. A node bound by `rid:` is the strongest candidate, followed by nodes whose `type:` and `where:` are estimated to be small. Small sets (under 100 records) are loaded upfront. A node filtered by an indexed function that cannot estimate its result, such as `SEARCH_INDEX()` on a full-text index or a geospatial predicate, is still preferred over a scan of a large type, but its records are streamed, never loaded upfront, so a `LIMIT` stops the pattern early instead of waiting for the whole index result.
+The engine starts the pattern from the node it expects to produce the fewest records. A node bound by `rid:` is the strongest candidate, followed by nodes whose `type:` and `where:` are estimated to be small. Small sets (under 100 records) are loaded upfront. A node filtered by an indexed function that cannot estimate its result, such as `SEARCH_INDEX()` on a full-text index or a geospatial predicate, is still preferred over a scan of a large type, but its records are streamed, never loaded upfront, so a `LIMIT` stops the pattern early instead of waiting for the whole index result. A node with no `type:`, `bucket:` or `rid:` has no estimate and starts its connected pattern only when no other node of that pattern has one of the three; the pattern then reads every vertex, so give the first node a `type:` on a large database.
 
 [[match-context-variables]]
 *Context Variables*
@@ -387,8 +384,8 @@ When running these queries, you can use any of the following context variables:
 [%header,cols=2]
 |===
 | Variable | Description
-|`$matched`| Gives the current partial match: a record whose attributes are the aliases matched so far, so `$matched.<alias>` is the record bound to that alias and `$matched.<alias>.<property>` one of its properties. You can use this in the `where:` and `while:` conditions to refer to current partial matches or as part of the `RETURN` value. A `where:` that reads another alias through `$matched` is evaluated once that alias is bound, whether the two nodes are connected by a path or belong to different comma-separated patterns: in the latter case the pattern reading the alias runs once per match of the pattern binding it, which correlates the two patterns by property (v26.10.1).
-|`$currentMatch`| Gives the current complete node during the match.
+|`$matched`| Gives the current partial match: a record whose attributes are the aliases matched so far, so `$matched.<alias>` is the record bound to that alias and `$matched.<alias>.<property>` one of its properties. You can use this in the `where:` and `while:` conditions to refer to current partial matches or as part of the `RETURN` value. A `where:` that reads another alias through `$matched` is evaluated once that alias is bound, whether the two nodes are connected by a path or belong to different comma-separated patterns: in the latter case the pattern reading the alias runs once per match of the pattern binding it, which correlates the two patterns by property. _Since v26.12.1_: such a `where:` on a node in the middle of a path no longer makes the statement answer no rows when a typed node farther along the path is the cheapest starting point of the pattern, as in `MATCH {type: V, as: a0}.out('A'){as: a1, where: ($matched.a0.c = c)}.in('A'){type: W, as: a2}`. A node that reads the aliases at both of its ends through `$matched` cannot be evaluated from a single starting point: such a statement is refused with the error `This query contains MATCH conditions that cannot be evaluated` where earlier versions answered no rows.
+|`$currentMatch`| Gives the current complete node during the match. _Since v26.12.1_: it is also bound in the `where:` of the node the pattern starts from, as in `MATCH {type: V, as: a, where: ($currentMatch.c = 2)} RETURN a`; earlier versions read it as `null` there and the statement answered no rows without an error.
 |`$depth`| Gives the traversal depth, following a single path item where a `while:` condition is defined.
 |===
 
@@ -538,6 +535,8 @@ As a general rule,
 
 * *`while` Conditions:* Define this if it must execute the next traversal, (it evaluates at level zero, on the origin node).
 * *`where` Condition:* Define this if the current element, (the origin node at the zero iteration the right node on the iteration is greater than zero), must be returned as a result of the traversal.
+
+A `while:` or `maxDepth:` item returns one result per *path*, not per node: a node reached through several routes is returned once for each route, so the number of results can grow exponentially with the depth. The paths are produced one at a time, depth first (a node, then the paths through each of its neighbors), so a `LIMIT` stops the traversal as soon as it has its rows, and the command timeout (`arcadedb.command.timeout`) is checked at every node reached. A traversal around a cycle with no bound, such as `while: (true)`, never ends by itself: bound it with `$depth` or `maxDepth:`. The nodes the traversal holds along its current path, with the neighbors still to visit, count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`. To know only which nodes are reachable, `TRAVERSE` visits each node once. _Since v26.12.1_: earlier versions built every path before returning the first row, so `LIMIT`, the timeout and the heap limits did not bound the traversal (https://github.com/ArcadeData/arcadedb/issues/11501[#11501]).
 
 For instance, suppose that you have a genealogical tree. In the tree, you want to show a person, grandparent and the grandparent of that grandparent, and so on. The result: saying that the person is at level zero, parents at level one, grandparents at level two, etc., you would see all ancestors on even levels. That is, `level % 2 == 0`.
 

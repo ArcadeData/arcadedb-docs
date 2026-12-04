@@ -54,6 +54,15 @@ DEFINE FUNCTION <library>.<name> "<body>" [PARAMETERS [<parameter>,*]] LANGUAGE 
 
 [NOTE]
 ====
+**Function names**
+
+A call by the name of a built-in function always runs the built-in, so `DEFINE FUNCTION` refuses a `<library>.<name>` that a built-in already uses, in any letter case: a SQL function (`vector.magnitude`), a stateless function such as `util.md5` or `text.indexOf`, a procedure such as `db.labels`, or a SQL function behind the `sql.` prefix of a Cypher `CALL` (`sql.abs`). The statement fails with an error naming the function, and nothing is defined. Any other name, such as `util.shout`, is defined and called as usual. _(Since v26.12.1)_
+
+A schema that already holds a function under such a name still loads: the function is skipped with a warning in the server log, and it is not written back when the schema is saved. A library of Java code registered programmatically (see <<user-functions-java,User Functions in Java>>) registers as before, and a call by a name a built-in answers runs the built-in.
+====
+
+[NOTE]
+====
 **Persistence**
 
 Functions defined with `DEFINE FUNCTION` (SQL, JavaScript and OpenCypher) are stored with the database schema: they survive a restart and, in a High Availability cluster, are automatically replicated to all the servers. `DELETE FUNCTION` removes them permanently. Java functions are the exception, they are registered programmatically at startup (see <<user-functions-java,User Functions in Java>> below).
@@ -105,9 +114,17 @@ JavaScript functions use GraalVM's JavaScript engine for complex calculations an
 The polyglot engine that runs a `LANGUAGE js` function is locked down: it executes with host file/URL access disabled (`IOAccess.NONE`, so `load(path|url)` cannot read local files or reach network resources) and cross-language access disabled (`PolyglotAccess.NONE`, so it cannot pivot into another guest language). Nor can a script reach the security state of the request it runs in: the thread context returned by `database.getContext()` and the user objects (the current user and its permissions) are not accessible from a script, so a function cannot read or replace the user it runs as. Combined with the `updateSecurity` requirement above, this confines JavaScript functions to pure in-process computation over their arguments.
 ====
 
+The name of a JavaScript function and the names in its `PARAMETERS` list must be plain identifiers: letters, digits, `$` and `_`, not starting with a digit, and not a JavaScript reserved word such as `if`, `class` or `this`. Letters of any script are accepted (`città`, `perché`). A definition with any other name is refused with an error, both by `DEFINE FUNCTION` and when a stored definition is loaded with the database.
+
+The body is the body of the function and is compiled on its own when the function is defined: a body that is not valid JavaScript, for example one with an unbalanced `{` or `}`, is refused with an error naming the function, and the function is not defined. A body can end with a `//` comment, with no trailing line break.
+
 Since v26.10.2 a statement that calls a JavaScript function can be stopped while the function runs, by the HTTP
 <<http-running-queries,`terminate query`>> server command, Cypher <<cypher-show-transactions,`TERMINATE TRANSACTIONS`>>
 or Studio: the function is interrupted through GraalVM, so even an endless loop in it stops.
+
+Since v26.12.1 the arrays and objects a JavaScript function answers count against `arcadedb.queryMaxHeapElementsAllowedPerOp`, as the rows of a SQL function do. A function that answers more elements than the setting allows fails with the usual limit message, and a negative value keeps no limit.
+
+Since v26.12.1 a script works with its database through `database.command()`, `database.query()` and the record, schema and transaction API. The query engine instances and their registry, the process, thread and executor handles of the JVM and the file handles are for Java code only: a script cannot call their methods, and such a call fails with an `Unknown identifier` error. This applies to JavaScript functions, <<sql-triggers,JavaScript triggers>> and `js` commands alike.
 
 *Examples*
 
@@ -195,7 +212,7 @@ One of ArcadeDB's unique features is the ability to define a function in one lan
 [source,sql]
 ----
 -- Define in SQL
-DEFINE FUNCTION sql.concat "SELECT :a || :b" PARAMETERS [a,b] LANGUAGE sql;
+DEFINE FUNCTION my.concat "SELECT :a || :b" PARAMETERS [a,b] LANGUAGE sql;
 
 -- Define in JavaScript
 DEFINE FUNCTION js.power "return Math.pow(x, y)" PARAMETERS [x,y] LANGUAGE js;
@@ -208,12 +225,12 @@ DEFINE FUNCTION cypher.shortestPath
   PARAMETERS [from, to] LANGUAGE opencypher;
 
 -- Call all from Cypher
-RETURN sql.concat('Hello', ' World') AS greeting,
+RETURN my.concat('Hello', ' World') AS greeting,
        js.power(2, 10) AS power,
        cypher.shortestPath('#1:0', '#1:100') AS pathLen;
 
 -- Call all from SQL
-SELECT `sql.concat`('foo', 'bar') AS str,
+SELECT `my.concat`('foo', 'bar') AS str,
        `js.power`(3, 3) AS cube,
        `cypher.shortestPath`('#1:0', '#1:100') AS dist;
 ----
@@ -302,9 +319,9 @@ database.getSchema().registerFunctionLibrary(
         com.example.MathFunctions.class.getMethod("sum", Integer.TYPE, Integer.TYPE)));
 ----
 
-NOTE: A library name can be registered only once. Re-registering the same name throws `IllegalArgumentException`. Remove it first with `database.getSchema().unregisterFunctionLibrary("math")`. _(Since v26.10.2)_ unregistering a library defined in SQL, JavaScript or openCypher (one saved with the schema) is saved too, so it survives a reopen, and under HA it is replicated and must run on the leader: on a follower it throws `ServerIsNotTheLeaderException`. Unregistering a Java library like the one above changes only the open database, since such a library is never saved. In v26.10.1 and earlier the removal was never saved, so the library came back on the next open.
+NOTE: A library name can be registered only once. Re-registering the same name throws `IllegalArgumentException`. Remove it first with `database.getSchema().unregisterFunctionLibrary("math")`. _(Since v26.10.2)_ unregistering a library defined in SQL, JavaScript or openCypher (one saved with the schema) is saved too, so it survives a reopen, and under HA it is replicated and must run on the leader: on a follower it throws `ServerIsNotTheLeaderException`. Unregistering a Java library like the one above changes only the open database, since such a library is never saved.
 
-If a class has overloaded public methods (e.g. `format(String)` and `format(String, int)`), every overload is registered and the matching one is picked at call time by the number and, if needed, the type of the arguments passed - including varargs and standard Java numeric widening (an `int` argument matches a `long` parameter, for example). When several overloads accept the arguments, the one with the narrowest primitive parameters wins, as in Java: `twice(int)` over `twice(long)` for an `int` argument, `scale(long)` over `scale(double)` (v26.9.1). A call that no overload accepts more specifically than the others (e.g. both `format(Object)` and `format(String)` for a `String` argument, whose reference types are not ranked) is rejected as ambiguous rather than silently picking one.
+If a class has overloaded public methods (e.g. `format(String)` and `format(String, int)`), every overload is registered and the matching one is picked at call time by the number and, if needed, the type of the arguments passed - including varargs and standard Java numeric widening (an `int` argument matches a `long` parameter, for example). When several overloads accept the arguments, the one with the narrowest primitive parameters wins, as in Java: `twice(int)` over `twice(long)` for an `int` argument, `scale(long)` over `scale(double)`. A call that no overload accepts more specifically than the others (e.g. both `format(Object)` and `format(String)` for a `String` argument, whose reference types are not ranked) is rejected as ambiguous rather than silently picking one.
 
 Once registered, call the function from any query language using the `library.name` form:
 
@@ -411,6 +428,8 @@ After the server starts, the functions are available from SQL, Cypher and the ot
    - Java functions provide the best performance
 
 5. **Error Handling**: Functions should handle null inputs gracefully
+
+6. **Recursion Depth**: A function may call itself, but the user functions and <<sql-triggers,triggers>> running inside one another on a thread are limited to `arcadedb.userCodeMaxNesting` levels (default 32). A deeper call is refused with a `CommandSemanticException` (HTTP 400) instead of overflowing the thread stack. A recursive function that legitimately needs more levels needs the setting raised, together with the thread stack size (`-Xss`). _(Since v26.12.1)_
 
 ===== Advantages Over Neo4j
 

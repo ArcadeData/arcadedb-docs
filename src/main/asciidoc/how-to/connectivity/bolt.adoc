@@ -22,7 +22,7 @@ The BOLT protocol implementation supports:
 
 ===== Choosing a protocol for low latency
 
-For single-row reads and writes from Python on the same host, a community measurement (ArcadeDB 26.10.1, loopback, one connection) ranked the options as follows, relative to HTTP with a persistent connection (lower is faster):
+For single-row reads and writes from Python on the same host, a community measurement (loopback, one connection) ranked the options as follows, relative to HTTP with a persistent connection (lower is faster):
 
 [%header,cols="2,1"]
 |===
@@ -116,10 +116,8 @@ bin/server.sh -Darcadedb.server.plugins="Bolt:com.arcadedb.bolt.BoltProtocolPlug
 A BOLT connection can only use the databases its user has access to, as with every other ArcadeDB protocol:
 
 * Selecting a database the user has no access to (in the session, `RUN` or `BEGIN`) fails with `Neo.ClientError.Security.Forbidden`. The same error is returned for a database that does not exist, so a user cannot discover which databases the server hosts. The default database is checked the same way.
-* `SHOW DATABASES` lists only the databases the user has access to (plus the virtual `system` entry). _(Since v26.11.1)_ the list includes the databases that are on disk but not open (not opened at startup, or closed for idleness, see <<server-idle-databases,Closing idle databases>>), and the connection that names no database while `arcadedb.bolt.defaultDatabase` is not set picks the first database the user is granted among them too. The first request on such a database opens it.
+* `SHOW DATABASES` lists only the databases the user has access to (plus the virtual `system` entry). _(Since v26.11.1)_ the list includes the databases that are on disk but not open (not opened at startup, or closed for idleness, see <<server-idle-databases,Closing idle databases>>), and the connection that names no database while `arcadedb.bolt.defaultDatabase` is not set picks the first database the user is granted among them too. The first request on such a database opens it. _(Since v26.12.1)_ `SHOW DATABASES <name>`, with the name plain, in backticks or as a `$parameter`, answers only the database of that name, and no row when there is none, as `SHOW DATABASES WHERE name = <name>` does; text after the keywords that is no name (`SHOW DATABASES garbage garbage`) is a `Neo.ClientError.Statement.SyntaxError`, and a longer word such as `SHOW DATABASESX` is no `SHOW DATABASES` at all. `SHOW DEFAULT DATABASE` and `SHOW HOME DATABASE` are not supported.
 * <<cypher-show-indexes,`SHOW INDEXES`>>, <<cypher-show-constraints,`SHOW CONSTRAINTS`>>, `CALL db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` and `db.schema.visualization()` hide the types the user is not allowed to read.
-
-_(Since v26.10.1; before, these commands were not filtered by the user's permissions.)_
 
 _(Since v26.10.2.)_ The user is checked again on every request, so a user deleted, given a new password or stripped of a database grant after the connection logged in loses access on its next request. See <<server-wire-session-revalidation,User changes on open connections>>.
 
@@ -454,6 +452,64 @@ try (Transaction tx = session.beginTransaction()) {
 Each open result holds server-side resources until you read it to the end or discard it, so a single connection may
 keep at most `arcadedb.bolt.maxOpenStreams` of them open at once (1024 by default, far more than any driver uses).
 
+`DISCARD n` discards the next `n` records of a result and, like `PULL n`, keeps it open (`has_more = true`) while records
+remain, so a following `PULL` or `DISCARD` reads on from there, as Bolt 4.0 and later define it. `DISCARD` with `n = -1`
+discards the rest. _(Since v26.12.1; before, any `DISCARD` discarded every remaining record and closed the result.)_
+
+[[bolt-query-admission]]
+====== Waiting for a query slot
+
+_(Since v26.12.1.)_ The <<query-admission-gate,query admission gate>> (`arcadedb.queryMaxConcurrent`) admits each `RUN`,
+and each `PULL` or `DISCARD` that reads a result on, on its own:
+
+* A result left open holds no query slot between two messages.
+* When the server is busy, a `PULL` or `DISCARD` can wait for a slot, as a `RUN` does. It is answered with a transient
+  error (`Neo.TransientError.*`) if it waits longer than `arcadedb.queryQueueTimeout` or finds
+  `arcadedb.queryQueueMaxSize` requests already waiting. The result is then closed, and an explicit transaction fails as
+  after any other error in it.
+* A large `PULL` reads its rows in batches of about 64 KB and takes a slot for each batch, so that error can also arrive
+  after some of its rows.
+* A write runs to its end at `RUN`, so pulling or discarding the rows it returns takes no slot.
+
+Managed transactions (`executeRead`/`executeWrite`) retry a transient error by themselves. Otherwise, drop the rows
+already received and run the query, or the whole explicit transaction, again.
+
+[[bolt-access-mode-timeout]]
+====== Access mode and transaction timeout
+
+_(Since v26.12.1.)_ The access mode and the timeout a driver declares are enforced:
+
+* **Access mode**: a write sent in a READ transaction (`BEGIN` with mode `r`, which is what `session.executeRead` and a
+  session opened with `AccessMode.READ` send) or as a READ auto-commit query (`RUN` with mode `r`) is refused before it
+  runs with `Neo.ClientError.Statement.AccessMode`, as Neo4j does.
+* **Transaction timeout**: the `tx_timeout` sent with `BEGIN` (`TransactionConfig.withTimeout()` in the drivers) bounds the
+  whole explicit transaction. A statement that runs past what is left of it is stopped with
+  `Neo.ClientError.Transaction.TransactionTimedOut`, and a `COMMIT` after the timeout is refused with the same code and the
+  transaction is rolled back. The `tx_timeout` of an auto-commit `RUN` bounds that query. The timeout is enforced through
+  the engine's command timeout (`arcadedb.command.timeout`): when both are set, the earlier one wins.
+
+[source,java]
+----
+// Refused with Neo.ClientError.Statement.AccessMode
+session.executeRead(tx -> tx.run("CREATE (n:Person {name: 'Heidi'})").consume());
+
+// The whole transaction must finish within 5 seconds
+try (Transaction tx = session.beginTransaction(TransactionConfig.builder().withTimeout(Duration.ofSeconds(5)).build())) {
+    tx.run("MATCH (p:Person) SET p.checked = true");
+    tx.commit();
+}
+----
+
+Before v26.12.1 both were ignored: a write ran in a READ transaction, and `tx_timeout` had no effect.
+
+[[bolt-autocommit-commit-point]]
+====== When an auto-commit write commits
+
+An auto-commit write commits when its `RUN` executes, not at the end of its result stream as the Bolt specification
+says, so a `RESET` or a dropped connection between `RUN` and `PULL` does not roll it back. This is deliberate: ArcadeDB runs
+an auto-commit write as one transaction with server-side retry on MVCC conflicts, which deferring the commit would give up.
+The official drivers send `PULL` right after `RUN`, so ordinary driver use is unaffected, and so are explicit transactions.
+
 [[bolt-terminate]]
 ===== Listing and terminating running statements
 
@@ -498,6 +554,10 @@ try (Session read = driver.session(SessionConfig.builder()
 }
 ----
 
+Every completed transaction hands the client a bookmark: an explicit transaction answers it at `COMMIT`, an auto-commit query (a bare `session.run(...)`, a read included) in the summary that ends its result stream, so `Session.lastBookmarks()` is not empty after it. Bookmarks are strictly increasing across the server, so two transactions that finish in the same millisecond never share one. Treat the value as opaque and pass it back unchanged. _(Since v26.12.1; before, an auto-commit query returned no bookmark, so `lastBookmarks()` stayed empty after it, and two transactions finishing in the same millisecond could share one.)_
+
+A bookmark the server did not issue (a corrupt one, one made by another product, or a value that is not a string) is refused with `Neo.ClientError.Transaction.InvalidBookmark`, on `BEGIN`, on an auto-commit `RUN` and on `ROUTE` alike. The connection is then in the FAILED state until the driver sends `RESET`, and the refused message starts nothing: a `ROUTE` with such a bookmark gets no routing table. An empty bookmark list, or none, is accepted. _(Since v26.12.1; before, `ROUTE` ignored its bookmarks and answered a routing table whatever they held.)_
+
 [[bolt-datatypes]]
 ===== Data Type Mapping
 
@@ -528,12 +588,16 @@ Server errors are mapped to Neo4j-style structured status codes so driver-side e
 | `Neo.ClientError.Security.Unauthorized` | authentication failed or credentials were missing
 | `Neo.ClientError.Security.Forbidden` | an operation is not permitted for the user, including selecting a database the user has no access to (see <<bolt-access-control,Access Control>>)
 | `Neo.ClientError.Statement.SyntaxError` | the Cypher statement failed to parse, or calls a function that does not exist (`Unknown function 'apoc.coll.sortMulti'`). A namespaced function, which may be a user-defined one, is checked before the statement runs; before v26.11.1 an unknown one failed while running, with `UnknownError`
-| `Neo.ClientError.Statement.SemanticError` | the statement parsed but is semantically invalid
+| `Neo.ClientError.Statement.SemanticError` | the statement parsed but is semantically invalid, or names a type, an index, a property or another schema object that does not exist. Since v26.12.1 the missing-object cases are all `SemanticError`; before, many were `UnknownError`
+| `Neo.ClientError.Procedure.ProcedureNotFound` | a `CALL` (or `OPTIONAL CALL`) of a procedure that does not exist. Since v26.12.1; before, `UnknownError`
+| `Neo.ClientError.Statement.AccessMode` | a write sent in a READ transaction or a READ auto-commit query (see <<bolt-access-mode-timeout,Access mode and transaction timeout>>). Since v26.12.1; before, the write ran
 | `Neo.ClientError.Statement.TypeError` | a value cannot be stored in a property (a map, or a list containing one, see <<cypher-compatibility,Map-Valued Properties>>), or an operation met a value of a type it is not defined for while the query ran: a property read off a list (`UNWIND [[1]] AS l RETURN l.x`), an index into a value that is no list. Since v26.11.1 the runtime cases are `TypeError` too; before, `UnknownError` or `ArgumentError`
 | `Neo.ClientError.Transaction.TransactionNotFound` | a transaction reference is unknown
-| `Neo.ClientError.Schema.ConstraintValidationFailed` | a unique-index (constraint) violation — this is permanent, so drivers should not retry
-| `Neo.ClientError.Schema.IndexWithNameAlreadyExists`, `Neo.ClientError.Schema.ConstraintWithNameAlreadyExists`, `Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists` | a create or rename onto a name already held by an index, by a constraint, or by another schema object (a type, a property, ...). Since v26.11.1; before, `SemanticError` or `UnknownError`
-| `Neo.ClientError.Transaction.TransactionTimedOut` | a query or transaction ran out of time
+| `Neo.ClientError.Schema.ConstraintValidationFailed` | a unique-index (constraint) violation, which is permanent, so drivers should not retry. Since v26.12.1 also a `DELETE` of a node that still has relationships (use `DETACH DELETE`); before, `UnknownError`
+| `Neo.ClientError.Statement.EntityNotFound` | an openCypher statement reads, sets or links a node it deleted earlier in the same statement (`MATCH (n:A) DELETE n RETURN n.x`). Since v26.12.1; before, `UnknownError`
+| `Neo.ClientError.Statement.ExternalResourceFailed` | a `LOAD CSV` URL that cannot be opened or read, such as a file that does not exist. Since v26.12.1; before, `UnknownError`
+| `Neo.ClientError.Schema.IndexWithNameAlreadyExists`, `Neo.ClientError.Schema.ConstraintWithNameAlreadyExists`, `Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists` | a create or rename onto a name already held by an index, by a constraint, or by another schema object (a type, a property, ...). Since v26.11.1; before, `SemanticError` or `UnknownError`. Since v26.12.1 an index or constraint equivalent to an existing one under a different name answers `EquivalentSchemaRuleAlreadyExists`, while a same-name duplicate keeps `IndexWithNameAlreadyExists` / `ConstraintWithNameAlreadyExists`
+| `Neo.ClientError.Transaction.TransactionTimedOut` | a query or transaction ran out of time, including the `tx_timeout` a driver sets (see <<bolt-access-mode-timeout,Access mode and transaction timeout>>)
 | `Neo.ClientError.Transaction.Terminated` | the statement was stopped by `TERMINATE TRANSACTIONS`, `terminate query` or a terminate from Studio; drivers do not retry it (see <<bolt-terminate,Listing and terminating running statements>>). Since v26.10.2
 | `Neo.ClientError.Request.Invalid` | a malformed or out-of-sequence protocol message
 | `Neo.TransientError.Transaction.DeadlockDetected` | a concurrent-modification / lock-timeout conflict — drivers retry managed transactions on this code
@@ -554,13 +618,13 @@ NOTE: In `production` server mode the message of a `FAILURE` raised by the engin
 
 The routing table's time-to-live is controlled by `arcadedb.bolt.routing.ttl` (default 300 s).
 
-A write that reaches a replica and is refused there, rather than forwarded, fails with `Neo.ClientError.Cluster.NotALeader` _(Since v26.10.2)_. The message ends with the leader's Bolt address when the routing table knows one (`Reconnect to the leader at '<address>' (Bolt address) and retry`), otherwise with its HTTP address. A `neo4j://` driver re-routes on this code by itself; a `bolt://` client, which talks to one node only, has to reconnect to the named leader. During an election, when no leader is known yet, the refusal names nobody and keeps the retryable `Neo.TransientError.Transaction.DeadlockDetected`: retry shortly. In 26.10.1 and earlier every such refusal was answered with `DeadlockDetected` and no address, so a driver retried the same replica. See <<ha-leader-refusal>>.
+A write that reaches a replica and is refused there, rather than forwarded, fails with `Neo.ClientError.Cluster.NotALeader` _(Since v26.10.2)_. The message ends with the leader's Bolt address when the routing table knows one (`Reconnect to the leader at '<address>' (Bolt address) and retry`), otherwise with its HTTP address. A `neo4j://` driver re-routes on this code by itself; a `bolt://` client, which talks to one node only, has to reconnect to the named leader. During an election, when no leader is known yet, the refusal names nobody and keeps the retryable `Neo.TransientError.Transaction.DeadlockDetected`: retry shortly. See <<ha-leader-refusal>>.
 
 [NOTE]
 ====
 For clusters where nodes expose the BOLT port on **different** ports, each node's client-reachable BOLT address must be declared using the object form of `arcadedb.ha.serverList` (`host:{raft:..,http:..,bolt:..}`). When omitted, each peer's BOLT address is derived from its Raft host plus this node's BOLT port, which is correct only for homogeneous deployments (for example, a Kubernetes StatefulSet).
 
-When the derived addresses cannot tell two peers apart - nodes that share a host and differ only by port - no routing table is advertised at all, and the node answers ROUTE with itself as READ and ROUTE only, exactly as it does mid-election. Declaring `bolt` is what restores a WRITE entry. See the HA guide, _Client Routing Ports_. _(Since v26.9.1)_
+When the derived addresses cannot tell two peers apart - nodes that share a host and differ only by port - no routing table is advertised at all, and the node answers ROUTE with itself as READ and ROUTE only, exactly as it does mid-election. Declaring `bolt` is what restores a WRITE entry. See the HA guide, _Client Routing Ports_.
 ====
 
 ===== Current Limitations
@@ -568,6 +632,7 @@ When the derived addresses cannot tell two peers apart - nodes that share a host
 * **Authentication**: the `none` scheme is not accepted — ArcadeDB always requires credentials. This is intentional, not a bug.
 * **Type fidelity**: `RID` and `UUID` are returned as strings; `BigDecimal` / oversized `BigInteger` are down-converted to `double`.
 * **Heterogeneous cluster ports**: see the note under <<bolt-routing-ha,Routing and High Availability>>.
+* **Auto-commit commit point**: an auto-commit write commits when its `RUN` executes, not at the end of its result stream; see <<bolt-autocommit-commit-point,When an auto-commit write commits>>.
 
 ===== Troubleshooting
 
@@ -602,4 +667,6 @@ driver = GraphDatabase.driver(uri, auth=auth, encrypted=False)
 
 == Numeric ids
 
-The numeric id of a node or relationship sent over Bolt (`Node.id()` in the 4.x drivers) is the same value the Cypher `id()` function returns, so `MATCH (n) WHERE id(n) = $id` finds the node it came from. It follows the `arcadedb.opencypher.idBucketBits` setting. Ids kept by a client from an earlier version are different and must be read again _(since v26.10.1)_. Prefer `elementId()`, which is the record id (for example `#3:0`).
+The numeric id of a node or relationship sent over Bolt (`Node.id()` in the 4.x drivers) is the same value the Cypher `id()` function returns, so `MATCH (n) WHERE id(n) = $id` finds the node it came from. It follows the `arcadedb.opencypher.idBucketBits` setting. Ids kept by a client from an earlier version are different and must be read again. Prefer `elementId()`, which is the record id (for example `#3:0`).
+
+A relationship of a <<lightweight-edges,lightweight edge type>> has no record. _Since v26.12.1_ it is sent with a negative numeric id derived from its element id, which can never equal the id of a record, and its element id is the same value `elementId(r)` returns (earlier versions failed the query instead of returning it). `id(r)` of such a relationship is `null`, so find it again by its element id, not by the numeric one.

@@ -58,6 +58,16 @@ It is possible only if the subquery does not depend on the context of the parent
 ----
 SELECT FROM Person WHERE father in (SELECT FROM Person WHERE name = 'John' and surname = $parent.$current.surname)
 ----
+
+The same applies to a sub-query written inline as an operand: the right side of `=` or `<`, arithmetic, a function argument or a projection item _(since v26.12.1: before, it ran again for every record of the parent query)_. The following statement runs the sub-query once, not once per `Person`:
+
+[source,sql]
+----
+SELECT FROM Person WHERE age = (SELECT max(age) FROM Person)
+----
+
+This also holds when the sub-query sits inside parentheses or a map literal, such as `+((SELECT max(age) AS m FROM Person)[0].m + 1)+` or `+{'m': (SELECT max(age) FROM Person)}+`, in the projections, the `WHERE`, the `ORDER BY` and the `GROUP BY` of a `SELECT`, and in the `WHERE` of an `UPDATE` or a `DELETE`. A sub-query that reads the parent record through `$parent` still runs once per record. A sub-query inside a `CASE` branch or an array literal item is not moved: it runs only when that branch or item is evaluated.
+
 [discrete]
 
 ====== Refactoring of the WHERE conditions
@@ -91,6 +101,8 @@ name = 'John' AND (
 ----
 
 Sometimes, like in case of full type scan, this is convenient. In other cases it's not. Eg. if `Person` type has an index on `&lt;name, surname&gt;`, the original query can be executed as the union of five index lookups. The query optimizer will create multiple versions of optimized conditions, for different execution plans (see below).
+
+An `OR` is run as one index lookup per branch only when every branch has an index. When a branch has none (`WHERE id = 5 OR n = 7`, with an index on `id` and none on `n`), that branch needs the whole type read anyway, so the statement is one scan of the type filtered by the whole `WHERE` instead of a scan or an index lookup for each branch followed by a `DISTINCT` _(since v26.12.1, issue #12976)_. The scan returns each matching record once, and on a large type it runs in parallel, which the per-branch plan did not. `EXPLAIN` shows one `FETCH FROM TYPE` and no `DISTINCT`. The rows of an `OR` with no `ORDER BY` come in scan order, where they used to come first from the index lookups: no order was ever defined. A branch answered by an index that is not an `LSM_TREE` or `HASH` index (a `FULL_TEXT` index, which matches by the analyzer's tokens where a scan does not), or a branch that calls an indexed function such as `SEARCH_INDEX()`, keeps the per-branch plan.
 [discrete]
 
 ===== Creation of execution plans

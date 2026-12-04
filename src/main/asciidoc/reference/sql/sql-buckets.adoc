@@ -1,5 +1,6 @@
 [[sql-buckets]]
 ==== Buckets
+:description: Manage ArcadeDB buckets, the physical containers that store records, with SQL: CREATE BUCKET, DROP BUCKET and TRUNCATE BUCKET, with syntax and examples.
 
 [[sql-create-bucket]]
 ===== SQL - `CREATE BUCKET`
@@ -53,6 +54,12 @@ DROP BUCKET <bucket-name>|<bucket-id> [IF EXISTS]
 * *`&lt;bucket-id&gt;`* Defines the ID of the bucket you want to remove.
 * *`IF EXISTS`* Prevent errors if the bucket does not exist when attempting to drop it. See <<sql-if-exists-result,here>> for the shape of the result.
 
+A bucket that belongs to a type cannot be dropped: the statement is refused (HTTP `400`) and the bucket keeps its records. Detach
+it first with <<sql-alter-type,`ALTER TYPE ... BUCKET -`>>, or drop the whole type with <<sql-drop-type,`DROP TYPE`>>. _(Since
+v26.12.1, issue #12436. Before, the same refusal was answered with `500`.)_
+
+A type also keeps buckets for its own use, besides the ones that hold its records: the buckets that store the edge lists of a vertex type (`_out_edges` and `_in_edges`), the buckets of a vertex whose edge list is striped, and the bucket paired with a type that has `EXTERNAL` properties. They cannot be dropped on their own, by name or by id, and `IF EXISTS` does not change that: the statement answers with an invalid argument error (HTTP status 400 over HTTP) that names the type and points to <<sql-drop-type,`DROP TYPE`>>, and the bucket is left as it was. They go together with the type, because the records of the type point into them. A bucket that no type owns or keeps any more is dropped as any other bucket. _(Since v26.12.1, issue #14752. Before, dropping one of these buckets was accepted and the edges of the type silently disappeared from every traversal, `CHECK DATABASE` reported them as missing, and `DELETE VERTEX` failed with a `ConcurrentModificationException`.)_
+
 *Examples*
 
 * Remove the bucket `Account`:
@@ -60,6 +67,11 @@ DROP BUCKET <bucket-name>|<bucket-id> [IF EXISTS]
 ----
 ArcadeDB> DROP BUCKET Account
 ----
+
+NOTE: A bucket cannot be renamed or altered (`ALTER BUCKET` was removed in v26.12.1). To move the records of a bucket to
+another one, create the new bucket, copy the records with <<sql-move-vertex,`MOVE VERTEX`>> or `INSERT ... SELECT`, then drop
+the old bucket. A copied record gets a new RID: rewrite the links that point to the old RIDs before `DROP BUCKET`, which
+deletes the source records.
 
 For more information, see:
 
@@ -74,6 +86,8 @@ Deletes all records of a bucket. This command operates at a lower level than the
 
 Truncation is not permitted on vertex or edge types, but you can force its execution using the `UNSAFE` keyword. Forcing truncation is strongly discouraged, as it can leave the graph in an inconsistent state.
 
+A type also keeps buckets for its own use, besides the ones that hold its records: the buckets that store the edge lists of a vertex type, the buckets of a vertex whose edge list is striped, and the buckets paired with a type that has `EXTERNAL` properties. The command does not truncate them, `UNSAFE` or not: it answers with an invalid argument error (HTTP status 400 over HTTP) that names the type, and the buckets are left as they were. They are emptied together with the type, by <<sql-truncate-type,`TRUNCATE TYPE`>> (with `UNSAFE` on a vertex or edge type), and <<sql-check-database,`CHECK DATABASE`>> with `FIX` repairs them. A bucket that no type owns or keeps any more is truncated as any other bucket. _(Since v26.12.1.)_
+
 *Syntax*
 
 ----
@@ -87,8 +101,6 @@ TRUNCATE BUCKET <bucket>
 *Transactions*
 
 As with <<sql-truncate-type,`TRUNCATE TYPE`>>, the command is part of the caller's transaction when one is active - a `ROLLBACK` puts every record back - and owns a transaction of its own, committing one batch of `arcadedb.truncateBatchSize` records at a time, when none is. The result set reports which applied through the `transactional` field.
-
-NOTE: Before v26.9.1 the command always committed as it went, even inside a transaction, so a `ROLLBACK` after a `TRUNCATE BUCKET` recovered at most the records of the last uncommitted batch.
 
 *Examples*
 

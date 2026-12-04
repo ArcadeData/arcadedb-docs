@@ -137,13 +137,30 @@ CREATE INDEX ON Article (title, body) FULL_TEXT
 
 Here `title` uses the English analyzer while `body` falls back to the standard analyzer.
 
+A per-field analyzer applies to the words stored for that field and to every search qualified to it: `title:run` in
+`SEARCH_INDEX()`, `SEARCH_FIELDS(['title'], ...)` and `title CONTAINSTEXT ...`. With the index above, `title:run` finds
+a title containing "Running" and `title:running` does not. A search that names no field reads every property and is
+analyzed with the analyzer of the index, as is the document length used for BM25 scoring. On a one-property index, the
+`<field>_analyzer` of its property replaces the analyzer of the index.
+
+NOTE: Before 26.12.1 the `<field>_analyzer` options were stored but ignored. An index created by an older version with
+one of these options keeps analyzing every property with the analyzer of the index, so it answers exactly as before, and
+the server logs a warning when the database opens. Run `REBUILD INDEX` on it to apply its per-field analyzers.
+
 [[full-text-index-searching]]
 ===== Searching
 
 A full-text index is used by `CONTAINSTEXT` and by the search functions below. Exact comparisons (`=`, `IN`,
 `CONTAINS`, `CONTAINSANY`, `CONTAINSALL` in SQL, property equality in Cypher and Gremlin, `lookupByKey()` in Java) never
 use it, because it matches words rather than whole values: they always return exact matches. Add a regular index on the
-property if you also need fast exact lookups. _(Since v26.10.1.)_
+property if you also need fast exact lookups.
+
+NOTE: A TEXT index (the trigram index of the openCypher `CREATE TEXT INDEX`) is no full-text index for a search, because the terms
+it holds are three-character fragments, not words. `SEARCH_INDEX`, `fulltext.searchIndexMore`, `db.index.fulltext.queryNodes`, and the
+full-text and hybrid search of the HTTP, gRPC and MCP interfaces refuse it by name (`Index 'doc_body' is a TEXT index, not a
+full-text index`), and a search by type name alone neither chooses it nor lists it among the available full-text indexes. Adding a
+TEXT index to a type therefore does not change what a search of its word index returns _(since v26.12.1, issue #15231; before, these
+searches answered with the trigrams and a type with a word index and a TEXT index was refused as ambiguous)_.
 
 [[search-index]]
 ====== SEARCH_INDEX()
@@ -201,7 +218,7 @@ WHERE SEARCH_FIELDS(['title', 'body'], 'database tutorial')
 
 _(since v26.10.2)_: the search is restricted to the given fields. When the index chosen covers more properties than the ones listed, every unqualified clause of the query (a term, a phrase, a prefix, a wildcard, a fuzzy term) is searched in the listed fields only, as if it were written `field:clause` for each of them and ORed; a clause the query qualifies itself keeps its own field. `SEARCH_FIELDS(['title'], 'graph')` on an index over `title, body` is therefore the same search, with the same `$score`, as `SEARCH_INDEX('Article[title,body]', 'title:graph')`, and listing every property of the index is the same as `SEARCH_INDEX` on it. Before v26.10.2 a term found only in an unlisted field matched too.
 
-When several full-text indexes cover the fields, the one over the fewest properties is used. A `SEARCH_FIELDS` condition in `WHERE` is answered by the index, like `SEARCH_INDEX`, with the same lazy loading and pushdowns (see <<full-text-index-limit>>), rather than by a scan of the type.
+When several full-text indexes cover the fields, the one over the fewest properties is used. A TEXT index (the trigram index of the openCypher `CREATE TEXT INDEX`) is never chosen, so it cannot take the search away from a word index on the same property _(since v26.12.1, issue #13934)_. A `SEARCH_FIELDS` condition in `WHERE` is answered by the index, like `SEARCH_INDEX`, with the same lazy loading and pushdowns (see <<full-text-index-limit>>), rather than by a scan of the type.
 
 [[full-text-index-cypher]]
 ====== Cypher: db.index.fulltext.queryNodes()
@@ -218,10 +235,10 @@ ORDER BY score DESC
 
 *Signature:* `db.index.fulltext.queryNodes(indexName, query [, options])`, returning one row per match with `node` and `score` (BM25 relevance, higher is better).
 
-For a full-text index declared on an edge type, use `db.index.fulltext.queryRelationships(indexName, query [, options])`, which yields `relationship` and `score` instead.
+For a full-text index declared on an edge type, use `db.index.fulltext.queryRelationships(indexName, query [, options])`, which yields `relationship` and `score` instead. A `null` index name or query for `queryRelationships`, or an index name that is not a full-text index for `queryRelationships` or `fulltext.searchIndex` (`Index 'Article[id]' is not a full-text index`), is the caller's error: HTTP 400 with a message naming the argument or the index. _(Since v26.12.1, issue #12847; before, it was answered as an internal error, HTTP 500)_
+The same holds for `queryNodes`: a `null` index name or query (`db.index.fulltext.queryNodes(): indexName cannot be null`, `queryString cannot be null`) and an index name that is not a full-text index are HTTP 400. _(Since v26.12.1, issue #12809; before, a `null` was a `NullPointerException` and both were answered as an internal error, HTTP 500)_
 
-Results are ordered by descending score, ties broken by record id, so the optional `options` map can page through them
-_(since v26.10.1)_: `skip` drops that many top rows (default `0`) and `limit` caps the rows returned (default unlimited).
+Results are ordered by descending score, ties broken by record id, so the optional `options` map can page through them: `skip` drops that many top rows (default `0`) and `limit` caps the rows returned (default unlimited).
 Both must be non-negative integers.
 
 [source,cypher]
@@ -234,7 +251,7 @@ RETURN node.title AS title, score
 NOTE: Coming from Neo4j, you may reach for the `analyzer` option. ArcadeDB rejects it with an error rather than ignoring it:
 the analyzer is the one stored in the index metadata when the index was created, and there is no per-query override.
 
-_(since v26.11.1)_: the `where` and `filter` options restrict the matches before `skip` and `limit` apply, as the same options of `db.index.vector.queryNodes` do. A `WHERE` after the `CALL` only sees the rows the procedure returned, so with a `limit` and a filter that rejects the best matches it answers too few rows, or none (Neo4j behaves the same way); the `where` option answers `limit` rows of the filtered matches instead. `where` is a map of property to value (`{tenant: $t}`) or a SQL condition on the record (`'year >= :minYear'`, named parameters only); `filter` is a list of the record ids, or records, the search may answer. A `where` map that a regular index can answer is decided on the matches before any record is loaded; otherwise each match is tested on its record. The scores are those of the unfiltered search.
+_(since v26.11.1)_: the `where` and `filter` options restrict the matches before `skip` and `limit` apply, as the same options of `db.index.vector.queryNodes` do. A `WHERE` after the `CALL` only sees the rows the procedure returned, so with a `limit` and a filter that rejects the best matches it answers too few rows, or none (Neo4j behaves the same way); the `where` option answers `limit` rows of the filtered matches instead. `where` is a map of property to value (`{tenant: $t}`) or a SQL condition on the record (`'year >= :minYear'`, named parameters only, and only statements that read can be nested in it); `filter` is a list of the record ids, or records, the search may answer. A `where` map that a regular index can answer is decided on the matches before any record is loaded; otherwise each match is tested on its record. The scores are those of the unfiltered search.
 
 [source,cypher]
 ----
@@ -286,6 +303,9 @@ SELECT * FROM Article WHERE SEARCH_INDEX('Article[content]', '+java +programming
 -- Excludes documents about python
 SELECT * FROM Article WHERE SEARCH_INDEX('Article[content]', 'java -python')
 ----
+
+An excluded term (`-python`) removes its matches from the group it is written in, as in Lucene: `(java -python) database` still returns a document holding `python database`, through `database`, and `java -(database -tutorial)` keeps a document holding all three words.
+A query or group made only of excluded terms (`-python`) is an ArcadeDB extension: it returns every indexed document that does not match them _(since v26.12.1: before, `java -python` returned every document of a bucket holding no `java`, less the `python` ones, and an excluded term inside a group removed its matches from the whole query)_.
 
 ====== Phrase Queries
 
@@ -344,6 +364,9 @@ SELECT * FROM Article WHERE SEARCH_INDEX('Article[title,body]', '+title:"multi m
 
 A qualifier applies to every form of a term, phrases included: `title:"multi model"` matches the phrase in `title` only. A property indexed `BY ITEM` (for example `keywords BY ITEM` on a list) is qualified with its plain name, `keywords:graph`.
 
+An unqualified clause (a term, a prefix, a wildcard, a fuzzy or a regexp term) searches the words of every field and never the field names: `ti*` matches `tiger`, not every record with a `title`. A word that itself holds a colon (the default analyzer keeps `title:java` as one word) is searched by escaping the colon, `title\:java`, while `title:java` searches `java` in `title` only.
+_(Since v26.12.1: before, an unqualified prefix such as `ti*` also matched every record with a non-empty field whose name starts with it, and `title:java` also matched a record holding the text `title:java` in another field. An index created before v26.12.1 keeps words of the form `<property>:...` in the old form until `REBUILD INDEX <name>`; the wrong prefix, wildcard, fuzzy and regexp answers are fixed with no rebuild.)_
+
 ====== Boosting Terms (Caret)
 
 Append `^N` to a term, phrase, field-qualified term, or parenthesized group to weight it more (or less, with `N < 1`) when scoring.
@@ -385,6 +408,36 @@ WHERE SEARCH_INDEX('Article[title,body]', '(title:java OR title:python)^3 body:c
 ----
 
 The query-time caret combines multiplicatively with any configured per-field boost (see <<full-text-index-scoring>>): the effective weight is `caret * field_boost`.
+
+====== Query Size Limits
+
+_(Since v26.12.1)_ A query is checked before it runs. One that goes past the bounds below is refused with an `Invalid search query` error, the same as a query with a syntax error, on every search surface (`SEARCH_INDEX`, `SEARCH_FIELDS`, `db.index.fulltext.queryNodes()`).
+
+[%header,cols="1,1,4"]
+|===
+| Bound | Limit | What is counted
+
+| Parentheses
+| 64
+| Levels of parentheses the text of the query opens one inside another. A parenthesis inside a quoted phrase, a regexp or a range, or escaped with a backslash, is not counted, and groups that follow one another nest nothing.
+
+| Groups
+| 16
+| Levels of groups the parsed query nests. A boosted group or term (`(java python)^2`) is one more level, and so is the OR over the fields that `SEARCH_FIELDS` adds around each clause. A group of one clause is the clause, so `((java))` nests no group.
+
+| Clauses
+| 16384
+| Clauses in the whole query, the groups among them.
+|===
+
+A query written by hand stays far below these bounds, and a query within them answers what it always did.
+
+====== Clauses That Are Not Supported
+
+Lucene's syntax has two clauses that ArcadeDB's full-text search does not evaluate: a range (`[a TO d]`, `{a TO c}`, with or without a field, as in `title:[a TO d]`) and the match-all clause (`*:*`).
+_(Since v26.12.1)_ A query holding one, alone or anywhere inside a larger query, is refused with an `Invalid search query` error that names the clause (HTTP 400 over HTTP), on every search surface (`SEARCH_INDEX`, `SEARCH_FIELDS`, `db.index.fulltext.queryNodes()`).
+_(Before v26.12.1 the clause was dropped without a word: an `AND` holding one answered nothing, and an exclusion such as `java -title:[a TO c]` excluded nothing.)_
+A range inside a quoted phrase is just words of the phrase, and is not refused.
 
 [[full-text-index-scoring]]
 ===== Relevance Scoring
@@ -493,6 +546,15 @@ WHERE SEARCH_INDEX('Article[content]', 'java database') = true
 ORDER BY $score DESC LIMIT 20
 ----
 
+_(since v26.12.1)_: a filter ANDed with `SEARCH_INDEX` or `SEARCH_FIELDS` that no index decides (`AND deleted_at IS NULL`, `AND n > 5`) no longer disables the `LIMIT` pushdown. The search starts from the best `SKIP + LIMIT` matches and, when the filter rejects some of them, goes on past them in the same order (descending `$score`, then RID) until the `LIMIT` is reached, so no sort runs after the filter and the query costs about the rows it returns rather than every match. When it has to go on, it reuses the postings it already read rather than reading the index again. The rows, their order and their scores are those of the complete search. `EXPLAIN` shows `(best N needed)` on the fetch step, followed by the filter. A filter that itself runs a full-text search (a second `SEARCH_INDEX` or `SEARCH_FIELDS`, also nested as in `ifnull(SEARCH_INDEX(...), false) = true`), calls a function the engine does not ship, or holds a subquery, keeps the previous plan: no pushdown, and an `ORDER BY $score DESC` sorts every row.
+
+[source,sql]
+----
+SELECT title, $score FROM Article
+WHERE SEARCH_INDEX('Article[content]', 'java database') = true AND deleted_at IS NULL
+ORDER BY $score DESC LIMIT 20
+----
+
 _(since v26.10.2)_: the `@rid` conditions ANDed with the search (`=`, `<>`, `<`, `\<=`, `>`, `>=`, `IN`, `NOT IN` against a literal, a parameter or a variable computed by a global `LET`) are decided on the matches' RIDs before any record is loaded, and no longer count as a filter that disables the `LIMIT` pushdown. With `ORDER BY @rid` (ascending or descending) the matches come back in RID order without a sort, so a `LIMIT` loads only the rows of the page. Together they make keyset pagination over a full-text result cost one page per page, rather than every match past the cursor. `EXPLAIN` shows the conditions as `RID FILTER` and the order as `ORDER BY @rid ASC (first N needed)`:
 
 [source,sql]
@@ -515,7 +577,7 @@ WHERE SEARCH_INDEX('Doc[content]', :q) = true AND tenant = :t
 ORDER BY $score DESC LIMIT 10
 ----
 
-_(since v26.10.2)_: an `OR` of searches (`SEARCH_INDEX(...) = true OR SEARCH_INDEX(...) = true`, `SEARCH_FIELDS` included) with no `ORDER BY` or exactly `ORDER BY $score DESC` is answered best first across all of them: the searches are merged by `$score` as their rows are read, instead of being run one after the other, deduplicated and sorted. A `LIMIT` therefore loads about the rows it returns rather than every match of every index, and without an `ORDER BY` the second index contributes to the first rows too, instead of only once the first one has none left. A record matched by several searches comes back once, with the best of its scores (the scores of different indexes are compared as they are, as `ORDER BY $score DESC` always compared them). A filter ANDed with the `OR` (`(... OR ...) AND lang = 'en'`) keeps the merge, but then the searches are not cut to the best `SKIP + LIMIT` matches. `EXPLAIN` shows `MERGE BY $score DESC` with one branch per search, each with `(best N needed)` when the `LIMIT` is pushed down:
+_(since v26.10.2)_: an `OR` of searches (`SEARCH_INDEX(...) = true OR SEARCH_INDEX(...) = true`, `SEARCH_FIELDS` included) with no `ORDER BY` or exactly `ORDER BY $score DESC` is answered best first across all of them: the searches are merged by `$score` as their rows are read, instead of being run one after the other, deduplicated and sorted. A `LIMIT` therefore loads about the rows it returns rather than every match of every index, and without an `ORDER BY` the second index contributes to the first rows too, instead of only once the first one has none left. A record matched by several searches comes back once, with the best of its scores (the scores of different indexes are compared as they are, as `ORDER BY $score DESC` always compared them). A filter ANDed with the `OR` (`(... OR ...) AND lang = 'en'`) keeps the merge; before v26.12.1 the searches were then not cut to the best `SKIP + LIMIT` matches, since then each one starts from them and goes on past them in order when the filter rejects rows. `EXPLAIN` shows `MERGE BY $score DESC` with one branch per search, each with `(best N needed)` when the `LIMIT` is pushed down:
 
 [source,sql]
 ----
@@ -611,6 +673,8 @@ ORDER BY $similarity DESC
 | map
 | Optional MLT tuning options (see <<full-text-index-mlt-config>>). Unknown keys are rejected.
 |===
+
+A TEXT index (the trigram index of the openCypher `CREATE TEXT INDEX`) is never chosen: the terms of a record in it are its trigrams, not its words _(since v26.12.1, issue #13934)_.
 
 ====== Multiple Source Documents
 

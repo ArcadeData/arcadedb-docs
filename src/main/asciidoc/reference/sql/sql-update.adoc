@@ -14,9 +14,14 @@ UPDATE <type>|BUCKET:<bucket>|<recordID>
   [RETURN <returning> [<returning-expression>]]
   [WHERE <conditions>]
   [LIMIT <max-records>] [BATCH <batch-size>] [TIMEOUT <MilliSeconds>]
+  [RETURNING <returning-expression>]
 
 ----
 
+* *`BUCKET:<bucket>`* Restricts the update to the records of one bucket, given by name or id. The name can also be an
+input parameter, `BUCKET::name` or `BUCKET:?`, also with `UPSERT`, which then creates the record in that bucket. An
+unknown bucket is refused with an error that names it. _(Since v26.12.1, issue #12480: earlier versions failed with a
+`NullPointerException` on a bucket parameter.)_
 * *`SET`* Defines the fields to update. On an edge, `SET @in = <rid>` / `SET @out = <rid>` re-points the edge to another
 vertex. The other metadata names (`@rid`, `@type`, `@cat`, `@props`, `@this`) are not properties and are refused
 (since v26.10.2: earlier versions stored them as properties no query could read back, and reported the record as
@@ -27,6 +32,13 @@ two columns and `UPDATE T SET b = 7, a = b` gives `a` the old value of `b` (_sin
 left to right, so a later item saw the new value of an earlier one and the swap left both columns equal).
 Two items on the same property still apply in order, and a compound operator extends the value its property holds by then: `SET a = 1, a += 2` gives 3.
 * *`REMOVE`* Removes an item in collection and map fields or a property.
++
+A property holding an `ARRAY_OF_*` value (such as `ARRAY_OF_LONGS`, which is what a list of numbers nested in a map
+parameter sent over HTTP becomes) is a list for `SET l += x`, `SET l -= x`, `l + [x]`, `l - x`, `REMOVE l[i]` and
+`REMOVE l = x`. The changed value is stored as a `LIST`, or as an array again on a property declared with an `ARRAY_OF_*`
+type; a `REMOVE` that takes nothing out leaves the array as it is. A `BINARY` value is not a list. _(Since v26.12.1,
+issue #12896: before, `SET l += 3` stored a string made of the array's identity, `SET l -= 1` removed the property and
+both `REMOVE` forms failed.)_
 * *`CONTENT`* Replaces the record content with a JSON document.
 * *`MERGE`* Merges the record content with a JSON document. Like `CONTENT`, a key starting with `@` is metadata and is
 skipped, except an edge's `@in` / `@out`, which re-point it. So a document read back as JSON, `@rid`, `@type` and `@cat`
@@ -41,10 +53,26 @@ Practically `UPSERT` means: `UPDATE` if the `WHERE` condition is fulfilled, othe
 ** `COUNT` Returns the number of updated records. This is the default return operator.
 ** `BEFORE` Returns the records before the update.
 ** `AFTER` Return the records after the update.
+
++
+NOTE: _(Since v26.12.1)_ The rows `RETURN BEFORE`, `RETURN AFTER` and `RETURNING` answer are all held in memory before
+the first one is returned, so they count against the query memory limits,
+<<setting-table,`queryMaxHeapElementsAllowedPerOp`>> and `queryMaxHeapRAM`, until the result set is closed. A statement
+that needs more fails with an error that names the setting. `COUNT` holds no such rows. `BATCH` splits the transaction,
+not the answer: the rows of every batch are held, and a statement that fails on a limit keeps the batches it had already
+committed.
 * <<filtering,`WHERE`>> Defines the subset of records to be updated.
++
+NOTE: When a concurrent transaction commits a change to a record after the `UPDATE` read it and before it wrote it, the
+`WHERE` is evaluated again on the record as committed, and the record is skipped if it no longer matches. An `UPSERT` that
+loses its record this way fails with a retryable `ConcurrentModificationException` instead. So of two concurrent
+`UPDATE ... WHERE claimed IS NULL` on one record, only one updates it. The same holds when the source is a `SELECT` of records,
+as in `UPDATE (SELECT @rid, claimed FROM Job WHERE id = :id) SET claimed = :me WHERE claimed IS NULL`: the `WHERE` of the
+`SELECT` and the one of the `UPDATE` are both evaluated again. See <<conditional-updates,conditional updates>>.
+_(Since v26.12.1, issues #11818 and #12593.)_
 * `LIMIT` Defines the maximum number of records to update.
 +
-NOTE: Since 26.10.1, when an index serves the `WHERE` and the statement changes a property of that index (for example
+NOTE: When an index serves the `WHERE` and the statement changes a property of that index (for example
 `UPDATE V SET a = a + 10 WHERE a BETWEEN 0 AND 1000`), the set of records to update is fixed before the first one is
 changed. Each record is updated once, even when its new key falls inside the range. Records are then updated in storage
 order rather than in index order, which can change the order of the rows returned by `RETURN BEFORE` and `RETURN AFTER`.
@@ -55,9 +83,18 @@ leaves the records committed up to the last batch boundary in place. For the sam
 a transaction opened by your application makes that transaction no longer atomic either, and a rollback
 cannot undo what the batches already committed. A `transaction()` block with retries does not retry in that
 case: the conflict is propagated to your application instead, since repeating the block would apply the
-already committed records a second time. Since 26.10.1 a SQL Script
+already committed records a second time. A SQL Script
 <<sql-script-commit,`BEGIN ... COMMIT RETRY <n>`>> block behaves the same way.
 * `TIMEOUT` Defines the time you want to allow the update run before it times out.
+* `RETURNING` PostgreSQL's trailing form of `RETURN AFTER`: returns the records as the update left them, projected by
+`<returning-expression>` (`RETURNING *` for all their properties). `RETURN` and `RETURNING` cannot be combined in the same
+statement. _(Since v26.12.1, issue #11392.)_
+
+A clause keyword (`WHERE`, `LIMIT`, `SKIP`, `OFFSET`, `FETCH`, `WHILE`, `RETURNING`, `AS`, and a lone `ORDER` or `GROUP`) that is the whole
+`RETURN` or `RETURNING` projection, or an alias of one of its items written without `AS`, is a syntax error and nothing is updated: in
+`UPDATE Profile SET a = 1 RETURN AFTER WHERE` the word was read as the property to return, and the statement ran on every record. The same
+holds for `RETURN AFTER WHERE active`, where the bare name `active` is not a condition. Write a condition that is more than a bare name
+(`WHERE active = true`), or use `AS` or backticks to return a property with such a name. _(Since v26.12.1, issue #13439.)_
 
 *Examples*
 
@@ -101,6 +138,15 @@ Remove addresses based in the city of Rome:
 ArcadeDB> UPDATE Account REMOVE addresses = addresses[city = 'Rome']
 ----
 
+This works on a list of links, of embedded documents and of maps. A map can also be removed by writing it: it removes the
+first element of the list equal to it, entry by entry (`{'city': 'Rome'}` removes `{'city': 'Rome'}`, not
+`{'city': 'Rome', 'zip': '00100'}`). _(Since v26.12.1; before, a list of maps was left unchanged and the keys of the map
+were removed from the list instead)_
+
+----
+ArcadeDB> UPDATE Account REMOVE addresses = {'city': 'Rome'}
+----
+
 * Update to remove a value, filtering based on position in the collection.
 
 ----
@@ -108,6 +154,19 @@ ArcadeDB> UPDATE Account REMOVE addresses = addresses[1]
 ----
 
 This remove the second element from a list, (position numbers start from `0`, so `addresses[1]` is the second element).
+
+The position can also be written on the left side, as a single position, several positions or a range: `REMOVE addresses[1]`,
+`REMOVE addresses[0, 2]`, `REMOVE addresses[1..3]` (the end is excluded, `...` includes it). On a list, a `REMOVE` takes out
+the elements the same selector reads in a `SELECT`. A range is cut to the list (an end past the last element stops at it, a
+range that starts past the end removes nothing), and a position outside the list removes nothing: a negative position
+included, because negative positions do not count from the end. The same position named twice removes its element once.
+_(Since v26.12.1, issue #12914; before, a range removed nothing while the record was reported as updated, a position past the
+end or a negative one answered an `IndexOutOfBoundsException` (HTTP 500), and `addresses[1, 1]` removed the element at 1 and
+then the one that took its place)_
+
+A list can be removed from itself: `UPDATE Account REMOVE addresses = addresses` (also `$current.addresses` and
+`addresses.asList()`) empties it, as writing a copy of the list on the right side does. _(Since v26.12.1; before, a list of
+two elements lost only its first one and a longer list failed with a `ConcurrentModificationException`)_
 
 * Update a map entry
 
@@ -123,15 +182,22 @@ ArcadeDB> UPDATE Account SET settings['theme'] = 'dark'
 ArcadeDB> UPDATE Account SET addresses[0] = 'Foo'
 ----
 
-NOTE: Before 26.10.1 these nested assignments were reported as successful but were never stored. If you relied on them
-on an earlier release, re-check the affected records. Before the same release, a positional assignment on a property
-whose value is a *set* always failed with a `ConcurrentModificationException` and left the value truncated.
+The compound operators `+=`, `-=`, `*=` and `/=` work on a single map key or list position as well: they combine the
+right-hand value with the value already there, exactly as `SET t = t + v` does. A `NULL` right-hand side of `+=` or `-=`
+leaves the target as it is. _(Since v26.12.1, issue #12916: before, they stored the bare right-hand value, so a counter
+kept in a map was reset to the increment on every update and `SET scores[0] += 1` replaced the element with `1`.)_
+
+----
+ArcadeDB> UPDATE Account SET stats.clicks += 1
+ArcadeDB> UPDATE Account SET scores[0] *= 3
+----
 
 NOTE: A positional assignment past the end of a collection, such as `addresses[5] = 'Foo'` on a 3-element list, pads
 the missing positions with `null`. A property whose value is a *set* is the exception: a set cannot hold `null` more
 than once, so several missing positions collapse into one and the value lands right after it -
 `[a, b, c, null, Foo]` rather than `[a, b, c, null, null, Foo]`. Declare the property as `LIST` if every position
-must be addressable.
+must be addressable. On a list, a negative position writes nothing (since v26.12.1, issue #12914: before, it answered an
+`IndexOutOfBoundsException`).
 
 * Update to remove a value from a map
 
@@ -188,6 +254,12 @@ ArcadeDB> UPDATE #7:0 SET gender='male' RETURN AFTER @this
 ArcadeDB> UPDATE #7:0 SET gender='male' RETURN AFTER $current.exclude("really_big_field")
 ----
 
+* The same with the PostgreSQL `RETURNING` clause, at the end of the statement:
+
+----
+ArcadeDB> UPDATE Profile SET nick = 'Luca' WHERE nick IS NULL RETURNING @rid, nick
+----
+
 In the event that a single field is returned, ArcadeDB wraps the result-set in a record storing the value in the field `result`. This avoids introducing a new serialization, as there is no primitive values collection serialization in the binary protocol. Additionally, it provides useful fields like `version` and `rid` from the original record in corresponding fields. The new syntax allows for optimization of client-server network traffic.
 
 For more information on SQL syntax, see <<sql-select,`SELECT`>>.
@@ -212,6 +284,6 @@ ArcadeDB> UPDATE Person SET name = 'Luca', email = 'luca@example.com'
 
 Additional restrictions:
 
-* the `WHERE` condition must be a non-null equality on *every* property of a `UNIQUE` index. A non-unique index, a partial match of a composite index (key prefix), a range, an `IN` list or a null value is rejected with the error "Upsert must involve a UNIQUE index to retrieve the records", because it could create duplicate records. _(Since v26.10.2; in v26.10.1 and earlier an `UPSERT` whose `WHERE` was not a sub-query accepted any index, a non-unique one included, and could create duplicates.)_
+* the `WHERE` condition must be a non-null equality on *every* property of a `UNIQUE` index. A non-unique index, a partial match of a composite index (key prefix), a range, an `IN` list or a null value is rejected with the error "Upsert must involve a UNIQUE index to retrieve the records", because it could create duplicate records. _(Since v26.10.2)_
 * the `WHERE` condition cannot use `OR`. Only an `AND` chain of equality conditions is supported, because each equality term is also reused as the initial value of the property when a new record has to be created.
-* `UPSERT` is not available on edge types. To create an edge only if it does not already exist, use <<sql-create-edge,`CREATE EDGE ... IF NOT EXISTS`>>.
+* `UPSERT` is not available on edge types. The statement is refused with an error that names the edge type, whether the target is given as a type or as one of its buckets, also when a matching edge already exists, and nothing is written (`EXPLAIN` refuses it too). To create an edge only if it does not already exist, use <<sql-create-edge,`CREATE EDGE ... IF NOT EXISTS`>>. _(Since v26.12.1)_

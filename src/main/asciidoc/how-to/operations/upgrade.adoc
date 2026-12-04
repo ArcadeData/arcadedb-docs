@@ -17,6 +17,431 @@ This section lists behavior changes that may require action when upgrading.
 *Action:* none. To use the feature, see <<raf,Real-time Aggregated Facets>> and the <<sql-facets,`FACETS` clause>>. To turn the `GROUP BY` acceleration off, set `columnar.groupByAcceleration` to `false`.
 
 [discrete]
+====== 26.12.1 - With the `groovy` Gremlin engine, statements are sent as commands
+
+With `arcadedb.gremlin.engine` set to `groovy`, every Gremlin statement runs as a Groovy script and counts as one that may write, a plain traversal such as `g.V().count()` included. With `auto`, only a statement the `gremlin-lang` grammar cannot read runs as Groovy. Any other one runs on the `gremlin-lang` engine, and an error it meets is the answer of the request. The default `java` engine is unchanged.
+
+*Impact:* with `groovy`, the query endpoint, `database.query("gremlin", ...)` and the other read-only calls refuse a Gremlin statement as not idempotent, and the MCP `execute_command` tool needs a configuration that allows every operation. An HA follower forwards the statement to the leader, and `command()` with no transaction open keeps its rows in memory until the commit instead of streaming them. With `auto`, a statement the grammar can read gets the error of the `gremlin-lang` engine, such as a parsing error for a parameter of the wrong class.
+
+*Action:* none with the default `java` engine. With `groovy`, send Gremlin statements as commands (`POST /api/v1/command/{database}` or `database.command("gremlin", ...)`), or switch to `java` when the statements do not need Groovy. See <<gremlin-security,Gremlin Security>>.
+
+[discrete]
+====== 26.12.1 - The largest replicated entry of an HA cluster leaves 1KB for the Raft envelope
+
+One replicated entry, such as a transaction, can be as large as the smaller of `arcadedb.ha.appendBufferSize` and `arcadedb.ha.grpcMessageSizeMax`, less 1KB reserved for the Raft envelope. The leader also checks the entries it receives against its own `arcadedb.ha.appendBufferSize`. No new setting is involved.
+
+*Impact:* an entry above that size fails with `ReplicatedEntryTooLargeException`, which is not retryable. With the default settings the limit is 32MB less 1KB.
+
+*Action:* none for most installations. Set `arcadedb.ha.appendBufferSize` to the same value on every node. If an entry is refused, make the transaction smaller, or raise `arcadedb.ha.appendBufferSize` together with `arcadedb.ha.writeBufferSize`. See <<setting-table,`ha.appendBufferSize`>>.
+
+[discrete]
+====== 26.12.1 - The rows an openCypher write or a SQL `UPDATE` answers count against the query memory limits
+
+The rows answered by an openCypher statement that writes, and by a SQL `UPDATE` with `RETURN BEFORE`, `RETURN AFTER` or `RETURNING`, count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM` until the result set is closed. No new setting is involved.
+
+*Impact:* such a statement that answers more rows than these limits allow fails with an error that names the setting. A statement that answers no rows, and an `UPDATE` that answers the number of updated records, hold no such rows.
+
+*Action:* none for most installations. When a large write does not need its rows, leave out the openCypher `RETURN` (or answer an aggregate such as `RETURN count(*)`) and the SQL `RETURN BEFORE`, `RETURN AFTER` or `RETURNING`. Otherwise raise the setting the error names when the heap allows, or split the write into smaller statements. An application that uses the embedded Java API should close the result set once it has read it, which gives its heap back. See <<setting-table,`queryMaxHeapElementsAllowedPerOp`>>.
+
+[discrete]
+====== 26.12.1 - openCypher `LOAD CSV` has a maximum length for a record that spans lines
+
+A record whose quoted field spans several lines can be up to `arcadedb.opencypher.loadCsv.maxRecordLength` characters long (default `16777216`). A double quote opens a quoted field only where a field starts, and the command timeout and the termination of a statement apply while the source is being read.
+
+*Impact:* a statement that reads a longer record fails with an error that names the source, the record number and the setting. With `arcadedb.command.timeout` set, a load that runs past it is stopped while it reads.
+
+*Action:* none for most installations. To load longer records, raise `arcadedb.opencypher.loadCsv.maxRecordLength` or set it to `0` for no limit. For long loads, check the command timeout. See <<cypher-load-csv,LOAD CSV>>.
+
+[discrete]
+====== 26.12.1 - The query heap budget counts nested values for what they hold
+
+The size the query heap budget (`arcadedb.queryMaxHeapRAM`) estimates for what a query buffers includes the lists, maps, arrays and records nested inside its values, at any depth.
+
+*Impact:* a query whose rows hold large nested values is counted against the budget for what they hold, so one that stayed within the budget on an earlier version can now reach it and fail with `QueryHeapBudgetExceededException` or `HeapLimitExceededException`.
+
+*Action:* none for most installations. If such a query is refused, raise `arcadedb.queryMaxHeapRAM` when the heap allows, or carry less in each row. See <<setting-table,`queryMaxHeapRAM`>>.
+
+[discrete]
+====== 26.12.1 - A BOLT `PULL` or `DISCARD` is admitted on its own
+
+The query admission gate now admits each BOLT `RUN`, and each `PULL` or `DISCARD` that reads a result on, separately. An open result holds no slot between two messages, and the rows returned by a write are pulled without one.
+
+*Impact:* when the server is busy, a `PULL` or `DISCARD` can wait for a slot, or be answered with a transient error, as a `RUN` can. A large `PULL` can receive that error after some of its rows.
+
+*Action:* none for managed transactions, which retry it. Other code should be ready to run the query again. See <<bolt-query-admission,Waiting for a query slot>>.
+
+[discrete]
+====== 26.12.1 - A gRPC stream gives its query slot back while it waits for its client
+
+A gRPC `StreamQuery` or `TimeSeriesQuery` now gives its slot of the query admission gate back while it waits for its client to read on, and takes a slot again, in the queue, before it produces the next batch. Before, it kept the slot from the first message to the end of the stream. No new setting.
+
+*Impact:* a stream waiting for its client no longer counts toward `arcadedb.queryMaxConcurrent`, so other requests can run in its place. When the server is busy, a stream can wait for a slot between two batches, and one that finds none within `arcadedb.queryQueueTimeout`, or finds `arcadedb.queryQueueMaxSize` requests already waiting, ends with `ABORTED` after some of its batches.
+
+*Action:* none for most installations. A client that reads a whole stream should be ready to run it again when it ends with `ABORTED`. See <<grpc-stream-admission,Streams and the query slot>>.
+
+[discrete]
+====== 26.12.1 - A PromQL range query spans at most 11,000 steps, and a PromQL evaluation counts against the query memory limits
+
+A PromQL range query (`/prom/api/v1/query_range`) now spans at most 11,000 steps, as in Prometheus. The maximum was 1,000,000. The series and points that a PromQL evaluation holds (range queries, range selectors, instant queries and the SQL `promql()` function) count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and are charged to `arcadedb.queryMaxHeapRAM`. No new setting is involved.
+
+*Impact:* a range query of more than 11,000 steps is answered `400` with `"errorType": "bad_data"`. An evaluation that would hold more elements than `arcadedb.queryMaxHeapElementsAllowedPerOp` allows is answered `400`, and one that finds no room in the heap budget `arcadedb.queryMaxHeapRAM` is answered `503` and can be retried as it is. The SQL `promql()` function fails with the same message.
+
+*Action:* none for most installations. For a wide range, raise `step` or split the range into several queries. For a query that is refused for its size, select fewer series or a narrower range, or raise the setting the error names when the heap allows. See <<timeseries-promql-limits,PromQL memory limits>>.
+
+[discrete]
+====== 26.12.1 - The buffered answer of an HTTP query or command counts against the query memory budget
+
+The rows of a buffered HTTP answer (`application/json`) of `GET /api/v1/query`, `POST /api/v1/query` and `POST /api/v1/command` are charged to the query heap budget (`arcadedb.queryMaxHeapRAM`, half of the JVM maximum heap by default) as they are added to the answer, and the answer stays charged until it has been sent. Any other response body of 256KB or more is charged while it is sent. The NDJSON encoding (`Accept: application/x-ndjson`) holds one row at a time. No new setting is involved.
+
+*Impact:* an answer that does not fit what the other running queries leave of the budget is refused with `503` and can be retried as it is. An answer whose estimated heap is larger than the whole budget fails with `HeapLimitExceededException`, where it was sent before.
+
+*Action:* none for most installations. For a large answer, ask for fewer rows or columns, stream it with `Accept: application/x-ndjson`, or raise `arcadedb.queryMaxHeapRAM` when the heap allows. Setting it to `0` restores the previous behavior, and disables the budget for every other query too. See <<http-answer-memory,Memory taken by an answer>>.
+
+[discrete]
+====== 26.12.1 - Gremlin Server sessions are reserved to `root`
+
+A Gremlin Server session, which the remote `g.tx()` of the TinkerPop drivers opens, is served to the server administrator (`root`) only. Sessionless traversals are unchanged for every user. TinkerPop's `UnifiedChannelizer`, which is accepted outside production mode only, has its own session handling and is not covered.
+
+*Impact:* an application that uses `g.tx()` through the Gremlin Server as another user gets the `UNAUTHORIZED` status with the message `Gremlin sessions are reserved to the server administrator`.
+
+*Action:* send sessionless traversals, each of which is a transaction of its own, or run the Gremlin statements of one transaction with `database.command("gremlin", ...)` between `begin()` and `commit()` of a `RemoteDatabase`. See <<gremlin-sessions,Transactions via Remote Driver>>.
+
+[discrete]
+====== 26.12.1 - `CHECK DATABASE ... COMPRESS` follows the `TYPE` and `BUCKET` scope
+
+`CHECK DATABASE TYPE <type> COMPRESS` and `CHECK DATABASE BUCKET <bucket> COMPRESS` compressed every bucket of the database, whatever the scope. They now compress only the buckets in scope.
+
+*Impact:* a scoped `COMPRESS` does less work, and leaves the rest of the database as it is.
+
+*Action:* a script that relied on a scoped statement to compress the whole database has to run `CHECK DATABASE COMPRESS` without `TYPE` and `BUCKET`. See <<sql-check-database,CHECK DATABASE>>.
+
+[discrete]
+====== 26.12.1 - A DATE parameter over gRPC and PostgreSQL is a date, not a datetime
+
+A date bound as a parameter over gRPC (a `timestamp_value` tagged `date`) or over the PostgreSQL protocol (`date`, OID 1082) reached the engine as an instant, which it reads as a datetime (issue #11956). It is now the calendar date it names, as a Bolt `Date` is. A `datetime` or untagged gRPC timestamp and a PostgreSQL `timestamp` are unchanged.
+
+*Impact:* an openCypher equality on a `DATE` property (`WHERE n.da = $p`) now matches, where it matched no row. A date written to a property the type does not declare is now stored as a `DATE`, not a `DATETIME`, and `RETURN $p` over gRPC is tagged `date`. Values already stored as a `DATETIME` this way stay as they are. A date-tagged timestamp written as a time series tag, or converted to a `STRING`, is now the text `2024-02-29`, not an ISO instant.
+
+*Action:* none for a query that ran; review a query that compared such an undeclared property with a datetime. See <<grpc-messages,gRPC messages>> and <<postgres-column-type-mapping,Column type mapping>>.
+
+[discrete]
+====== 26.12.1 - gRPC `ExecuteCommand` reports one affected record per row, not the sum of the numeric columns
+
+`ExecuteCommandResponse.affected_records` added up every numeric column of every row that was not a record, so a SQL write that returned a projection (`UPDATE ... RETURN AFTER v`, `INSERT ... RETURN k * 100 AS z`) or an openCypher write that returned a column reported the sum of your values, which could be zero or negative (issue #14813). It is now one per row, and the single `{count: N}` row of an `UPDATE` or `DELETE` without `RETURN` still reports N.
+
+*Impact:* a statement that is neither a write nor a record answer, such as `SELECT count(*) AS cnt` sent through `ExecuteCommand`, now reports 1 (one row), not the number it computes. Only a column named `count` is read as a number.
+
+*Action:* none for an `UPDATE`, `DELETE` or `INSERT`. Read a computed number such as `count(*)` from the returned row (`return_rows`), not from `affected_records`. See <<grpc-messages,gRPC messages>>.
+
+[discrete]
+====== 26.12.1 - A user name is checked when a user is created
+
+Creating a user, by any route (Studio, `POST /api/v1/server/users`, the `create user` server command, the console, the Cypher `CREATE USER` statement, or a credential of `arcadedb.server.defaultDatabases` that carries a password), now refuses a name with leading or trailing whitespace, two whitespace characters in a row or a control character, with a message that says why. Any other name is accepted as before. A request that a replica relays to the leader under the name of the user who sent it needs a name made of printable ASCII characters, with no leading or trailing space and no two spaces in a row, and fails with `400` otherwise (see <<ha-security,HA Security>>).
+
+*Impact:* a script that creates users from names it did not trim now fails on a name with a trailing space instead of creating a user under it. A user already stored under a name that creation would now refuse keeps working on the server that holds it. On a cluster, a user whose name has a character outside printable ASCII (an accented letter, for example) gets `400` on a request that a replica must relay to the leader.
+
+*Action:* trim the names a provisioning script passes, and on a cluster name the users that send requests through a replica with printable ASCII characters. See <<users,Security - Users>>.
+
+[discrete]
+====== 26.12.1 - `ts.movingAvg()` refuses a window that is not a whole number of at least 1
+
+`ts.movingAvg(value, window)` read a window of `0` or less, or an options map without `window` (`{}`), as a window of 1, so the "moving average" was the raw, unaveraged series, and truncated a fractional window such as `2.5` to 2 (issue #12755). It now refuses each of them, and `null`, with an error such as `ts.movingAvg() requires a <window_size> of at least 1, but received 0`. A whole window of 1 or more is unchanged, as a number, a numeric string (`'2'`) or `{window: n}`, and a window larger than the data still averages whatever rows there are.
+
+*Impact:* a query whose window came out as `0` or negative (a parameter, or a ratio that rounds to 0), had a fraction, or used `{}`, now fails instead of returning the raw series or a window of another size.
+
+*Action:* pass a whole number of rows, at least 1, as the window. The window is read once, from the first row of the aggregation.
+
+[discrete]
+====== 26.12.1 - openCypher `toString()` refuses a `BINARY` value and `convert.toJson()` writes it as an array
+
+`toString()`, `toStringOrNull()` and `apoc.convert.toJson()` of a `BINARY` value (a byte array, such as a `BINARY` property or a bytes parameter) answered Java's identity text of the array, for example `[B@e044818`, which changes from row to row and from run to run (issue #12780). `toString()` now refuses it with `TypeError: InvalidArgumentValue - toString() cannot convert byte[]`, as it does for a list, `toStringOrNull()` answers `null`, and `toStringList()` answers `null` for such an element. `apoc.convert.toJson()` answers the JSON array of the signed bytes (`[1,-1]`), the text it already gave a byte array inside a map. Indexing into a `BINARY` value is still refused, and its message now says `byte[]` instead of `LIST<ANY>`.
+
+*Impact:* a query that called `toString()` on a `BINARY` value now fails instead of returning the meaningless text, and a value stored from it keeps the old text.
+
+*Action:* none for a query that did not rely on the identity text. To get text from a `BINARY` value, use `apoc.convert.toJson()` or encode it with the SQL function `encode(value, 'base64')`.
+
+[discrete]
+====== 26.12.1 - The `text.*` functions answer what APOC answers
+
+Fifteen `text.*` functions, documented as APOC compatible, answered differently from APOC 5.26 on ordinary input and now answer the same (issue #12104; see <<ext-fns-text,Text Functions>>). The ones a query can notice:
+
+* `text.replace()` and `text.split()` read the second argument as a Java regular expression, where it was literal text. `text.split()` drops the empty pieces at the end (`'a,'` is `['a']`) unless the new third argument `limit` is negative, and `text.split('a.b.c', '.')` is `[]`. The openCypher `replace()` and `split()` and the SQL `.replace()` and `.split()` are unchanged and literal.
+* `text.charAt()` answers the code point (`'hello', 1` is `101`), not the one-character string, and `text.code()` takes a code point and answers the string (`65` is `'A'`), where it answered the code of the first character of its argument.
+* `text.jaroWinklerDistance()` answers the distance, 1 minus the similarity: 0.0 for equal strings.
+* `text.format()` takes its values as one list, `text.format('%s %d', ['a', 1])`, and an optional language for the separators of numbers.
+* `text.snakeCase()` joins the words with `-` (`'fooBarBaz'` is `foo-bar-baz`), `text.slug()` keeps the case and the non-ASCII letters (`'Hello World'` is `Hello-World`), `text.join()` writes a `null` element as `null`, and `text.hexValue()` is upper case and zero-padded (`255` is `00FF`).
+* `text.sorensenDiceSimilarity()` compares the bigrams of each word as a multiset (`'aa'` and `'aaaa'` is 0.5) and takes an optional language tag, `text.camelCase()` and `text.upperCamelCase()` no longer capitalize the first word after a leading separator, and `text.capitalizeAll()` and `text.decapitalizeAll()` split the words at spaces only and trim the result.
+
+*Impact:* a query that used `text.replace()` or `text.split()` with a delimiter that is a regular expression operator (`.`, `|`, `(`, `[`, `$`) matches something else, or fails to compile the pattern. A filter such as `text.jaroWinklerDistance(a, b) > 0.85` now keeps the dissimilar strings. `text.format()` with the values as separate arguments reads the first as the one value and the second as the language, so a format with several specifiers fails. A stored or compared value made with `text.snakeCase()`, `text.slug()` or `text.hexValue()` changes.
+
+*Action:* escape the regular-expression characters of the delimiter (`'\\.'` for a dot) or use the openCypher `split()` and `replace()`, write `text.jaroWinklerDistance(a, b) < 0.15` for `> 0.85`, pass the values of `text.format()` as a list, and regenerate the values made with the changed functions.
+
+[discrete]
+====== 26.12.1 - `create.vNode`, `create.vRelationship`, the `meta.*` procedures and `path.slice()` answer what APOC answers
+
+These functions and procedures, documented as APOC compatible, now answer what APOC 5.26 answers (issue #12109):
+
+* `create.vNode()` and the `nodes` and `relationships` of `meta.graph()` are virtual nodes and relationships, where they were maps with `_type`, `_id` and `_labels` keys. `labels()`, `type()`, `properties()` and `id()` work on them, and `id()` is negative. `create.vRelationship()` reads its arguments in the documented order `(startNode, type, properties, endNode)`, where it read `(startNode, type, endNode, properties)` and failed on the documented order. The `CALL create.vNode(...) YIELD node` and `CALL create.vRelationship(...) YIELD rel` forms answer the element instead of `null`.
+* The third argument of `path.slice()` is a length, where it was an end index: `path.slice(p, 1, 1)` is the second relationship, `path.slice(p, 0, -1)` the whole path, and `path.slice(p)` is accepted.
+* `meta.stats()` yields APOC's columns (`nodeCount`, `relCount`, `labels`, ...), and counts each node once, where a node of a type with supertypes was counted once per supertype. `meta.nodetypeproperties()` and `meta.reltypeproperties()` list the properties found in the data too, not only those declared in the schema, write `nodeType` and `relType` as ``:`Name` ``, and name the value types as APOC does (`Long` and `Double` instead of `Integer` and `Float`). `meta.graph()` answers one relationship per start label, type and end label.
+
+*Impact:* a query that read the `_labels` or other keys of the old maps, called `create.vRelationship()` with the end node third, used `path.slice()` with an end index, or compared `nodeType` or `propertyTypes` with the old values answers differently or fails. `meta.stats()` and `meta.graph()` read every relationship record, so on a large graph they take longer than before.
+
+*Action:* use `labels(n)` and `n.prop` on the virtual elements, pass the end node of `create.vRelationship()` last, pass the length (`end - start`) as the third argument of `path.slice()`, and update the comparisons with the new `nodeType` and `propertyTypes` values. `YIELD value` of `meta.stats()` still works. See <<ext-fns-schema-meta,Schema & Meta Procedures>>, <<create-v-node,create.vNode()>> and <<path-slice,path.slice()>>.
+
+[discrete]
+====== 26.12.1 - An openCypher shortest path from a node to itself answers only a minimum of zero
+
+`shortestPath()` and `allShortestPaths()` whose start and end are the same node answered the zero-length path also when the pattern requires at least one hop: `[*]`, `[*1..]` or a relationship without a quantifier (issue #11913). That path is shorter than the pattern allows. Now only a written minimum of zero (`[*0..]`, `[*0..2]`) answers it; any other pattern has no row for that pair, and in the expression form `shortestPath(...)` returns `null` and `allShortestPaths(...)` an empty list.
+
+*Impact:* a query such as `MATCH (a), (b) MATCH p = shortestPath((a)-[*]->(b))` no longer returns the rows where `a` and `b` are the same node, and a count or a minimum length over such rows changes.
+
+*Action:* write `[*0..]` where the zero-length path of a node to itself is wanted. See <<cypher-compatibility,shortestPath() and Hop Bounds>>.
+
+[discrete]
+====== 26.12.1 - An openCypher pattern predicate over a null variable is false
+
+A pattern predicate such as `WHERE (x)-->()`, `exists((b)-->(x))` or `WHERE NOT (x)-->()` that names a node or relationship variable an `OPTIONAL MATCH` left null treated that variable as any node, so it was true whenever the pattern held somewhere in the graph (issue #13124). It is now false, and its `NOT` true, as Neo4j answers. A variable not in scope at all still stands for any node, and `EXISTS { }` subqueries and pattern comprehensions are unchanged.
+
+*Impact:* rows where the variable is null are no longer kept by the positive predicate and are now kept by `NOT` of it, so an anti-join written as `OPTIONAL MATCH ... WHERE NOT (n)-[:R]-()` returns the rows it used to drop.
+
+*Action:* none, unless a query relied on the old answer.
+
+[discrete]
+====== 26.12.1 - An openCypher hop that ends at a null variable matches nothing
+
+A hop whose end is a node variable an earlier `OPTIONAL MATCH` left null read that variable as unbound and bound a vertex to it (issue #12728): `MATCH (a:A) OPTIONAL MATCH (a)-[:NOPE]->(x) MATCH (a)-[:S]->(x)` returned the vertex `a` points to for `x`, and the same went for the undirected, variable-length, two-hop and quantified path forms, a later `OPTIONAL MATCH`, and `count(x)`. The hop now matches nothing, so a `MATCH` drops the row and an `OPTIONAL MATCH` keeps it with `x` null, as when the null variable is the start of the hop. See <<cypher-optional-match,OPTIONAL MATCH>>.
+
+*Impact:* the rows and counts such a query used to return for a null variable are gone.
+
+*Action:* none, unless a query relied on the old answer.
+
+[discrete]
+====== 26.12.1 - An openCypher hop that ends at a link, a string or a number matches nothing
+
+A hop whose end is a variable an earlier clause bound to something that is not a node (a link read from a property, a string, a number) ignored that value, matched every neighbour and put the neighbour into the variable (issue #13534): `MATCH (b:person {name: 'Bo'}), (c:person {name: 'Cy'}) WITH c, b.mentor AS m MATCH (c)-[:knows]->(m) RETURN m.name` returned every person Cy knows, and the same query ending in `DETACH DELETE m` deleted them. The same went for `OPTIONAL MATCH`, variable-length and quantified paths, `WHERE (c)-[:knows]->(m)`, `EXISTS { }`, `COUNT { }` and pattern comprehensions. The hop now matches nothing, as a bare `(m)` over the same variable already did, so a `MATCH` drops the row, an `OPTIONAL MATCH` keeps it with its variables unchanged, and a pattern predicate over it is false. See <<cypher-optional-match,OPTIONAL MATCH>>.
+
+*Impact:* the rows, counts and deletions such a query used to produce for a variable that holds a non-node value are gone.
+
+*Action:* none, unless a query relied on the old answer.
+
+[discrete]
+====== 26.12.1 - An openCypher hop that reuses a null relationship variable matches nothing
+
+A hop that reuses a relationship variable an earlier `OPTIONAL MATCH` left null read that variable as unbound and matched any relationship (issue #12621): `OPTIONAL MATCH (a)-[r:NOPE]->(b) WITH r MATCH ()-[r]->() RETURN count(*)` counted every relationship of the graph. The same went for a later `OPTIONAL MATCH`, `EXISTS { }` and `COUNT { }`. The hop now matches nothing, as a relationship variable bound to an edge already matched only that edge. See <<cypher-optional-match,OPTIONAL MATCH>>.
+
+*Impact:* the rows and counts such a query used to return for a null relationship variable are gone.
+
+*Action:* none, unless a query relied on the old answer.
+
+[discrete]
+====== 26.12.1 - An openCypher pattern property map that repeats a key matches all of its entries
+
+In the inline property map of a node or relationship pattern of a read clause (`MATCH`, `OPTIONAL MATCH`, a pattern predicate, a pattern comprehension), only the last entry of a key written twice counted (issue #14038): `MATCH (b:B {id: 1, id: 2}) RETURN b.id` answered the node with `id = 2`. Every entry is now a predicate, as in Neo4j, so a repeated key is a conjunction and that query matches nothing. `CREATE` and `MERGE` keep the last value, as before. See <<cypher-match,MATCH>>.
+
+*Impact:* a query that repeats a key in a read pattern, written by hand or generated by a query builder that appends one entry per filter, no longer returns the rows that satisfy only the last entry.
+
+*Action:* none, unless a query relied on the old answer: write the one entry that is meant.
+
+[discrete]
+====== 26.12.1 - In an openCypher type predicate and property type constraint, `INT` is the 64-bit `INTEGER`
+
+`x IS :: INT` and `x IS TYPED INT` read `INT` as `INT32` and were false for every integer a Cypher expression produces, which is always 64-bit (issue #14314). `INT` is now a synonym of `INTEGER`, as in Neo4j, so `1 IS :: INT` is true. `INT32` and `INTEGER32` still name the 32-bit integer, and so does the coordinate type of a vector (`VECTOR<INT>(n)`). See <<cypher-is-typed,IS TYPED data types>>.
+
+*Impact:* `WHERE n.age IS :: INT` now matches the integer values and `IS NOT :: INT` no longer matches all of them. A new `CREATE CONSTRAINT ... REQUIRE n.age IS :: INT` declares a `LONG` property instead of an `INTEGER` one. A constraint created by an earlier release keeps its 32-bit `INTEGER` property and is not migrated.
+
+*Action:* write `IS :: INT32` where the 32-bit integer is meant, in a predicate or in a constraint. To widen a property declared by an earlier release, run `CREATE CONSTRAINT ... REQUIRE n.age IS :: INTEGER` (see <<cypher-is-typed-retype,Re-typing a declared property>>).
+
+[discrete]
+====== 26.12.1 - openCypher `toString()` of a time or a datetime prints the seconds and trims the fraction, as Neo4j 5 does
+
+`toString()` of a `localtime()`, `time()`, `localdatetime()` or `datetime()` used Java's text, which leaves out zero seconds (`10:00`) and keeps the trailing zeros of the fraction (`.500`). It now prints the seconds always and removes the trailing zeros of the fraction: `10:00:00`, `2020-01-01T10:00:00.5Z` (issue #11912). `toStringOrNull()`, `toStringList()`, `convert.toString()` and `apoc.convert.toString()` print the same, and a `java.time` value bound as a parameter prints as the Cypher temporal it stands for.
+
+*Impact:* a key, an id or a comparison built from `toString()` of a time or a datetime changes (`'10:00'` becomes `'10:00:00'`). A temporal value that a query returns, over HTTP or SQL, keeps its text, and string concatenation with a temporal is unchanged.
+
+*Action:* regenerate or normalize stored text that was made with `toString()` of a time or a datetime.
+
+[discrete]
+====== 26.12.1 - openCypher `sum()` of integers past the 64-bit range is a `long overflow`, not a `DECIMAL`
+
+openCypher `sum()` was the SQL `sum()`, which widens an integer total that does not fit a `LONG` to a `DECIMAL`, a type Cypher does not have (one operation later it was an inexact `FLOAT`), while `+`, `-`, `*`, `reduce()` and `abs()` raise `long overflow`. With a `FLOAT` among the values, the type of the answer also depended on the order of the rows (issue #12993). `sum()` now raises `long overflow` when an all-integer total is out of the `LONG` range, as `+` does. A total that overflows on the way and comes back into range (`[9223372036854775807, 1, -1]`) is the exact `INTEGER`, and with a `FLOAT` among the values the answer is a `FLOAT` whatever the order of the rows. SQL `sum()` and `sql.sum()` called from Cypher are unchanged and still widen to a `DECIMAL`.
+
+*Impact:* a Cypher query whose integer `sum()` is past the `LONG` range now fails with `ArithmeticError: long overflow` instead of returning a `DECIMAL`.
+
+*Action:* none for totals that fit a `LONG`. To sum past that range, sum `toFloat()` values, or use the SQL `sum()` (`sql.sum()` from Cypher), which keeps the exact `DECIMAL`.
+
+[discrete]
+====== 26.12.1 - An openCypher `CALL` of an unknown namespaced name no longer runs the SQL function of its last segment
+
+A `CALL` of a namespaced name that is neither a procedure nor a function ran the SQL function named by the last segment of the name, whatever the namespace (issue #12110): `CALL apoc.atomic.concat(n, 'name', 'zz')` ran SQL `concat()`, returned no row and wrote nothing, and `CALL nosuch.max(1, 2)` returned 2. Such a call now fails as an unknown procedure, as in Neo4j. `CALL` of an SQL function by its full name (`CALL abs(-5)`, `CALL vector.neighbors(...)`) is unchanged.
+
+*Impact:* a `CALL anything.max(...)` that relied on the last segment fails with `UnknownProcedureException` (`Neo.ClientError.Procedure.ProcedureNotFound` over Bolt).
+
+*Action:* call the SQL function by its full name or with the `sql.` prefix: `CALL sql.max(1, 2)`. See <<cypher-call,CALL>>.
+
+[discrete]
+====== 26.12.1 - A call by the name of a built-in function always runs the built-in, and `DEFINE FUNCTION` refuses such a name
+
+A SQL or openCypher call by the name of a built-in function (a SQL function, a stateless function such as `util.md5` or `text.indexOf`, a procedure, or a SQL function behind the `sql.` prefix of a Cypher `CALL`) runs the built-in, in any letter case. `DEFINE FUNCTION <library>.<name>` refuses a name that a built-in already uses. No new setting is involved.
+
+*Impact:* a `DEFINE FUNCTION` of such a name fails with an error naming the function. A schema that already holds a function under such a name still loads: the function is skipped with a warning in the server log, an import of a schema counts it as a failure, and it is no longer written back when the schema is saved. A call by that name now runs the built-in.
+
+*Action:* give the function a name that no built-in uses, for example `util.shout` in place of `util.md5`, and update the queries that call it. See <<user-functions,User Functions>>.
+
+[discrete]
+====== 26.12.1 - Naming an object that does not exist is the client's error on every protocol
+
+A statement that names a type, an index, a bucket, a property, a trigger or a view that does not exist raises a `SchemaException`, a missing record a `RecordNotFoundException`, an unknown method an `UnknownFunctionException`, and a Cypher `CALL` of an unknown procedure an `UnknownProcedureException` (issue #11384). Many of these raised a plain `CommandExecutionException` before.
+
+*Impact:* over PostgreSQL these answer `42P01` or `42883` instead of `XX000` (see <<postgres-missing-name,Naming an object that does not exist>>), over Bolt `Neo.ClientError.Statement.SemanticError` or `Neo.ClientError.Procedure.ProcedureNotFound` instead of `UnknownError`, and over HTTP `400` instead of `500`. Embedded Java code that caught `CommandExecutionException` for a missing type or index no longer catches it. `OPTIONAL CALL` of an unknown procedure now fails instead of returning a `null` row.
+
+*Action:* catch `SchemaException` (or `ArcadeDBException`) for a missing schema object, and expect the new error codes in clients that keyed on the old ones.
+
+The Java API follows the same rule (issue #11633). A missing edge type in `GraphBatch` or in the hybrid, full-text and vector search functions, a missing bucket behind a Gremlin label, and a missing embedded document type raise a `SchemaException`. A function or function library that does not exist (`Schema.getFunctionLibrary()`, `FunctionLibraryDefinition.getFunction()`) raises an `UnknownFunctionException`. All of these raised an `IllegalArgumentException` before. The batch endpoint (`/api/v1/batch`) still reports what it committed before such an error.
+
+[discrete]
+====== 26.12.1 - A write whose outcome is unknown over HTTP answers `504`, not `500`
+
+A write that an HA replica forwarded to a leader which died or did not answer, and a write handed to the replication whose quorum was not confirmed, answered `500` before (the first with `exception: java.io.EOFException` or a connection reset), although the write may have been committed (issue #11887).
+
+*Impact:* these answer `504` with `exception` `com.arcadedb.exception.TransactionOutcomeUnknownException`, on the leader and on the replica. A client that handled this case by its `500` status must now handle `504`; the Java remote client does not retry it.
+
+*Action:* on a `504` from `/api/v1/command` or `/api/v1/commit`, check whether the write landed before sending it again. See <<ha-outcome-unknown-contract,Outcome-unknown response contract>>.
+
+[discrete]
+====== 26.12.1 - The line protocol write refuses an unknown `precision`
+
+`POST /api/v1/ts/{database}/write` read a `precision` it did not recognize (`sec`, `seconds`, `h`, a typo) as nanoseconds and answered `204`, so a timestamp in seconds was stored in 1970 (issue #11875).
+
+*Impact:* any value other than `ns`, `us`, `u`, `ms` or `s` (in any case) answers `400` with an `error` naming the accepted values, and nothing in the request is written. An absent or empty `precision` still means nanoseconds.
+
+*Action:* send one of the accepted values. See <<timeseries-line-protocol-precision,Precision parameter>>.
+
+[discrete]
+====== 26.12.1 - A mistake in a SQL script's own values or order is a client error, not `500`
+
+`SLEEP` of a value that is not a number, an unknown `CONSOLE` level, a `LOCK` after a modification or a second `LOCK`, a `COMMIT` with no transaction open inside a loop or an `IF`, a `BEGIN` in a loop past the nested-transaction limit, and `<`, `<=`, `>`, `>=` or `BETWEEN` between two records answered `500` before, with a `NullPointerException`, `ClassCastException`, `TransactionException` or `CommandExecutionException` (issue #11893).
+
+*Impact:* over HTTP these answer `400`, with `TypeMismatchException` (`SLEEP`, comparison), `CommandSQLParsingException` (`CONSOLE`, `COMMIT`) or `CommandSemanticException` (`LOCK`, `BEGIN`), and over the other protocols the matching validation or parsing error. An unknown `CONSOLE` level is now refused when the script is parsed, so none of the statements before it runs. Embedded Java code that caught `TransactionException` around a script with `LOCK` or `BEGIN` must catch `CommandSemanticException` (or `ArcadeDBException`); `acquireLock()` and `begin()` called directly from Java still throw `TransactionException`.
+
+*Action:* none for a script that ran. A client that retried or alerted on `500` for these cases stops doing so. See <<sql-script,SQL Script>>.
+
+[discrete]
+====== 26.12.1 - Eight SQL and openCypher caller mistakes answer `400`, not `500`
+
+Eight statement shapes that are a mistake of the caller, or that the engine refuses on purpose, answered `500` before, some with only a bare Java exception or a dump of the whole record as the message (issue #12795):
+
+* `UPDATE` and `MOVE VERTEX` with `ADD`, `PUT` or `INCREMENT`. The message now names the `SET` form that does the same: `SET tags = tags || 'x'`, `SET m.k2 = 2`, `SET n = n + 1`. See <<sql-update,UPDATE>>.
+* a nested `distinct()`, as in `SELECT FROM P WHERE distinct(n) = 1`, and a `FROM` target the engine does not support.
+* `SELECT FROM :p` and `TRAVERSE ... FROM :p` with a parameter bound to a value that cannot be a target (`1`, a map, a list of non-records). The message names the parameter, the value and the accepted kinds.
+* `INSERT`, `UPDATE`, `CREATE EDGE` and `MOVE VERTEX` with `CONTENT :p` bound to a value that is not a map, a document or a list of them. The message names the statement; an `INSERT` said `UPDATE` before.
+* `expand(@this)` and `expand(*)`. The message names the record by RID and type, not the whole record.
+* `SEARCH_INDEX(@type, 'a')` and `SEARCH_FIELDS(@type, 'a')` answered a `NullPointerException`. An argument read from the record is now evaluated per record, so `SEARCH_INDEX(@type + '[name]', 'a')` finds the record, and `SEARCH_INDEX(@type, 'a')` answers `Index with name 'P' was not found`.
+* openCypher `LOAD CSV FROM null`. The message names the expression that evaluated to `null`.
+
+`SELECT FROM []` and `TRAVERSE ... FROM []` are unchanged: they answer no rows.
+
+*Impact:* over HTTP these answer `400`, with `CommandSemanticException` (`ADD`, `PUT`, `INCREMENT`, a nested `distinct()`, an unsupported target), `TypeMismatchException` (the `:p` target, `CONTENT`, `expand`) or `InvalidArgumentException` (`LOAD CSV`), and over the other protocols the matching validation error. Embedded Java code that caught `CommandExecutionException`, `IllegalStateException` or `UnsupportedOperationException` for these cases must catch the new type (or `ArcadeDBException`).
+
+*Action:* none for a statement that ran. A client that retried or alerted on `500` for these cases stops doing so.
+
+[discrete]
+====== 26.12.1 - Four more caller mistakes answer `400`, and `CREATE TRIGGER` refuses a body that does not parse
+
+Four requests that are a mistake of the caller answered `500` before (issue #12904):
+
+* `POST /api/v1/query` with `js` or `java` as the language. These languages have no read-only mode.
+* `connect cluster` and `disconnect cluster` on a server that runs without High Availability.
+* a function used as a `FROM` target that returns no record, as in `SELECT FROM date('2024-01-01', 'yyyy-MM-dd')`.
+* `CREATE TRIGGER ... EXECUTE SQL '<body>'` (and `JAVASCRIPT`) with a body that does not parse. The trigger was accepted, and then every later create, update or delete on its type failed with `500`.
+
+*Impact:* over HTTP these answer `400`, with `QueryNotIdempotentException`, `OperationNotAvailableException`, `CommandSemanticException` and `CommandSQLParsingException` (`CommandParsingException` for JavaScript), and over the other protocols the matching validation error. A trigger whose body does not parse is no longer created, and `Schema.createTrigger()` in embedded Java code throws the same exception. Embedded Java code that caught `UnsupportedOperationException` around `query("js", ...)` or `query("java", ...)` must catch `QueryNotIdempotentException` (or `ArcadeDBException`). A trigger body that parses but fails when it runs is still accepted.
+
+*Action:* none for a request that ran. A client that retried or alerted on `500` for these cases stops doing so. A trigger created before 26.12.1 with a body that does not parse still loads: drop it and create it again with a valid body. See <<sql-create-trigger,CREATE TRIGGER>> and <<http-executequery,Execute a query>>.
+
+[discrete]
+====== 26.12.1 - `POST /api/v1/query` refuses `"awaitResponse": false`
+
+`POST /api/v1/query` is read-only, but a body with `"awaitResponse": false` skipped that check: the statement was queued for asynchronous execution and answered `202`, even an `INSERT`, a `CREATE TYPE` or a `DROP TYPE ... UNSAFE` (issue #14680). The endpoint now refuses the flag with `400`, a read included, and runs nothing.
+
+*Impact:* a client that sent `"awaitResponse": false` to `/api/v1/query` gets `400` instead of `202`. A write or a schema change sent that way, which ran before, no longer does.
+
+*Action:* send a statement that has to run asynchronously to `POST /api/v1/command/{database}`, which is unchanged. Remove `"awaitResponse": false` from a read: nobody receives the rows of an asynchronous query. See <<http-executequery,Execute a query>>.
+
+[discrete]
+====== 26.12.1 - A statement that runs out of its time limit answers `400`, not `500`
+
+A statement stopped by its `TIMEOUT` clause, by the `readTimeout` of the user's group or by `arcadedb.command.timeout` answered `500`, the status of a server fault, so monitoring counted it as one and a client could not tell it from a real failure (issue #12923).
+
+*Impact:* over HTTP it answers `400`, with `"error": "Timeout"` and `exception` `com.arcadedb.exception.TimeoutException`, as the other protocols already answered it with their own timeout code. The same request with a larger limit, or a narrower query, can succeed. It is not `408`, which a browser resends by itself on a reused connection, and not `504`, which means the outcome is unknown. A `COMMIT RETRY` block that committed part of its work before the deadline still answers `500`.
+
+*Action:* none for a statement that ran. A client or an alert that treated `500` as the signal of a timeout must look for `400` with `"error": "Timeout"`. See <<http-executequery,Execute a query>> and <<groups,Groups>>.
+
+[discrete]
+====== 26.12.1 - `algo.maxFlow` follows the relationship direction
+
+`algo.maxFlow` treated every relationship as an undirected pipe, so flow could run against a relationship and two opposite relationships added up (issue #11798). It now follows the relationships outgoing by default, and takes an optional fifth argument, `direction` (`OUT`, `IN` or `BOTH`). See <<algo-max-flow,algo.maxFlow>>.
+
+*Action:* pass `'BOTH'` as the fifth argument to keep treating the relationships as undirected.
+
+[discrete]
+====== 26.12.1 - The second argument of `node.relationship.types()` is APOC's relationship pattern
+
+`node.relationship.types(node, [relTypes], [direction])` (and `apoc.node.relationship.types`) takes APOC's relationship pattern as its second argument, as APOC does, and the direction moved to the third position (issue #12103). `(n, 'KNOWS>|<LIKES')` answers the types of that list the node has a relationship of, `(n, null, 'IN')` every incoming type. The same release makes `node.degree*`, `node.relationship.exists()`, `algo.dijkstra`, `algo.astar` and `algo.allsimplepaths` read the pattern too (see <<node-relationship-pattern,node functions>> and <<algo-relationship-pattern,the relationship pattern>>), and the fifth argument of `algo.dijkstra` is APOC's `defaultWeight` when it is a number. An edge type whose name contains `|`, `<` or `>` (or `,` in the `algo.*` procedures) can no longer be named in these arguments.
+
+*Impact:* a call written for the old signature keeps its answer: a second argument that is a direction word (`IN`, `INCOMING`, `OUT`, `OUTGOING`, `BOTH`, in any case) with no third argument is still read as the direction. In a database with an edge type named exactly like that word (an edge type `OUT`), `(n, 'OUT')` is now the pattern naming that type and answers `['OUT']` or `[]`. A call that passed a type name, `(n, 'KNOWS')`, used to fail as an unknown direction and now answers.
+
+*Action:* write the direction as the third argument, `(n, null, 'OUT')`, where an edge type has the name of a direction word.
+
+[discrete]
+====== 26.12.1 - `node.degree()` counts a self loop once in both directions, and `TYPE<` is an incoming marker
+
+`node.degree()` (and `apoc.node.degree`) counted a self loop twice when the pattern follows both directions, once from the outgoing side and once from the incoming side, where APOC and `COUNT { (n)-[:T]-() }` count it once (issue #12674). It now counts it once. The count of one direction (`node.degree.in()`, `node.degree.out()`, `'T>'`, `'<T'`) is unchanged. The relationship pattern also reads a trailing `<` as incoming, as APOC does, so `'T<'` is `'<T'`; before, `'T<'` was looked up as an edge type named `T<`. See <<node-relationship-pattern,node functions>>.
+
+*Impact:* a node with a self loop answers a degree one lower per self loop (and per repeated alternative) than before, and an edge type whose name ends in `<` can no longer be named in these arguments.
+
+*Action:* none for the counts, they now match APOC. Rename an edge type whose name ends in `<`.
+
+[discrete]
+====== 26.12.1 - An undirected openCypher `MERGE` answers an existing self loop once
+
+`MERGE (a)-[r:R]-(b)` over a relationship that already exists as a self loop (`a` and `b` are the same node) returned the loop twice, so `ON MATCH SET`, `SET`, `RETURN count(*)` and every later clause ran twice for it (issue #13117). It now returns the loop once, as `MATCH` and Neo4j do. Directed patterns and relationships between two different nodes are unchanged, and no relationship was ever created twice. See <<cypher-compatibility,Cypher compatibility>>.
+
+*Impact:* a query that merges an undirected relationship between two bindings of the same node, typically a batched `UNWIND ... MERGE` with a row whose two ends are equal, answers one row per existing loop instead of two.
+
+*Action:* none, the rows now match `MATCH`.
+
+[discrete]
+====== 26.12.1 - A `limit` of 0 of `vector.fuse` and `vector.boost` returns no row, and a negative `limit` is refused
+
+The `limit` option of `vector.fuse()` and `vector.boost()` read `0` and any negative number as "no limit", so `{ limit: 0 }` returned every row (issue #13131). `0` now returns no row, as the `k` of `vector.neighbors()` does, and a negative `limit` is refused with an error naming the option. Leaving `limit` out, or passing `null`, still returns every row. The `k` option of `vector.mmr()` is read the same way: a negative `k` is refused, also when the candidate list is empty, where it used to return no row. See <<vector-fuse-ext,vector.fuse()>>.
+
+*Impact:* a query that computes `limit` (a page size, or a budget minus what was used) and reaches `0` gets no row instead of the whole candidate set, and one that passes a negative `limit` (answered every row before) or a negative `k` of `vector.mmr()` (answered no row before) fails.
+
+*Action:* omit `limit`, or pass `null`, where no cap is wanted.
+
+[discrete]
+====== 26.12.1 - `asString()` of a list of integers, longs or doubles keeps its numbers
+
+`asString()` rendered every list or array of numbers through the vector formatter, which converts each element to a `float` (issue #12834). A `LIST OF LONG` holding `[1234567890123456, 9007199254740993]` answered `[1.234568E15, 9.007199E15]`, `[16777217, 2]` answered `[1.6777216E7, 2.0]`, `[1, 2]` answered `[1.0, 2.0]` and a list of doubles lost digits, while the same list with a `null` in it answered the exact text. Only a `float[]`, or a list or array given a format argument (`'PYTHON'`, `'MATLAB'`, `'NUMPY'`, ...), is rendered with the vector layouts now. Every other list or array is rendered in its natural form, so the numbers are the stored ones. See <<asstring,asString()>>.
+
+*Impact:* a query that reads `asString()` of an integer, long or double list without a format gets `[1, 2]` where it got `[1.0, 2.0]`, and the full value where it got a rounded one. A list of `Float` and a `float[]` answer the text they answered before.
+
+*Action:* none for ids and counters, which are now exact. Pass `'COMPACT'` to keep the float rendering of a list of integers (`[1.0, 2.0]`).
+
+[discrete]
+====== 26.12.1 - `algo.kTruss` returns only the vertices of the k-truss when `k` is passed
+
+`algo.kTruss(relTypes, k)` validated `k` and then ignored it, returning every vertex whatever `k` was (issue #12303). A call that passes `k` now returns only the vertices whose truss number is at least `k`, and a `k` below 2 is refused. A call without `k`, or with `null`, still returns every vertex with its truss number. See <<algo-k-truss,algo.kTruss>>.
+
+*Action:* drop the `k` argument (or pass `null`) to keep receiving every vertex.
+
+[discrete]
+====== 26.12.1 - MongoDB wire filters match as mongod does
+
+Filters over the MongoDB protocol (`find`, `count`, `update`, `delete` and the top-level `$match` stages of an aggregation) are evaluated by ArcadeDB's own matcher, which follows mongod's rules, instead of the one bundled with mongo-java-server (issue #12074). Several filters now answer differently: `{a: {}}` matches only an empty document, a regular expression matches only strings, `null` reached through an array, `$mod` on longs, `$gte`/`$lte` against `null`, comparisons of arrays and documents, NaN and `$elemMatch`. A filter with an unknown operator or a malformed operand is refused before any document is read, so an upsert with such a filter inserts nothing.
+
+[discrete]
 ====== 26.12.1 - `arcadedb.server.defaultDatabases` decodes `%XX` in its credentials and refuses an ambiguous one
 
 A user name, password or group of a `arcadedb.server.defaultDatabases` credential is percent-decoded, so a separator inside it can be written (`%3A` for `:`, `%2C` for `,`, `%3B` for `;`, `%5B` for `[`, `%5D` for `]`, `%25` for `%`), see issue #11269. A credential with more than three `:`-separated fields, an empty user name or an empty password is refused with a WARNING naming the user, and so is an entry with text after its `]` that opens no `{...}` command list.
@@ -26,6 +451,35 @@ A user name, password or group of a `arcadedb.server.defaultDatabases` credentia
 *Action:* write a `%` that is followed by two hexadecimal digits as `%25`, and any `:`, `,`, `;`, `[` or `]` inside a field encoded as above. See <<settings-sql,`server.defaultDatabases`>>.
 
 [discrete]
+====== 26.12.1 - One property name cannot have two types in a type hierarchy
+
+`CREATE PROPERTY` was refused when a super type already declared the name, but accepted when a sub type declared it with another type, and `ALTER TYPE ... SUPERTYPE +` only logged a warning, whatever the types were (issue #12732). An index on the super type's property then missed the records of the sub type (a lookup answered `0` rows where a scan found `1`), a `BINARY` against a `LONG` left an index file that could not be read, and a `BY KEY`, `BY ITEM` or `GEOSPATIAL` index over a property of another type answered `500` or refused every later insert. A name declared with the same type on a super type and a sub type is still accepted. A name declared with another type, or another `OF` type, anywhere in the hierarchy is now refused: by `CREATE PROPERTY` and `ALTER PROPERTY ... NAME` with an `AlreadyExistsException` (`409` over HTTP), and by `ALTER TYPE ... SUPERTYPE +` and the Java `Property.setOfType()` with a `SchemaException`. A refused statement changes nothing. See <<sql-create-property,`CREATE PROPERTY`>> and <<sql-alter-type,`ALTER TYPE`>>.
+
+*Impact:* a schema script that declares a property on the sub type first and then declares the same name with another type on the super type, or links the two types with `SUPERTYPE +`, now fails; with the same type it works as before. The JSONL import of an export of a database that already holds such an overlap is refused at the linkage step. A database that already holds an overlap still opens, and the overlap is not repaired.
+
+*Action:* declare the property with the same type in every type of the hierarchy, or give the sub type's property another name.
+
+[discrete]
+====== 26.12.1 - A schema change refused because of the data already stored is a `ValidationException`
+
+`CREATE PROPERTY` and `ALTER PROPERTY` refused because a record already stored violates the constraint (`MANDATORY`, `NOTNULL`, `MIN`, `MAX`, `REGEXP`), and the same refusal over a sample already stored in a TIMESERIES type, raise a `ValidationException`, whose kind names the constraint where there is one. An update that would change the partition key of a type with `partitioned(...)` bucket selection raises a `ValidationException` too (issue #12037). Before, they raised a `CommandExecutionException` (the partition key an `IndexException`), and `MANDATORY`, `NOTNULL` and the partition key were answered over HTTP with `500`.
+
+*Impact:* over HTTP these refusals answer `400`, with the constraint in `exceptionArgs`. Embedded Java code that caught `CommandExecutionException` or `IndexException` for these cases no longer catches them.
+
+*Action:* catch `ValidationException` (or `ArcadeDBException`) for a schema change refused over the stored data. See <<sql-create-property,CREATE PROPERTY>>.
+
+[discrete]
+====== 26.12.1 - A mistake in a property attribute, an index definition, a script or a procedure argument is a client error, not `500`
+
+Statements that are wrong whatever the data answered `500` before, some with only the text of a `NullPointerException` as the message (issue #12809): a `CREATE PROPERTY` or `ALTER PROPERTY` attribute value the attribute cannot take (a flag that is not `true` or `false`, a `min` or `max` the type cannot read, a `regexp` no value can match, a bare word), an attribute name `CREATE PROPERTY` does not know, a `FULL_TEXT`, `GEOSPATIAL` or `COLUMNAR` index definition the index cannot have (a property that is not a `STRING`, a `COLUMNAR` index that is unique, on several properties or with `BY KEY` or `BY VALUE`), `COMMIT RETRY 0`, `ALTER DATABASE` of a date format to `null`, a `null` index name or query for `db.index.fulltext.queryNodes()`, a `null` index name for `db.index.vector.queryNodes()`, `db.index.fulltext.queryNodes()` on an index that is not a full-text index, and an openCypher `IS :: <type>` constraint over records that hold a value of another type.
+
+A value that reads a record attribute (`ALTER PROPERTY T.p MAX @rid`, `CUSTOM x = @rid`, `ALTER DATABASE <setting> @rid`) is refused too. With no record to read it from it read as no value, so `max`, `min`, `regexp` and `compression` were cleared and a `CUSTOM` value stored `null`, and the statement answered success.
+
+*Impact:* over HTTP these answer `400`, and a client that retried or alerted on `500` for them stops doing so. For embedded Java code the exception types changed: the `COLUMNAR`, `FULL_TEXT` and `GEOSPATIAL` definition refusals are an `IllegalArgumentException`, no longer the `IndexException` of a failed build; the unknown attribute of `CREATE PROPERTY` is a `CommandSQLParsingException`; the attribute value refusals are an `InvalidArgumentException` (a `CommandExecutionException`); the openCypher type constraint is a `ValidationException` of kind `TYPE`; a record attribute with no record is a `CommandSemanticException`. A statement such as `ALTER PROPERTY T.p MAX @rid`, which cleared the bound, now fails.
+
+*Action:* catch `IllegalArgumentException` (or `ArcadeDBException`) where `IndexException` was caught for these index definitions, and write `null` where a script relied on a record attribute to clear an attribute. See <<sql-create-property,CREATE PROPERTY>> and <<sql-create-index,CREATE INDEX>>.
+
+[discrete]
 ====== 26.12.1 - A schema change over PostgreSQL answers no result set, and a violated constraint has its own error code
 
 Over the PostgreSQL protocol a schema change (`CREATE TYPE`, `CREATE PROPERTY`, `CREATE INDEX`, `ALTER TYPE`, `DROP TYPE`, `REBUILD INDEX`, ...) is answered as PostgreSQL answers `CREATE TABLE`: no result set and a command tag naming the statement, such as `CREATE DOCUMENT TYPE` (issue #11312). The command tag of every statement the server parses comes from the statement, not from its text, so a write with a leading comment reports its row count (issue #11313). A value refused by a constraint declared on its property raises a `ValidationException` that names the constraint (`ValidationException.getKind()`: `MANDATORY`, `NOT_NULL`, `MIN`, `MAX`, `MAX_LENGTH`, `REGEXP`, `READONLY`, `TYPE`, `ENCODING`), a number a property's type cannot hold raises a `ValueOutOfRangeException` (an `IllegalArgumentException`), and a call of a function that does not exist raises an `UnknownFunctionException` (a `CommandExecutionException`), see issue #11314.
@@ -33,6 +487,15 @@ Over the PostgreSQL protocol a schema change (`CREATE TYPE`, `CREATE PROPERTY`, 
 *Impact:* over PostgreSQL, a client that read the row a schema change returned gets none (JDBC `execute()` returns `false` for it), and the refusals answer the SQLSTATEs listed in <<postgres-refused-value,A refused value and an unknown function>> instead of `22023` and `XX000`. Over HTTP a violated constraint and an unknown function answer `400` instead of `500`, with the constraint in `exceptionArgs`; over Bolt a violated constraint is `Neo.ClientError.Schema.ConstraintValidationFailed` and an unknown SQL function `Neo.ClientError.Statement.SyntaxError`; over MongoDB a violated constraint is `121` (`DocumentValidationFailure`); over gRPC an unknown function is `INVALID_ARGUMENT` instead of `INTERNAL`. The Java remote clients rebuild the `ValidationException` with its kind.
 
 *Action:* read a schema change's outcome from the success of the statement rather than from a returned row. Clients that keyed on the old error codes should expect the new ones.
+
+[discrete]
+====== 26.12.1 - A database's directory settings must stay inside the server-level directory
+
+`arcadedb.externalPropertyBucketPath` and `arcadedb.pageSnapshotSpillPath` name a directory the server creates files in. A value set for one database (`ALTER DATABASE`, `set database setting`) must now lie inside the database's own directory or inside the directory the server-level value of the same setting names, compared after resolving `..` and symbolic links. `ALTER DATABASE` of either needs the `updateSecurity` permission, where `updateDatabaseSettings` was enough. A new bucket is never created over a file that already exists at its path.
+
+*Impact:* setting either one for a database to a directory outside both is refused. A value stored by an earlier version that lies outside both is not used to create anything: the database opens and reads the external-property buckets already there, but a new EXTERNAL property is refused with a `SecurityException` naming the setting, and a snapshot spills into the database directory, each with a WARNING in the log. Setting the server-level value itself is unaffected.
+
+*Action:* set the server-level value (`-Darcadedb.externalPropertyBucketPath=/mnt/bulk`, or the environment) to the directory the databases may tier into, and give each database a directory under it, or move the per-database value to the server level. Grant `updateSecurity` to the group that manages these settings. See <<sql-external-properties-tiered,Tiered storage>>.
 
 [[upgrade-timeseries-sealed-owner]]
 [discrete]
@@ -44,6 +507,16 @@ Every TIMESERIES type created by 26.12.1 draws a random owner id, stored in the 
 
 *Action:* none to upgrade. To go back to an older build afterwards, export the database with 26.12.1 and re-import it with the older version. If a type reports its storage unavailable because of a foreign sealed file, move that file away and reopen the database. See <<timeseries-sealed-owner,Integrity Checking>>.
 
+[[upgrade-float-arrays-rollback-fence]]
+[discrete]
+====== 26.12.1 - A database opened read-write is refused by older builds, unless fixed-width float arrays are turned off
+
+A build before 26.11.1 cannot read the fixed-width float and double arrays introduced in 26.11.1 (see <<upgrade-float-arrays-fixed-width,Float and double arrays are stored fixed-width>>), and 26.9.1 and 26.10.x did not refuse such a database: they read those arrays as `null`, left the records out of `vector.neighbors()`, and the first `UPDATE` of such a record erased its arrays (issue #12234). While `arcadedb.serializer.fixedWidthFloatArrays` is `true` (the default), 26.12.1 labels the dictionary file of a database with format version 2 (`dictionary.<id>.<pageSize>.v2.dict`, same content as version 1) when it creates the database, when it opens it read-write, and when the setting is turned on. Builds from 26.8.1 to 26.11.x refuse to open such a database with `Dictionary '...' was written with format version 2, which this version of ArcadeDB cannot read (latest known is 1)` instead of losing data. The label does not depend on the content: a database that holds no float or double array is labelled too. A database opened read-only is not labelled. If the label cannot be applied (an I/O error), a WARNING is logged and arrays are written in the old varint form until the next open.
+
+*Impact:* once 26.12.1 has opened a database read-write, no released build opens it any more, 26.11.x included (it reads the fixed-width form but refuses the label). Builds before 26.8.1 do not check the label and still open it, with the data loss described above. In an HA cluster, a node still on an older build that has to install a full snapshot from an upgraded node refuses the dictionary until it is upgraded too.
+
+*Action:* none to upgrade. To keep a rollback possible, set `arcadedb.serializer.fixedWidthFloatArrays` to `false` before the database is first opened read-write by 26.12.1, or take a backup before the upgrade: the label stays at version 1 and arrays are written in the varint form, which every build reads. Turning the setting off later does not remove the label. To go back to 26.11.x only, stop the server and rename `dictionary.<id>.<pageSize>.v2.dict` back to `dictionary.<id>.<pageSize>.v1.dict`. Never do that to open the database with 26.10.x or older when it may hold float or double arrays: export it with 26.12.1 and re-import it with the older version instead. See <<settings-sql,`serializer.fixedWidthFloatArrays`>>.
+
 [discrete]
 ====== 26.12.1 - `DROP INDEX` refuses the bucket index of an index, and an index missing one is not used
 
@@ -54,6 +527,34 @@ Every TIMESERIES type created by 26.12.1 draws a random owner id, stored in the 
 *Action:* drop the index itself instead of one of its bucket indexes, and run `REBUILD INDEX <name>` on an index `SHOW INDEXES` reports as `FAILED`. See <<sql-drop-index,`DROP INDEX`>> and <<sql-rebuild-index,`REBUILD INDEX`>>.
 
 [discrete]
+====== 26.12.1 - A vector search through an index that lacks the bucket index of a bucket with records refuses instead of answering short
+
+A vector index that lacks the bucket index of one of the buckets it covers, which a server killed during `DROP INDEX` of a multi-bucket vector index leaves, was still searched by `vector.neighbors()`, `db.index.vector.queryNodes()`, the Cypher `SEARCH` clause and `select().nearestTo()`: they answered the records of the other buckets, with no error (issue #13347). A vector search has no scan to fall back on, so it now raises an `IndexException` naming the index and the buckets that hold records and have no bucket index. A bucket without records does not count (`ALTER TYPE ... BUCKET +` adds an empty bucket before its bucket index), and neither does a bucket the search does not cover, such as a bucket of the parent type when a sub type is searched.
+
+*Impact:* a search through such an index fails where it used to return only part of the records. A complete index is searched as before.
+
+*Action:* drop the index and create it again with `CREATE INDEX`. See <<sql-drop-index,`DROP INDEX`>> and <<sql-create-index,`CREATE INDEX`>>.
+
+[[upgrade-undeclared-index-legacy-keys]]
+[discrete]
+====== 26.12.1 - An index on an undeclared property written by an older version finds its old list and number keys
+
+An index on a property the schema does not declare keys each value by its text. 26.10.1 changed that text for a floating point or decimal number (`1.0` is keyed `1`, `-0.0` is keyed `0`, `1e300` by its full digits, where 26.9.1 wrote `1.0`, `-0.0` and `1.0E300`), and 26.12.1 for a list holding such a number (`[1.5, 2.0]` is keyed `[1.5, 2]`). Nothing re-keyed the entries an older version wrote, so after an upgrade a seek missed those records, `MERGE` created a second node, `IS UNIQUE` accepted a copy, a delete or an update left the old entry behind, and `CHECK DATABASE` reported errors (issues #12160, #12233). Such an index now also reads, removes and checks the old spelling of a list or number key, and a `STRING` spelled like an old key (`'1.0'`, `'[1.5, 2.0]'`) is still a different value. An old entry is found by the text it was written with: `1.0` finds the entry 26.9.1 wrote for `1.0`, and `1` finds it only after a rebuild.
+
+*Impact:* every `LSM_TREE` index created before 26.12.1 is treated as possibly holding old keys. On an undeclared property, its seeks, removals and unique checks of a floating point number or of a list holding one pay an extra read, a seek of a `STRING` that reads as a number or a list (`1.0`, `2.500`, `[1.5, 2.0]`) loads the record behind each entry it finds, and a unique `STRING` key that reads as a number or a list (`12345`, `2.5`) loads one record at commit. Any other text pays nothing, and so does an index created by 26.12.1.
+
+*Action:* run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading: it writes every entry under its current key and removes the extra cost. See <<sql-rebuild-index,`REBUILD INDEX`>>.
+
+[discrete]
+====== 26.12.1 - A range or an `ORDER BY` on a property whose index holds its text scans the type
+
+An index on a property the schema does not declare (the one openCypher `CREATE INDEX` creates on an undeclared property) keys every value by its text, which orders `12` before `7`. SQL, the `select()` API and Gremlin still answered a range from that order and SQL an `ORDER BY` too, so on the values 1, 7, 12 and 30 `WHERE id < 7` answered 1, 12 and 30, `WHERE id > 7` answered nothing, and an `UPDATE` or a `DELETE` with such a `WHERE` changed the wrong records (issue #14484). They now scan the type for a range, an `ORDER BY` or a `min()` / `max()` on such an index, and an openCypher index-ordered `ORDER BY` and `min()` / `max()` do the same.
+
+*Impact:* these queries return the right rows, and take as long as without the index. An equality and an `IN` still read the index. A statement that ran a range `UPDATE` or `DELETE` on such a property before has to be checked: it may have changed other records than the ones it named.
+
+*Action:* none for the answers. To keep indexed ranges and sorts, declare the property type with `CREATE PROPERTY` and create the index again. See <<index-undeclared-property,An index on a property the schema does not declare as text>>.
+
+[discrete]
 ====== 26.12.1 - A materialized view keeps the brackets of its query, and `@cat` is a reserved name
 
 A materialized view or a continuous aggregate stores its `SELECT` as text. Earlier versions dropped brackets from that text: `a = 1 AND (b = 2 OR c = 3)` was stored as `a = 1 AND b = 2 OR c = 3`, and `NOT (x AND y)` lost its brackets too, so the view held rows its query does not return (issue #11299). A back-ticked `` `@cat` `` was stored without its back-ticks, and the view could not be created (issue #11308). The stored text now means what was written. `@cat` is now a token of its own like `@rid` and `@type`, so it can be written without back-ticks.
@@ -61,6 +562,160 @@ A materialized view or a continuous aggregate stores its `SELECT` as text. Earli
 *Impact:* a view created by an earlier version keeps the text it stored, and keeps answering the wrong rows.
 
 *Action:* drop and recreate any materialized view or continuous aggregate whose query has a bracketed `OR` or a `NOT (...)`. See <<sql-create-materialized-view,`CREATE MATERIALIZED VIEW`>>.
+
+[discrete]
+====== 26.12.1 - Bolt enforces the access mode and `tx_timeout`, and `DISCARD n` discards `n` records
+
+A write in a READ transaction or a READ auto-commit query (`session.executeRead`, a READ session) is refused with `Neo.ClientError.Statement.AccessMode`. The `tx_timeout` a driver sends (`TransactionConfig.withTimeout()`) bounds the explicit transaction or the auto-commit query, failing with `Neo.ClientError.Transaction.TransactionTimedOut`. `DISCARD n` discards the next `n` records and keeps the result open while records remain (issue #11392).
+
+*Impact:* code that wrote inside `executeRead`, or whose transactions ran longer than the timeout it declared, now fails. A client that relied on `DISCARD n` discarding the whole result gets `has_more = true` back.
+
+*Action:* move writes to `executeWrite` or a WRITE session, and size `tx_timeout` for the work. See <<bolt-access-mode-timeout,Access mode and transaction timeout>>.
+
+[discrete]
+====== 26.12.1 - An index equivalent to an existing one answers a duplicate code
+
+Creating an index or constraint equivalent to an existing one under a different name answers `Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists` over Bolt and `42P07` (`duplicate_table`) over PostgreSQL, as a same-name duplicate does (issue #11392).
+
+*Impact:* over PostgreSQL this was `22023` (`invalid_parameter_value`).
+
+*Action:* clients that keyed on the old code should expect the new one. See <<postgres-taken-name,Creating an object whose name is taken>>.
+
+[discrete]
+====== 26.12.1 - An MCP configuration update that cannot be saved is refused
+
+`POST /api/v1/mcp/config` writes `mcp-config.json` before applying the change. If the file cannot be written, the request answers HTTP `500` naming the file and the configuration in force is unchanged (issue #11390).
+
+*Impact:* with a read-only configuration directory (a ConfigMap mount, a read-only root filesystem) an update used to answer `200`, apply in memory only and be lost at the next restart; it is now refused.
+
+*Action:* make the configuration directory writable, or change the mounted file instead. See <<mcp-config-endpoint,Configuration Endpoint>>.
+
+[discrete]
+====== 26.12.1 - The gRPC client raises typed exceptions for streamed reads and `UNAUTHENTICATED`
+
+A failure on a later batch of `iterateType`, `iterateBucket` or `queryStream` raises the same exception a unary call does (`TimeoutException`, `SecurityException`, ...) instead of a bare `RuntimeException`, an interrupt raises a `RemoteException` with the interrupt flag kept, and a bare `UNAUTHENTICATED` status raises a `SecurityException`, also from `RemoteGrpcServer.listDatabases()` (issue #11393).
+
+*Impact:* code that caught `RemoteException` for an authentication failure no longer catches it; code that caught `RuntimeException` still does.
+
+*Action:* catch `SecurityException` for an authentication or permission refusal, and `TimeoutException` for an expired deadline. See <<java-api-grpc,Java API (gRPC)>>.
+
+[discrete]
+====== 26.12.1 - The gRPC Java client returns record rows and record columns as records
+
+A row that returns a record, such as Cypher `MATCH (n) RETURN n`, now reaches a `RemoteGrpcDatabase` caller as that vertex or edge with its own properties, and a column that holds a record (`RETURN a, r, b`, SQL `SELECT @rid, @type, @this`, the records of `collect(n)`) as a `Document`, `Vertex` or `Edge`, as the embedded API returns them (issue #12196). Before, `RETURN n` gave a vertex whose only property was `n`, `SELECT @rid, @type, @this` a record whose only property was `@this`, and the other record columns raw maps. A projection row with a `@type` column, such as `SELECT @type, name FROM P`, is now a projection row with both columns; before, it reached the client as a record of type `P` without the `@type` column (issue #12519).
+
+*Impact:* code that read the properties through the alias (`vertex.get("n")`) or cast a record column to `Map` no longer works. A map a query builds with a valid `@rid` and the name of an existing type as `@type` is also returned as a record. The columns of a projection keep the order of the query. In an HA cluster, a command a follower forwards to the leader still answers a row that has a `@type` column as a record of that type.
+
+*Action:* read the properties from the record itself (`result.getVertex().get().get("name")`), and treat a record column as a `Document`, `Vertex` or `Edge`. See <<java-api-grpc,Java API (gRPC)>>.
+
+[discrete]
+====== 26.12.1 - The HTTP Java client returns record columns as records
+
+A column of a projection row that holds a record, such as Cypher `MATCH (a)-[r]->(b) RETURN a, r, b`, SQL `SELECT @this AS me, name` or `SELECT first(out('Knows')) AS friend`, reached a `RemoteDatabase` caller as a list of RIDs, with every property lost: a vertex as `[#1:0]`, an edge as `[edge rid, in rid, out rid]`. It now arrives as a `Document`, `Vertex` or `Edge` with its properties, as the embedded API returns it, and so do the records held in a list, a map or a path of a column (`collect(a)`, `{who: a}`) (issue #12184). A row that is itself a record (`RETURN a`) was not affected.
+
+*Impact:* code that read such a column as a `List` of RIDs no longer works. A map a query builds with a `@cat` of `d`, `v` or `e` and a `@type` is also returned as a record. The change is in the client alone and works with any server version.
+
+*Action:* treat a record column as a `Document`, `Vertex` or `Edge`, and call `getIdentity()` on it where only the RID is needed. See <<java-api-remote,Java Remote API>>.
+
+[discrete]
+====== 26.12.1 - A vector index whose definition in `schema.json` is invalid is left out at open, alone
+
+When a database opens, the settings of each `LSM_VECTOR` index in `schema.json` are checked with the same rules as `CREATE INDEX` (`pqClusters` at most 256, `maxConnections`, `beamWidth`, `efSearch`, `pqTrainingLimit` at least 1, ...). An index whose definition breaks one is left out: it is not used, queries on its type scan instead, its definition and its file are kept, and a `SEVERE` log line names the index, the invalid value and the fix (issue #11568).
+
+*Impact:* such a definition, typically from a hand-edited or restored `schema.json`, used to be accepted as is, or, for a value already checked at open (an unknown similarity, a negative `rerankOversample`), to stop the schema load half way: the database opened without every index loaded after it, UNIQUE ones included. A left-out UNIQUE index does not enforce its constraint until it is fixed, and the log says so.
+
+*Action:* correct the value in `schema.json` and reopen the database, which brings the index back with its data, or create the index again with `CREATE INDEX`. See <<product-quantization-search,Product Quantization>>.
+
+[[upgrade-unreadable-schema]]
+[discrete]
+====== 26.12.1 - A database whose schema cannot be read is not opened
+
+When `schema.json` cannot be read, and neither can `schema.prev.json` when it is tried in its place, the open of the database now fails with an error that names the file and the cause. When `schema.prev.json` holds a readable schema, the error says that it can be used instead: close the database, keep a copy of `schema.json`, copy `schema.prev.json` over it and open the database again. The copy is read with the same checks, and the open reports why if it cannot be read either. `schema.json` is never overwritten by what was loaded before the error.
+
+*Impact:* such a database used to be opened with an empty schema, its types and indexes missing. Now the open is refused with the error. Separately, a custom value of a type or of a property, and the default value of a property, are refused when they are nested more than 200 levels deep (lists and maps inside lists and maps); a `schema.json` that already holds one still opens.
+
+*Action:* when the error offers `schema.prev.json`, use it as described, after checking that it holds the schema you expect, since it is the generation before the last schema change. Otherwise repair `schema.json` by hand or restore it from a backup. See <<schema-file-persistence,Schema File Persistence>>.
+
+[discrete]
+====== 26.12.1 - A `READ_COMMITTED` commit is refused when it read stale records from a page it had written
+
+Once a `READ_COMMITTED` transaction has written a bucket page, it reads that page from its own copy, taken at its first write, which does not show what other transactions committed there afterwards. The commit-time merge (`txPageSlotMerge`, and `arcadedb.graph.edgeAppendMerge` for edge lists) used to re-apply the transaction's writes on the newer page and the commit succeeded, so a statement decided on those stale reads was committed: an `UPDATE` or `DELETE` that matched none of the rows committed before it ran, a Cypher `MERGE` that created a second node, a relationship `DELETE` that found nothing (issue #11590). Now such a commit fails with a retryable `ConcurrentModificationException`. A page whose records the transaction read still hold the same content on the committed page keeps merging, and so do blind inserts and updates.
+
+*Impact:* a transaction that writes a page and then reads records of the same page that another transaction changed meanwhile can now be refused where it used to commit, and so can a transaction that adds a relationship to a vertex and then traverses or counts that vertex's relationships in the same direction while another transaction adds one there too. `database.transaction(...)` and the other retrying APIs retry it, and the retry reads the committed records. `REPEATABLE_READ` is unchanged.
+
+*Action:* none, beyond retrying on `ConcurrentModificationException`, which every concurrent writer already has to. See <<isolation,Isolation>>.
+
+[discrete]
+====== 26.12.1 - A delete of a record changed since it was read is refused
+
+Under `READ_COMMITTED` a delete removed whatever sat at the record's RID when it got there, with no check that it was still the record read (issue #12472). If another transaction deleted the record and an insert reused its RID, the delete removed the unrelated new record and committed without an error; a SQL `DELETE ... WHERE` racing an `UPDATE` removed a record the update had made stop matching. Now a delete of a record that another transaction changed or replaced after it was read fails with a retryable `ConcurrentModificationException`, as an update in the same position already did. A record deleted by its RID without being loaded first is deleted as it is found.
+
+*Impact:* under contention more deletes are retried. `database.transaction(...)` and a single-request command over HTTP retry them; a transaction spanning several HTTP requests now receives the exception at the delete instead of a silent wrong delete.
+
+*Action:* none, beyond retrying on `ConcurrentModificationException`, which every concurrent writer already has to. See <<isolation,Isolation>>.
+
+[discrete]
+====== 26.12.1 - The remote Java client sends links, decimals, binary and date-times with their type
+
+The remote Java client sent query parameters and the values of a saved record as plain JSON, so on a property the schema does not declare a `RID` was stored as a STRING, a record set as a value as an EMBEDDED copy, a `BigDecimal` as a DOUBLE (`SELECT :a + :b` with `0.1` and `0.2` answered `0.30000000000000004`, and a declared DECIMAL lost its scale), a `byte[]` as a LIST, and a `LocalDate`, `LocalDateTime`, `java.util.Date`, `Instant` or `ZonedDateTime` as a number or a string. A `LocalDate` or `ZonedDateTime` saved with `save()` was then not found by `WHERE p = :v` with the same value. The client now sends these values as <<vector-http-typed-markers,typed markers>> (`$rid`, `$decimal`, `$bytes`, `$datetime`, `$localDateTime`, `$instant`, `$zonedDateTime`, next to `$date`), and they are stored as LINK, DECIMAL, BINARY, DATE, DATETIME and ZONED_DATETIME, as the embedded API stores them. A malformed marker is refused with HTTP 400 before the statement runs (issues #12186, #12187).
+
+*Impact:* there is no version negotiation: a server older than this change receives a one-key map for such a parameter or saved value. `Short`, `Byte` and `Float` still travel as JSON numbers. A record read back still holds an undeclared date, decimal or binary property as a string, a double or a list, so `modify()` and `save()` write such an untouched property back with that type (issue #12599). An undeclared link now reads back as a `RID` (see the next note).
+
+*Action:* upgrade the server before, or together with, the client. See <<java-api-remote,Java Remote API>>.
+
+[discrete]
+====== 26.12.1 - The remote Java clients keep the type of a bulk-loaded date-time, a `Calendar` and a time of day
+
+`RemoteDatabase.batch()` wrote a `java.util.Date`, `LocalDateTime`, `Instant` or `LocalDate` as its `toString()`: a DATETIME property refused a `Date` and failed the whole load with HTTP 400, and an undeclared property stored the others as a STRING. A `BigDecimal` went as a JSON number, read back as a double. A `java.util.Calendar` was bound as a LONG over HTTP and as the text `GregorianCalendar[time=...]` over gRPC, and a `LocalTime` or `OffsetTime` was bound as a STRING over HTTP. The HTTP client now sends these values as <<vector-http-typed-markers,typed markers>>, with the new `$localTime` and `$offsetTime` next to the existing ones, the batch endpoint decodes them, and the gRPC client sends a `Calendar` as the DATETIME a `Date` travels as (issues #13936, #13937).
+
+*Impact:* a server older than this change reads `$localTime` and `$offsetTime` as a one-key map, and its batch endpoint decodes only the `$double` and `$float` markers, so a batch loaded by the new client into an older server stores a map where it stored a text. On the batch endpoint, a property whose value is a map with the single key of a marker (`$datetime`, `$rid`, ...) is now decoded instead of stored as a map; a map with other keys next to it is unchanged.
+
+*Action:* upgrade the server before, or together with, the client. See <<http-batch,Batch import>>.
+
+[discrete]
+====== 26.12.1 - The remote Java clients read a link back as a `RID`
+
+A link stored in a property the schema does not declare was read back by the HTTP client (`RemoteDatabase`) as its rid text, such as `"#1:0"`, and a list or map of links as a list or map of strings, while a projection of the same single link answered a `RID`. The gRPC client (`RemoteGrpcDatabase`) answered the rid text for every link, in records and projections. `(Identifiable) doc.get("friend")` threw `ClassCastException`. Both clients now answer a `RID`, and a list or map of `RID`s, as the embedded API does. For HTTP the server marks those properties in the record it sends; a string that only looks like a RID, such as `'#1:0'` stored as text, still reads back as a string (issue #12195). The HTTP client reads the links in a property declared as a bare `LIST` or `MAP`, without `OF LINK`, as `RID`s too, and a `NaN` or infinite number in such a collection as a `Double` (issue #12598).
+
+*Impact:* code that read a link through either client and expected a `String` now gets a `RID`. The `RID` is bound to the remote database, so `asDocument()`, `asVertex()` or `getRecord()` on it loads the linked record from the server, as it does embedded (issue #12603).
+
+*Action:* call `toString()` on the value where the rid text is needed. For HTTP, upgrade the server; for gRPC, upgrade the client. See <<java-api-remote,Java Remote API>> and <<java-api-grpc,Java API (gRPC)>>.
+
+[discrete]
+====== 26.12.1 - The remote Java clients read numeric arrays as primitive arrays
+
+A property declared `ARRAY_OF_SHORTS`, `ARRAY_OF_INTEGERS`, `ARRAY_OF_LONGS`, `ARRAY_OF_FLOATS` or `ARRAY_OF_DOUBLES` was read from a record by the HTTP client (`RemoteDatabase`: `lookupByRID()`, `iterateType()`, a `SELECT FROM` row) as an `ArrayList` of whatever numbers the JSON held (`Integer` for a long array, `Double` for a float array), while a projection of the same property answered the primitive array. The gRPC client (`RemoteGrpcDatabase`) answered a list in records and projections alike. `(long[]) doc.get("ids")` threw `ClassCastException`. Both clients now answer `short[]`, `int[]`, `long[]`, `float[]` and `double[]`, as the embedded API does (issue #12189). Over gRPC the server marks every primitive numeric array it sends with its `logical_type` (`long[]`, `float[]`, ...), so a vector embedding also arrives as a `float[]`; a client that ignores the mark still reads a list.
+
+*Impact:* code that read such a value through either client as a `List` now gets the primitive array.
+
+*Action:* read the value as the primitive array. For HTTP, upgrade the client; for gRPC, upgrade the server and the client. See <<java-api-remote,Java Remote API>> and <<java-api-grpc,Java API (gRPC)>>.
+
+[discrete]
+====== 26.12.1 - The remote Java clients return a vertex's edges in RID order
+
+`Vertex.getEdges()` and `getVertices()` on a vertex read through `RemoteDatabase` or `RemoteGrpcDatabase` fetched a neighbourhood larger than one page (2,000 edges) with an offset into the edge list, so a loop that deleted the edges or the vertices while iterating removed only 2,500 of 4,500, and edges another client deleted meanwhile made the iteration skip live ones (issue #12191). Each page now resumes after the RID of the last edge read.
+
+*Impact:* the edges, and the vertices at their other end, come in RID order instead of the order of the edge list; `BOTH` returns the outgoing ones, then the incoming ones. A vertex deleted since its edge was read is left out, so `getVertices()` can return fewer vertices than there are edges. `getEdgesPaged()` and `getVerticesPaged()` throw `IllegalArgumentException` for a page size of zero or less. The single-page `getEdges(direction, limit, skip, ...)` and `getVertices(direction, limit, skip, ...)` are unchanged.
+
+*Action:* none, unless the code relied on the order of the edges, in which case sort them. See <<java-api-remote,Java Remote API>>.
+
+[discrete]
+====== 26.12.1 - The HTTP Java client's `iterateType()`, `iterateBucket()` and streams return every row
+
+`RemoteDatabase.iterateType()`, `iterateBucket()`, `queryStream()` and `commandStream()` stopped at the server's default row cap for buffered responses (`arcadedb.server.httpQueryDefaultLimit`, 20,000 rows) unless the application called `setMaxResultRows()`, while `countType()` reported the full count (issue #12185). `iterateType()` and `iterateBucket()` now return every record, and the streams every row, up to the server's hard ceiling `arcadedb.server.httpQueryMaxResultRows`. A result above the ceiling is refused with an exception instead of returned in part. The same applies to `queryStream(language, query, params)` on `RemoteGrpcDatabase`, which streams over HTTP. The buffered `query()` and `command()` are unchanged.
+
+*Impact:* `iterateType()` and `iterateBucket()` ignore `setMaxResultRows()`. `queryStream()` and `commandStream()` still honor it.
+
+*Action:* none. Code that called `setMaxResultRows(-1)` only to stream every row can drop the call. See <<java-api-remote-streaming,Streaming results>>.
+
+[discrete]
+====== 26.12.1 - A database opened `READ_ONLY` refuses every schema change of the Java API
+
+A database opened with `ComponentFile.MODE.READ_ONLY` already refused every record write and every SQL command, but the Java schema API was not asked (issue #14360). `Schema.dropType()` and `Schema.dropIndex()` deleted the bucket and index files of the type from the directory, while `schema.json` was never rewritten: the next read-write open found a schema naming files that were gone, with the records and the `UNIQUE` constraint of the type lost. `createVertexType()`, `createEdgeType()`, `getOrCreateEdgeType()` and `createBucket()` left new files in a directory the handle does not own. Now every schema change of the Java API is refused with a `DatabaseIsReadOnlyException` before it changes anything: creating or dropping a type, bucket, index or property, renaming a type, `bulkChange()`, and the attribute setters (custom values, property and type attributes, triggers). Registering a function library that is saved in the schema (SQL, JavaScript, Cypher) is refused too, while a native Java function library, which is never saved, can still be registered. Reads and the schema getters are unaffected.
+
+*Impact:* code that changed the schema of a `READ_ONLY` handle, including changes that only lived in memory and were never saved (a custom value, a property attribute), now gets a `DatabaseIsReadOnlyException`. `createTypeIndex()` raises it as it is, not wrapped in an `IndexException`. `createDocumentType()` and `createProperty()` raise it instead of a `TransactionException`.
+
+*Action:* open the database in the default read-write mode to change its schema. See <<java-tutorial,the Java tutorial>>.
 
 [discrete]
 ====== 26.11.1 - MCP writes need `allowSchemaChange` to create a type
@@ -323,6 +978,8 @@ The form that takes a `TimeSeriesBatch` is held to the same rules (issue #10487)
 SQL `split()`, the `split()` function and `text.split()` answer the same list as the openCypher `split()` (issue #10485): `'a,'.split(',')` is `['a', '']` and `','.split(',')` is `['', '']`, where the empty pieces at the end were dropped (`['a']` and `[]`). An empty delimiter splits a string into its characters, a character outside the Basic Multilingual Plane (an emoji) being one, and `replace()` with an empty search puts the replacement between characters and never inside one.
 
 *Impact:* a query that counted the pieces of a text ending with the delimiter, or compared the last one, sees one more piece.
+
+Since 26.12.1 `text.split()` is no longer part of this rule: it is APOC's split around a regular expression (see the entry on the `text.*` functions above), and it drops the empty pieces at the end again unless its `limit` is negative.
 
 *Action:* remove the empty last piece in the query if it is not wanted, for example by trimming the delimiter from the end of the text before splitting it.
 
@@ -769,7 +1426,7 @@ A multi-page record is stored as a chain of chunks, each holding a link to the n
 
 Every request of a remote client (HTTP, Postgres, BOLT, Redis, gRPC, Gremlin Server, MCP, MongoDB) now goes through a query admission gate: at most twice the number of cores run at once, and a request that arrives when they are all taken, or when the running queries hold more than 80% of the query heap budget, waits in a queue and starts in arrival order (issue #9518). Before, every request started at once, and under a burst of heavy queries the last ones were refused by the heap budget or exhausted the heap.
 
-*Impact:* under load a request can wait before it starts, up to `arcadedb.queryQueueTimeout` (30 seconds by default), and is refused as retryable once that runs out or when `arcadedb.queryQueueMaxSize` requests already wait (HTTP `503`). A MongoDB request is refused at once instead of waiting. A BOLT result stream that is not read to the end keeps its slot until it is.
+*Impact:* under load a request can wait before it starts, up to `arcadedb.queryQueueTimeout` (30 seconds by default), and is refused as retryable once that runs out or when `arcadedb.queryQueueMaxSize` requests already wait (HTTP `503`). A MongoDB request is refused at once instead of waiting. Up to v26.11.1, a BOLT result stream that is not read to the end keeps its slot until it is.
 
 *Action:* none for most installations. Size the gate with `arcadedb.queryMaxConcurrent`, `arcadedb.queryAdmissionHeapWatermark`, `arcadedb.queryQueueTimeout` and `arcadedb.queryQueueMaxSize` (see <<setting-table,Settings>>), or set `arcadedb.queryMaxConcurrent=0` for the previous behavior.
 
@@ -907,7 +1564,7 @@ back.
 
 openCypher used to store `time()`, `localtime()`, zoned `datetime()` and `duration()` values as Strings and guessed the type back from the text, so a String such as `"09:00-17:00"` read back as a time. They are now stored in four new property types, `OFFSET_TIME`, `LOCAL_TIME`, `ZONED_DATETIME` and `DURATION`, and a new database never reinterprets a String (issues #8572, #9462, #9636). A zoned `datetime()` written to a `DATETIME` property is stored as an instant and reads back as the UTC wall clock; before, it kept the local wall clock.
 
-*Impact:* a database written by 26.10.1 or earlier keeps the old reading of undeclared properties until it is migrated, so existing queries keep working after the upgrade. The migration is one-way and converts every String with a temporal shape on an undeclared property, including one meant as text.
+*Impact:* a database written by an earlier version keeps the old reading of undeclared properties until it is migrated, so existing queries keep working after the upgrade. The migration is one-way and converts every String with a temporal shape on an undeclared property, including one meant as text.
 
 *Action:* take a backup, quiesce writers, and run `CALL db.migrateLegacyTemporals() YIELD records, properties` once per database (under HA, on the leader; the user needs `updateDatabaseSettings`). To convert only some properties, declare each with its new type and copy the values through a scratch property instead. See <<cypher-temporal-migration,Migrating Cypher temporals stored as Strings>>.
 
@@ -997,7 +1654,7 @@ SQL decided whether a statement reads, writes or changes the schema from its top
 
 A named Cypher constraint now records what its `CREATE CONSTRAINT` created, and `DROP CONSTRAINT <name>` removes exactly that; before, it did nothing (issues #9646, #9707). Creating a constraint under a name in use and dropping an unknown name now raise an error, unless `IF NOT EXISTS` or `IF EXISTS` is given.
 
-*Impact:* a named constraint created by 26.10.1 or earlier has no such record, so `DROP CONSTRAINT <name>` raises an error for it.
+*Impact:* a named constraint created by an earlier version has no such record, so `DROP CONSTRAINT <name>` raises an error for it.
 
 *Action:* drop an old constraint by its index name, or through SQL (`DROP INDEX`, `ALTER PROPERTY ... MANDATORY false`). See <<cypher-drop-constraint,`DROP CONSTRAINT`>>.
 
@@ -1120,7 +1777,7 @@ A snapshot install now ships a vector index graph file (`.vecgraph`) empty, and 
 
 *Impact:* the first search on a vector index after a snapshot install, or after a restore whose graph could not be archived, pays one graph build. Archives taken before 26.10.2 restore the old graph unverified (counted in `unverifiedGraphReuses` and logged at `WARNING`).
 
-*Action:* after restoring an archive taken with 26.10.1 or earlier, run `REBUILD INDEX` on its vector indexes. See <<restore,Restore>>.
+*Action:* after restoring an archive taken with an earlier version, run `REBUILD INDEX` on its vector indexes. See <<restore,Restore>>.
 
 [discrete]
 ====== 26.10.2 - A follower's write refusal is a redirect on every protocol
@@ -1202,11 +1859,11 @@ The Docker images are built on `eclipse-temurin:25-alpine` instead of Java 21, w
 *Action:* check custom JVM options against Java 25. To try a custom policy without blocking, set `arcadedb.server.httpContentSecurityPolicyReportOnly=true`. See <<upgrade-docker,Docker / Kubernetes>>.
 
 [discrete]
-====== 26.10.2 - New and rebuilt hash indexes use page layout 3, which 26.10.1 cannot open
+====== 26.10.2 - New and rebuilt hash indexes use page layout 3, which older servers cannot open
 
 A `NOTUNIQUE_HASH` key whose record ids would take more than a quarter of a page now keeps them in a chain of pages of their own, so adding a record to a key costs the same whatever the key already holds (issue #9228). Before, the cost of an insert grew with the record ids the key already held: 49 pages were written per insert into a key with 20,000 of them. Every hash index created or rebuilt by 26.10.2, `UNIQUE_HASH` included, is written at page layout version 3. Hash indexes created by older versions keep working at their layout and move to version 3 only on `REBUILD INDEX`.
 
-*Impact:* none on upgrade. A 26.10.1 server knows layouts 1 and 2 only, and refuses a hash index at layout 3 (see <<downgrade-hash-indexes>>).
+*Impact:* none on upgrade. A server older than 26.10.2 knows layouts 1 and 2 only, and refuses a hash index at layout 3 (see <<downgrade-hash-indexes>>).
 
 *Action:* to get the new layout on an existing `NOTUNIQUE_HASH` index with large keys, run `REBUILD INDEX` on it. See <<index-hash,Hash index>>.
 
@@ -1231,7 +1888,7 @@ A `NeedRetryException` now tells whether retrying on the same server can succeed
 [discrete]
 ====== 26.10.2 - GraphQL introspection reports real types, and Cypher typed constraints keep a property's attributes
 
-* GraphQL introspection of a type with no `.gql` declaration reports `MAP` and untyped `EMBEDDED` as the new `JSON` scalar, `EMBEDDED OF <T>` as an object, `LINK` as `ID`, `DECIMAL` as the new `BigDecimal` scalar and `BINARY` as a list of `Int`; in 26.10.1 and earlier they were all `String`. A sub-selection on a `LINK` property now resolves the linked record (issues #8756, #9467, #9468). See <<graphql-introspection-types,GraphQL type mapping>>.
+* GraphQL introspection of a type with no `.gql` declaration reports `MAP` and untyped `EMBEDDED` as the new `JSON` scalar, `EMBEDDED OF <T>` as an object, `LINK` as `ID`, `DECIMAL` as the new `BigDecimal` scalar and `BINARY` as a list of `Int`; before, they were all `String`. A sub-selection on a `LINK` property now resolves the linked record (issues #8756, #9467, #9468). See <<graphql-introspection-types,GraphQL type mapping>>.
 * `CREATE CONSTRAINT ... REQUIRE n.x IS :: <TYPE>` keeps the property's earlier attributes (`MANDATORY`, `READONLY`, `REGEXP`, `MIN`, `MAX`, `DEFAULT`) instead of dropping them, and checks the records already stored: when one fails, the constraint is refused and the old declaration stays (issue #9304). See <<cypher-is-typed-retype>>.
 
 *Action:* regenerate GraphQL client code built from introspection, and expect a typed constraint over existing data that does not fit to be refused.
@@ -1254,166 +1911,6 @@ A `NeedRetryException` now tells whether retrying on the same server can succeed
 * PostgreSQL: `SERIALIZABLE`, `READ ONLY` and `AND CHAIN` in `BEGIN` / `START TRANSACTION` / `COMMIT` / `ROLLBACK` are refused with SQLSTATE `0A000` instead of a syntax error (issues #9631, #9753).
 
 *Action:* do not retry a write the client reports as possibly applied without checking its outcome, and branch on the `error` field or the status instead of the `message` text.
-
-[discrete]
-====== 26.10.1 — Sparse-vector top-K scores a window of documents at a time
-
-`vector.sparseNeighbors` on an `LSM_SPARSE_VECTOR` index now scores documents in windows (setting `arcadedb.sparseVectorScoringWindow`, default `16384`). On wide queries this is about twice as fast, and queries no longer wait for a `COMPACT INDEX` or a memtable flush to finish (issues #9200, #9209, #9210).
-
-*Impact:* scores can differ from earlier versions in the last bit, so documents with exactly equal scores may rank in a different order.
-
-*Action:* none. Set `arcadedb.sparseVectorScoringWindow` to `0` to go back to the previous traversal.
-
-[discrete]
-====== 26.10.1 — The remote `ArcadeGraph` connects to the Gremlin port the server is bound to
-
-The remote `ArcadeGraph` client used to connect to Gremlin Server on the fixed port `8182`. It now uses the port the server advertises (`GET /api/v1/server?mode=cluster`, `ports.gremlin`), and falls back to `8182` when the server advertises none (issue #8578).
-
-*Impact:* only a client that reaches Gremlin Server through a port mapping (for example a container or load balancer publishing `8182` to a different internal port), which worked by accident before.
-
-*Action:* set the client setting `arcadedb.gremlin.client.port` to the port the client must connect to.
-
-[discrete]
-====== 26.10.1 — Negative zero equals zero, and a few query results change
-
-`-0.0` is now equal to `0.0` everywhere (SQL and Cypher, `=`, `IN`, ordering, indexed or not), as IEEE 754 and openCypher define it.
-
-*Action:* a HASH index over a `FLOAT` or `DOUBLE` property that already stores `-0.0`, or an LSM index that stored both `-0.0` and `0.0`, should be rebuilt once after upgrading:
-
-[source,sql]
-----
-REBUILD INDEX `Measure[value]`
-----
-
-Other results that change:
-
-* `vector.neighbors`, `vector.sparseNeighbors` and `db.index.vector.queryNodes` on a parent type spec (`Parent[prop]`) now also search the records of its sub-types. Use the sub-type name in the spec to search only that sub-type.
-* A `FLOAT` property is equal to the `DOUBLE` bound that narrows to it, so `<`, `<=`, `>` and `>=` agree with `=` and with an index (`v = 16777217.0` finds `16777216f`, and `v < 16777217.0` no longer does).
-* An integer bound above 2^53 on a `DOUBLE` property, or above 2^24 on a `FLOAT` property, is answered by a scan instead of the index, so the result is exact.
-
-====== 26.10.1 — HASH indexes on a DECIMAL property need one `REBUILD INDEX` after upgrading
-
-A `DECIMAL` keeps the scale it was written with, so `5` and `5.00` are the same number stored two different ways. The `LSM_TREE` index family already treated them as one key; the `HASH` family did not, because it settles key identity on the serialized bytes and the two spell out differently. A `UNIQUE_HASH` index on a `DECIMAL` property therefore accepted both as separate rows, and a lookup for one spelling could not find a row stored under the other. Fixed in 26.10.1 (issue #7767).
-
-*Impact:* any `HASH`/`UNIQUE_HASH`/`NOTUNIQUE_HASH` index on a `DECIMAL` property created before 26.10.1. `LSM_TREE`/`UNIQUE`/`NOTUNIQUE` indexes are unaffected.
-
-*Action:* run `REBUILD INDEX` once, after upgrading, on every HASH index over a `DECIMAL` property:
-
-[source,sql]
-----
-REBUILD INDEX `Invoice[amount]`
-----
-
-Until it is rebuilt, the index file still holds the keys in their original form and lookups stay unreliable. If duplicates slipped in while a `UNIQUE_HASH` constraint was not being enforced, the rebuild reports them as a duplicated key — correct the data, then rebuild again.
-
-[discrete]
-====== 26.10.1 — Case-insensitive HASH indexes need one `REBUILD INDEX` after upgrading
-
-A `HASH`/`UNIQUE_HASH`/`NOTUNIQUE_HASH` index created with `COLLATE CI` did not actually fold case: an existing key and its differently-cased duplicate could both be inserted into a `UNIQUE_HASH` index, and a case-insensitive query answered through such an index could return fewer rows than the same query without an index. Fixed in 26.10.1 (issue #7766).
-
-*Impact:* any `HASH`-family index with `COLLATE CI` created before 26.10.1. `LSM_TREE`/`UNIQUE`/`NOTUNIQUE` indexes with `COLLATE CI` already folded case correctly and are unaffected.
-
-*Action:* run `REBUILD INDEX` once, after upgrading, on every case-insensitive HASH index:
-
-[source,sql]
-----
-REBUILD INDEX `Product[name]`
-----
-
-This rewrites the index with the keys folded correctly. See <<case-insensitive-indexes,Case-insensitive indexes>>.
-
-[discrete]
-====== 26.10.1 - Writes that used to store NULL or a coerced value now fail
-
-A value that the declared property type cannot take is refused with an error naming the property, instead of being stored silently as `NULL` or coerced (issues #8090, #9110). This covers:
-
-* an unparsable datetime string written to a `DATETIME`/`DATE` property (the SQL timestamp form `2024-02-29 13:45:10.123456`, which PostgreSQL clients send, is now parsed instead of being stored as `NULL`);
-* a number that overflows a `LONG`, `FLOAT` or `DOUBLE` property, an empty string written to a number, a fraction written to a `BOOLEAN`, and wrong-typed values written to `DECIMAL`, `DATETIME`, `BINARY` or `LINK` properties;
-* a typed property set from a bare sub-query, for example `UPDATE Order SET id = (SELECT max(id) FROM Order)`, which used to store `NULL` and now fails with `Cannot convert type ArrayList to INTEGER`.
-
-Schemaless properties are unaffected.
-
-*Action:* fix the statements that now fail. For a sub-query, extract the scalar, for example `SET id = (SELECT max(id) AS m FROM Order)[0].m`.
-
-[discrete]
-====== 26.10.1 - A write computed from a stale read is refused
-
-A property write on a record that another transaction changed after the current transaction read it is refused with a retryable `ConcurrentModificationException`, instead of silently overwriting the concurrent change (issue #8610). SQL `UPDATE` and Cypher `SET`/`MERGE`/`REMOVE` are not affected, since they compute their values from the latest data. See <<isolation,Isolation>>.
-
-*Action:* retry the transaction on `ConcurrentModificationException` (the `database.transaction(..., retries)` API does). Set `arcadedb.txStaleReadCheck=false` to restore the previous last-writer-wins behavior.
-
-[discrete]
-====== 26.10.1 - `TRUNCATE TYPE` refuses a vertex or edge type that holds records
-
-The refusal was documented but never fired, so `TRUNCATE TYPE` silently emptied live vertex and edge types (issue #8042).
-
-*Action:* add `UNSAFE` where the truncation is intended. See <<sql-truncate-type,TRUNCATE TYPE>>.
-
-[discrete]
-====== 26.10.1 - Postgres wire: `ROLLBACK TO SAVEPOINT` is refused
-
-It used to answer success while keeping every write made since the savepoint, so the next `COMMIT` persisted them. It now fails with SQLSTATE `0A000` and the transaction must be rolled back. See <<postgres-savepoints,Savepoints>>.
-
-[discrete]
-====== 26.10.1 - Stricter authorization for schema DDL and Gremlin scripting
-
-* `ALTER TYPE` (including the edge-type `lightweight` and `unique` settings) and `REBUILD TYPE` require the `updateSchema` permission (security advisory GHSA-9c7g-grf7-j2r5).
-* Gremlin capabilities that run code or touch files on the host are reserved to `root`: the `groovy` engine (and the `auto` fallback to it) over HTTP, Gremlin Server scripts in a language other than `gremlin-lang`, bytecode that carries a lambda, and the `io()` step on every engine (security advisory GHSA-h2j4-28h8-cj5v). Plain `gremlin-lang` traversals are unchanged. Embedded use without a bound user is unaffected.
-
-*Action:* grant `updateSchema` to the users that manage types, and run Groovy scripts, lambdas and `io()` as `root` or rewrite them as `gremlin-lang` traversals. See <<gremlin-security,Gremlin security>>.
-
-[discrete]
-====== 26.10.1 - API tokens minted over plain HTTP are logged
-
-`POST /api/v1/server/api-tokens` over plain HTTP from a non-loopback peer still works, but logs a WARNING. The new gRPC `CreateApiToken` RPC always requires TLS or a loopback peer. With `arcadedb.server.apiTokenRequireSecureTransport=true` it is refused with `412`, and *the default of that setting is scheduled to change to `true` in 27.1.1*.
-
-*Action:* mint tokens over HTTPS, from localhost, or through a reverse proxy listed in `arcadedb.server.apiTokenTrustedProxies`. See <<http-api-tokens,Create an API token>> and, for the Docker first-run flow on `http://localhost:2480`, <<docker-api-token,Docker>>.
-
-[discrete]
-====== 26.10.1 - HA defaults that changed
-
-[cols="1,1,2",options="header"]
-|===
-|Setting|Before 26.10.1|From 26.10.1
-|`ha.securityConvergenceReadinessTimeout`|no gate|With `server.readinessRequiresHA` on, a node that joined at runtime or installed a snapshot reports NOT READY for up to 30 s until its users, groups and API tokens match the leader's (issues #7819, #8414). `0` disables it.
-|`ha.securityEntryCapabilityGate`|n/a|`true`: creating or changing a group or API token is refused with `409` while any peer is down or still runs an older version, so a rolling upgrade never halts an old node. It succeeds once every node is up on 26.10.1.
-|`ha.txSchemaCheck`|n/a|`true`: a replica transaction prepared before a schema change the leader already applied is refused with a retryable `ConcurrentModificationException`. Expect retries on replicas during DDL.
-|`ha.divergedFollowerRecoveryDurationMs`|shared `ha.staleFollowerRecoveryDurationMs` (60000)|separate window, default 20000. A deployment that raised the old setting to delay the reformat of a diverged follower must raise this one.
-|`ha.grpcMaxConnectionIdleMs`|unbounded|300000: an idle inbound Raft gRPC connection is closed with a GOAWAY and reopened on the next call. `0` restores the old behavior.
-|`ha.jvmPauseCloseThresholdMs`|Ratis closed the Raft division after a 60 s JVM pause|`0`: the division is not closed; a long pause still steps a leader down and the health monitor decides on recovery. Set `60000` to restore the old behavior.
-|===
-
-See <<upgrade-ha-cluster,HA cluster upgrade>> for the rolling-upgrade procedure.
-
-[discrete]
-====== 26.9.1 — Sparse-vector indexes need one `REBUILD INDEX` after upgrading
-
-A partial compaction of an `LSM_SPARSE_VECTOR` index could give the merged segment a position ahead of a segment it had not merged. When that skipped segment held the tombstone for a document an older merged segment still had a live posting for, the delete was overruled and the document reappeared in `vector.sparseNeighbors` results — permanently, because the next full compaction then discarded the tombstone as the loser. The same inversion could restore a stale weight after an update. Fixed in 26.9.1 (issue #6379).
-
-*Impact:* `LSM_SPARSE_VECTOR` indexes on databases created before 26.9.1 that have seen deletes or updates. Upgrading corrects the ordering for every new merge, but a segment already written under the old rule cannot be repaired automatically — the record of where it should have sat is gone.
-
-*How to tell:* the server reports it once per affected index, when the index is opened:
-
-[source]
-----
-Sparse-vector index 'Doc[tokens,weights]' holds 3 segment(s) whose precedence predates the
-recency-epoch fix (issue #6379); a document deleted before those segments were merged may still
-be returned by queries. Run 'REBUILD INDEX Doc[tokens,weights]' once to rewrite them in the
-correct order.
-----
-
-The flag behind that message is stored in the segment and inherited by any later merge, so ordinary write traffic compacting the affected segments away does not silence it. Nothing else distinguishes an affected index: queries succeed and the data looks intact.
-
-*Action:* run once per sparse-vector index, after upgrading:
-
-[source,sql]
-----
-REBUILD INDEX `Doc[tokens,weights]`
-----
-
-This collapses the existing segments into a single correctly ordered segment. Indexes that have only ever been appended to are unaffected, as are databases created on 26.9.1 or later. See <<sparse-vector-search,Sparse Vector Search>>.
-
-*HA rolling upgrade:* the corrected ordering is recorded in the segment file, but reading it correctly requires the fix. During a staged rollout, a node still on the older build that receives a segment merged by an upgraded leader falls back to ordering by segment id and can still return a deleted document, until it is upgraded too. Upgrade every node before running the `REBUILD INDEX` above, and treat sparse-vector query results from a mixed-version cluster as provisional.
 
 [[upgrade-single-server]]
 ===== Single-server upgrade
@@ -1524,7 +2021,7 @@ Recommended rolling upgrade flow (zero downtime, requires quorum at all times):
 
 [NOTE]
 ====
-From 26.10.1, a node that receives replicated TIMESERIES data for a type it does not have -- or for a type that
+A node that receives replicated TIMESERIES data for a type it does not have -- or for a type that
 exists locally but is not a TIMESERIES one -- refuses the entry, which quarantines that database and triggers an
 automatic resync from the leader. Earlier releases logged the problem and carried on, which left the node's copy
 of that type permanently behind the leader's with nothing but a log line to say so.
@@ -1555,31 +2052,31 @@ For Kubernetes specifics (StatefulSet, headless service, init container for pre-
 ==== Downgrade ArcadeDB
 
 In case you need to downgrade to an older version of ArcadeDB, check the binary compatibility between the versions.
-ArcadeDB uses calendar versioning in the format `YY.M.S` (year, month, serial: for example `26.10.1` is the first release of October 2026), with 100% on-disk compatibility for migration of databases up or down between *serial* releases of the same year and month (the `S` in `YY.M.S`).
+ArcadeDB uses calendar versioning in the format `YY.M.S` (year, month, serial: for example `26.12.1` is the first release of December 2026), with 100% on-disk compatibility for migration of databases up or down between *serial* releases of the same year and month (the `S` in `YY.M.S`).
 For downgrades across months the safest path is to export the database with the newer version and re-import it with the older version.
 See <<versioning-policy,Versioning, Compatibility and Deprecation Policy>> for the full compatibility rules.
 
 [[downgrade-ha]]
 ===== Downgrading a node of an HA cluster
 
-A cluster running v26.10.1 or later replicates schema changes in a compact format that earlier builds cannot read.
+A cluster replicates schema changes in a compact format that older builds cannot read.
 Those entries stay in the Raft log, so a node that is restarted on an older build replays them and ends up with a schema that no longer matches the rest of the cluster - silently.
 
-*A node of a cluster that has run v26.10.1 or later must not be rolled back below it by restarting it on its existing Raft log.*
-If you have to go back that far, rebuild the node instead: stop it, delete its `raft-storage-<peerId>/` directory and its `databases/` folder, and start the older build so it rejoins empty and takes a fresh copy from the leader.
+*A node of a cluster must not be rolled back to an older build by restarting it on its existing Raft log.*
+If you have to go back, rebuild the node instead: stop it, delete its `raft-storage-<peerId>/` directory and its `databases/` folder, and start the older build so it rejoins empty and takes a fresh copy from the leader.
 
 NOTE: This applies only to the Raft log, not to your data. Database files themselves keep the usual serial-release compatibility described above.
 
 [[downgrade-hash-indexes]]
-===== Downgrading from 26.10.2 to 26.10.1 with hash indexes
+===== Downgrading from 26.10.2 or later with hash indexes
 
-Since v26.10.2 every hash index (`UNIQUE_HASH` or `NOTUNIQUE_HASH`) that is created or rebuilt is written at page layout version 3, which 26.10.1 does not know.
-A 26.10.1 server refuses such an index with:
+Since v26.10.2 every hash index (`UNIQUE_HASH` or `NOTUNIQUE_HASH`) that is created or rebuilt is written at page layout version 3, which older servers do not know.
+A server that predates this layout refuses such an index with:
 
 ----
 Hash index '<name>' has the page layout version 3, which this server does not support (it knows 1 and 2). It was created by a newer version: open the database with that version, or drop and recreate the index.
 ----
 
-Hash indexes that 26.10.2 opened but did not rebuild keep their older layout and still open on 26.10.1.
-Before going back, drop the hash indexes created or rebuilt by 26.10.2 (the layout version is part of the index file name) and recreate them once the database runs on 26.10.1, or export the database and re-import it.
-Do not open a database holding a hash index created or rebuilt by 26.10.1 or later with a server older than 26.10.1, which does not check the layout version: see <<index-hash,Hash index>>.
+Hash indexes that 26.10.2 opened but did not rebuild keep their older layout and still open on an older server.
+Before going back, drop the hash indexes created or rebuilt by 26.10.2 (the layout version is part of the index file name) and recreate them once the database runs on the older server, or export the database and re-import it.
+Do not open a database holding a hash index created or rebuilt at layout 3 with a server that predates the layout check, because it does not verify the layout version: see <<index-hash,Hash index>>.
