@@ -74,6 +74,13 @@ it fails with `INVALID_ARGUMENT` naming the refusal.
 NOTE: Before v26.11.1 `UpdateRecord` answered `success = true` and `updated = true` for an update a listener vetoed, and `CreateRecord`
 of a vetoed edge failed with `INTERNAL` carrying the text of a `NullPointerException`.
 
+[[grpc-transaction-database]]
+====== Transactions and the database name
+
+A request that carries a transaction id (`TransactionContext.transaction_id`) runs in the transaction's own database. _(Since v26.12.1)_ The server refuses, with `INVALID_ARGUMENT`, a request that also names another database than the one the transaction was begun on, and the message names both. The names checked are the request's `database`, `TransactionContext.database`, `InsertOptions.database` and the database of the first `InsertChunk` or `Start` message of the insert streams. A blank name is accepted: the transaction id alone selects the database. A refused `CommitTransaction` or `RollbackTransaction` leaves the transaction open. The HTTP API refuses the same mix-up with `Invalid transactional context (different db)`.
+
+NOTE: Before v26.12.1 such a request ran silently in the transaction's database and answered `success = true`, while the database it named was not touched.
+
 [[grpc-graph-batch-load]]
 ====== Graph batch load
 
@@ -362,6 +369,10 @@ answers `ALREADY_EXISTS`, no longer `INVALID_ARGUMENT`. Two answers differ from 
 are `UNAUTHENTICATED`, not `PERMISSION_DENIED`, and a retryable failure such as a Raft entry that could not be committed is
 `UNAVAILABLE`, not `ABORTED`.
 
+_(Since v26.12.1)_ `AlignDatabase` answers `INVALID_ARGUMENT` with the refusal's sentence when the database refuses
+`ALIGN DATABASE` (outside an HA cluster), as HTTP answers 400 and `ExecuteCommand` answers `INVALID_ARGUMENT` for the
+same statement. Before, it answered `INTERNAL`.
+
 On the data-plane RPCs, the `arcadedb-exception-class` trailer names the exception that decided the status rather
 than the one wrapped around it, so the Java client rebuilds the engine's own type: a `SchemaException` for a missing
 type (not the `RecordNotFoundException` that `NOT_FOUND` alone reads as), or a `DuplicatedKeyException` carrying its
@@ -492,6 +503,8 @@ The `GrpcValue` message uses a `oneof` to represent any ArcadeDB value:
 | `null_value` | Null
 |===
 
+_(Since v26.12.1)_ A `bytes_value` sent for a `STRING` property in `CreateRecord` or `UpdateRecord` is refused with `INVALID_ARGUMENT`, as the other write paths already did. Earlier versions stored a meaningless text such as `[B@19355b43`. Send a `string_value` for a `STRING` property.
+
 A `GrpcValue` can also carry a `logical_type` tag that says which ArcadeDB type it stands for. A client that ignores the
 tag still reads the plain string or timestamp.
 
@@ -520,10 +533,21 @@ A `timestamp_value` tagged `datetime`, or with no tag, is still an instant, with
 datetime: the openCypher equality matched no row, the property was stored as a `DATETIME`, and `RETURN $p` came back tagged
 `datetime` (issue #11956).
 
+_(Since v26.12.1)_ A `decimal_value` is bounded, the same way a number in an HTTP JSON request is: its `scale` must be between
+-2000 and 2000, and its `unscaled_bytes` may not be longer than 512 bytes (about 1,000 digits). A decimal sent as a
+`string_value` into a `DECIMAL` property has the same scale limit, and its text may not be longer than 4,096 characters. A value
+outside these bounds is refused with the status `INVALID_ARGUMENT` (issue #14131). A stored decimal that is wider than this is still returned.
+
 `GrpcRecord` wraps a record with its RID, type name, and a map of property name to `GrpcValue`.
 A property stored with a `null` value is in the map, with a `GrpcValue` that has no value set, so a client reads it back
 as `null` _(since v26.12.1)_. Earlier versions left it out of the map, so a record read with `LookupByRid` or a streamed
 query did not list the property at all (issue #12197).
+
+_(Since v26.12.1)_ A protobuf decoder refuses a message nested more than 100 levels deep, and every gRPC client reads
+with one. A map, an embedded document or a row counts as 3 levels of the message, a list as 2, so a stored value nested up
+to 32 map levels or 47 list levels is still readable. The server refuses to send a value that would sit deeper than 100
+levels: the call is answered `RESOURCE_EXHAUSTED` with a description that names the limit. Before, the server sent a response
+that the client could not parse and failed with `CANCELLED: Failed to read message.` (issue #14141).
 
 ===== Enums
 
@@ -550,6 +574,12 @@ are streamed in batches of `batch_size`, in the order the query returns them. Ea
 stream now carries the facets of a `FACETS` query on its last batch, `_skip` and `_limit` are ordinary parameter names,
 and a query with no `ORDER BY` is no longer sorted by `@rid`: add an `ORDER BY` when you need an order.
 
+NOTE: `StreamQuery` sends the rows the query projects, in every retrieval mode, the same rows `ExecuteQuery` and HTTP
+return: `SELECT *, !secret` leaves `secret` out, `SELECT *, name AS alias` carries `alias`, and a row whose statement
+excludes `@rid`, `@type`, `@cat`, `@in` or `@out` (`SELECT *, !@rid`) does not carry them, nested rows included
+_(since v26.12.1)_. Earlier versions streamed the whole record behind each row, so excluded properties came back and
+computed aliases were missing (issue #11942).
+
 [[grpc-projection-settings]]
 ===== Projected records
 
@@ -561,11 +591,13 @@ record the query projects as a value is sent:
 | Field | Meaning
 
 | `include_projections` | When `false`, a projected record is sent as its RID (`link_value`) only
-| `projection_encoding` | `PROJECTION_AS_LINK` sends the RID, `PROJECTION_AS_MAP` a `map_value` with `@rid`, `@type` and the properties, `PROJECTION_AS_JSON` the record's JSON in `bytes_value` with `logical_type` `json`
+| `projection_encoding` | `PROJECTION_AS_LINK` sends the RID, `PROJECTION_AS_MAP` a `map_value` with `@rid`, `@type`, `@cat` and the properties (an edge also has `@in` and `@out`), `PROJECTION_AS_JSON` the record's JSON in `bytes_value` with `logical_type` `json`
 | `soft_limit_bytes` | A soft bound, in bytes, on the projected records of the request. Past it, the remaining properties of a record are left out (MAP), and a record whose JSON is larger is sent as its RID (JSON). Unset or `0` means no limit
 |===
 
 A request without `ProjectionSettings` gets the records in JSON, with no limit.
+
+_(Since v26.12.1)_ `ExecuteCommand` applies the `ProjectionSettings` of its request like `ExecuteQuery` and `StreamQuery` do. Before, it ignored them and always sent a projected record as JSON (issue #11959). A client that sets `ProjectionSettings` on `ExecuteCommand` now gets the encoding it asked for, and `include_projections` as sent: proto3 reads an unset bool as `false`, so set it to `true` explicitly when you only choose the encoding.
 
 _(Since v26.11.1)_ A projected value that holds records - a graph traversal (`SELECT out() AS n`, and likewise `in()`, `outE()`,
 `inE()`, `both()`, `bothE()`), a list, a map, an array or a nested result row - is encoded like a top-level projected record, with
@@ -575,9 +607,29 @@ that wraps a record is sent as that record, `@rid` and `@type` included; if the 
 projects only some properties, for instance), those columns are sent next to `@rid` and `@type` instead of the record's
 properties. This is what HTTP returns for the same query.
 
+_(Since v26.12.1)_ In MAP encoding a record nested in a row (`RETURN a, r, b`) carries the same metadata as a top-level record: `@cat` is `v` for
+a vertex, `e` for an edge and `d` for any other document, and a nested edge also has `@in` and `@out` when its endpoints are known. A client can
+tell a nested node from a nested relationship and connect the relationship to its nodes. These keys count toward `soft_limit_bytes` like
+`@rid` and `@type`.
+
 NOTE: Before v26.11.1 `out()`, `in()`, `outE()` and `inE()` reached a gRPC client as a Java class name string, such as
 `com.arcadedb.graph.GraphEngine$10@63e44da5`, and the records inside a list (`both()`) as bare RIDs whatever the
 `ProjectionSettings` asked for (issues #11044, #11048).
+
+[[grpc-column-names]]
+===== Column order
+
+_(Since v26.12.1)_ `GrpcRecord.properties` is a protobuf `map`, which carries no order, and some client runtimes (Python, for
+instance) read it back in hash order. To let a client recover the order of `RETURN a, b, c`, `ExecuteCommandResponse` and
+`QueryResult` carry `repeated string column_names`: the column names of the first row, in projection order. `ExecuteCommand`
+and `ExecuteQuery` set it once on the response; `StreamQuery` sets it on every batch that carries rows, in all retrieval modes.
+
+* A row that is a single node or relationship (`RETURN n`) is sent as that record, and its one column name is the projection's (`n`), so a client can wrap the record under it.
+* A record row that a projection reshaped (SQL `SELECT *, x AS y`) lists its projected columns.
+* The field is empty when the result has no rows, or when its rows are plain records (`SELECT FROM T`).
+* The first row names the result: rows with different columns are not named separately.
+
+The change is wire-compatible: older clients ignore the new fields.
 
 [[grpc-insert-operations]]
 ===== Insert Operations
@@ -609,6 +661,13 @@ committed inside a failing chunk were stored but not counted as inserted, so a c
 inserted could duplicate them (issue #12130). A client that replays a failed `InsertBidirectional` chunk whole can
 still duplicate the rows the acknowledgement reported as inserted: replay only the rest (issue #12576).
 
+An edge row is checked before anything of it is stored: an `out` or `in` that names a record which does not exist, or a
+record that is not a vertex, fails the row, and no edge record is left behind. Under `NONE` each edge row runs in a
+transaction of its own, committed with the row and rolled back when it fails. `CreateRecord` of an edge answers
+`NOT_FOUND` for a missing endpoint and `INVALID_ARGUMENT` for an endpoint that is not a vertex, as SQL `CREATE EDGE` does.
+_(Since v26.12.1.)_ Before, a failed edge row could leave a stored edge record, wired to one vertex or to none, and
+`CreateRecord` with a document as endpoint answered `INTERNAL` (issue #14195).
+
 An `InsertBidirectional` stream is a `Start`, the chunks, then a `Commit`, and the chunks are numbered 1, 2, 3, ... in
 `chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` is below 1, an unset one included (the proto3 default is 0), is
 refused with `INVALID_ARGUMENT`, the session is rolled back and the call ends. Before, such a chunk was taken for a replay of
@@ -624,6 +683,13 @@ back), and with OK when none was. A stream that wrote into a client transaction 
 rolls it back on a half-close, its owner ends it, and the status text says so. Before, the rollback happened but the call
 never ended, so a client without a deadline waited forever. The Java client numbers its chunks from 1 and sends the `Commit`
 before it half-closes, so it is not affected.
+
+The `Commit` message that ends an `InsertBidirectional` session carries a `commit` and a `rollback` flag. _(Since v26.12.1.)_ With
+`rollback` alone, the server rolls back the transaction the session holds open and counts the rows that were open as `failed`, with
+one `InsertError` of code `ROLLED_BACK` and `row_index` `-1`, so the `Committed` summary states what is stored. Rows already committed
+(earlier batches under `PER_BATCH`, the rows of `PER_ROW` and `NONE`) stay and stay counted as `inserted`; a client transaction is not
+touched. With both flags set the session is refused with `INVALID_ARGUMENT` and nothing is committed. With `commit` alone, or neither
+flag, the session commits. Before, the flags were ignored and every `Commit` committed (issue #14197).
 
 [cols="1,1,3", options="header"]
 |===
@@ -648,7 +714,12 @@ before it half-closes, so it is not affected.
 | `UNKNOWN_TRANSACTION` | The chunk named a transaction id the server does not know or has expired
 | `INVALID_KEY_COLUMN` | `key_columns` contains an empty name
 | `MISSING_ENDPOINTS` | An edge row has no `out` or no `in`
+| `MISSING_KEY` | _Since 26.12.1._ Under `CONFLICT_UPDATE` or `CONFLICT_IGNORE`, a row has no value, or a null one, for a key column; `field` names the column. The row is refused and the rest of the chunk is still written. A dry run (`validate_only`) reports it too
 |===
+
+The key columns of `CONFLICT_UPDATE` and `CONFLICT_IGNORE` are compared as the columns store them. A `DATETIME` key keeps
+milliseconds, `DATETIME_SECOND` seconds and `DATETIME_MICROS` microseconds, so a key sent with a finer timestamp (for example
+`Instant.now()`) matches the row stored by an earlier send and is updated or ignored instead of being inserted again _(since v26.12.1)_.
 
 ===== Command Results & Write Statistics
 
@@ -662,6 +733,7 @@ before it half-closes, so it is not affected.
 | `affected_records` | Server-computed count: one per row the statement answered, except for the single `{count: N}` row of an UPDATE or DELETE without `RETURN`, which reports N. A projection of your own values (`RETURN AFTER v`, `RETURN k * 100 AS z`) is not added up. _Before 26.12.1_ every numeric column of every row that was not a record was summed
 | `execution_time_ms` | Server-side execution time
 | `records` | Optional row payload, returned when `return_rows` is set on the request
+| `column_names` | _(Since v26.12.1)_ The column names of the first row in projection order, see <<grpc-column-names>>
 | `stats` | A `QueryUpdateStats` message, *present only for write commands that mutated data*
 |===
 
