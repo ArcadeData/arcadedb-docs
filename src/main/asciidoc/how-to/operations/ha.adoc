@@ -1122,7 +1122,7 @@ All endpoints require authentication as the `root` user.
 
 |POST
 |`/api/v1/cluster/security-seed`
-|Leader-only: replicate the cluster security documents to the calling node. Requires the cluster token and is called by peers, not by operators. The caller may send digests of the copies it already holds, in which case a node already in step is answered without anything being written. Any other server answers `409` and names the current leader. See <<ha-security-documents,Cluster security documents>>.
+|Leader-only: replicate the cluster security documents to the calling node. Requires the cluster token and is called by peers, not by operators. The caller may send digests of the copies it already holds, in which case a node already in step is answered without anything being written. Any other server answers `409` and names the current leader. A leader whose own documents are not yet confirmed since a snapshot install answers `503` and the caller retries _(since v26.12.1)_. See <<ha-security-documents,Cluster security documents>>.
 |===
 
 [NOTE]
@@ -1265,6 +1265,8 @@ That second case covers a Kubernetes pod whose data volume is persistent but who
 A node asks the leader for the current documents shortly after it first sees one, and again after it receives a snapshot, sending digests of the copies it already holds so that a node already in step costs one HTTP request and no Raft entries.
 +
 With `arcadedb.server.readinessRequiresHA` on, a node that joined at runtime or was caught up by a snapshot is held NOT READY until its documents converge, for at most `arcadedb.ha.securityConvergenceReadinessTimeout` (30 s by default), so a load balancer does not route logins to it while it still enforces stale credentials. See <<observability-health-security-convergence,security-convergence readiness>>.
++
+_(Since v26.12.1.)_ After a snapshot install, a node's documents count as *unconfirmed* until a leader has answered a catch-up made after that install with nothing left uncommitted: either its copies matched the leader's, or the leader sent the ones that differed and all of them committed. The snapshot carries none of them, so until then they can be older than the cluster's. The state is kept in the `security-unconfirmed-since-install` file of the state-machine directory, so a restart does not clear it, and there is no setting for it. While a node is unconfirmed, it does not send its own copies to the cluster: a seed it would run (on a membership change, for an admission or a catch-up, or the re-run of one that was owed) is not run, and `POST /api/v1/cluster/security-seed` is answered `503` with `"seeded": false`, also when the caller's digests match, so the caller retries. It does not keep leadership either: the cluster hands it to a peer whose documents are confirmed. A follower in this state asks the leader again every 30 seconds, so a catch-up that ran out of attempts does not leave the node unconfirmed until the next leader change.
 +
 NOTE: A node that is already leading the cluster by the time its catch-up runs has no peer to ask, so its own copy becomes the cluster's reference. It says so once, at `INFO`, starting with `This node leads the cluster by the time its security catch-up ran`. If that node's `config/` directory was restored out of band, re-apply the security changes made while it was away.
 
