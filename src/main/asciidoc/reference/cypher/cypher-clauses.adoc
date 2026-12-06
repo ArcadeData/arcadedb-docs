@@ -445,6 +445,10 @@ RETURN p.name AS personName, p.age AS personAge
 MATCH (a:Person)-[r:KNOWS]->(b:Person)
 RETURN *
 
+// All variables plus more items
+MATCH (a:Person)-[r:KNOWS]->(b:Person)
+RETURN *, a.name + ' knows ' + b.name AS sentence
+
 // Return expressions
 MATCH (p:Person)
 RETURN p.name, toUpper(p.city) AS upperCity
@@ -468,6 +472,19 @@ RETURN count(DISTINCT n) AS uniqueCount, sum(DISTINCT n) AS uniqueSum
 // Standalone expressions (no MATCH)
 RETURN abs(-42), sqrt(16), range(1, 5)
 ----
+
+`RETURN *` stands for every variable in scope at the `RETURN`, including the columns a `CALL { ... }` subquery returns
+(also when the subquery itself ends in `RETURN *`). Items written after the star are added to those columns, and the
+query works the same with `DISTINCT` and with aggregations: `RETURN *, count(*) AS c` groups by every variable in scope.
+An item named like one of the star's variables (`RETURN *, b.name AS b`) is refused as a column defined twice, as in
+Neo4j. When the variables in scope are only known at run time (after `CALL ... YIELD *` of a user function, whose output
+no signature declares), the star is resolved while the query runs, and an aggregation over it is refused: list the
+grouping keys explicitly. _(Since v26.12.1: before, the items after the star were dropped.)_
+
+NOTE: `RETURN *` returns the variables in scope sorted by name, as Neo4j does: the `RETURN *` example above answers `a`, `b`, `r`.
+The columns announced for a result with no rows (the Bolt `fields`) are in the same order. In `RETURN *, expr AS alias`
+the star's variables come first, sorted, and the explicit items follow in the order written. _(Since v26.12.1: before,
+the columns came in the order the query plan bound the variables, which could differ from the written order.)_
 
 TIP: In a read-only query with `RETURN DISTINCT`, the clauses after the last one that binds a returned variable
 (`MATCH`, `OPTIONAL MATCH`, `UNWIND`, a `WITH` that only passes variables on) can only keep or drop a row. ArcadeDB
@@ -1279,6 +1296,10 @@ SKIP number
 LIMIT number
 ----
 
+`SKIP` and `LIMIT` can be written in either order, and they are always applied in the same order: the `ORDER BY` first,
+then the `SKIP`, then the `LIMIT`. `RETURN p.name ORDER BY p.name LIMIT 10 SKIP 20` therefore returns the same rows as
+`RETURN p.name ORDER BY p.name SKIP 20 LIMIT 10`. Neo4j 5 refuses the reverse order with a syntax error.
+
 *Examples:*
 
 [source,cypher]
@@ -1404,6 +1425,8 @@ The EXPLAIN output includes:
 * An `EAGER (read/write barrier)` step where the query reads its match into memory before writing - see
   <<cypher-reads-and-writes,Reads and Writes in the Same Query>>
 
+_(Since v26.12.1)_ `EXPLAIN` of a statement that calls a procedure or function that does not exist (for example `EXPLAIN CALL nosuch.proc() YIELD x RETURN x`) is refused with the same unknown-procedure error the statement gives when it runs (`Neo.ClientError.Procedure.ProcedureNotFound` over Bolt), instead of returning a plan. Client libraries use this to find out whether a server has a procedure.
+
 [source,text]
 ----
 OpenCypher Native Execution Plan
@@ -1432,6 +1455,8 @@ Using Traditional Execution (Non-Optimized)
 Reason: Query pattern not yet supported by optimizer
 Execution will use step-by-step interpretation
 ----
+
+*Schema and user commands.* An `EXPLAIN` of a command that is run directly and not planned (`CREATE` / `DROP INDEX`, `CREATE` / `DROP CONSTRAINT`, `CREATE` / `DROP` / `ALTER USER`, `CREATE OR REPLACE USER`, session statements, `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW PROCEDURES`, `SHOW FUNCTIONS`) answers a plan that names the command and states that it is described, not executed, and changes nothing _(since v26.12.1, issue #13927)_. Before, the command ran: `EXPLAIN CREATE INDEX` created the index and `EXPLAIN DROP USER alice` dropped the user.
 
 *Composite indexes.* A node pattern that binds only the leading properties of a composite index, `(n:T {a: $x})` with an index on `T(a, b)`, reads the index entries starting with that value on both paths, and so does `MERGE` _(since v26.12.1, issue #11576)_. Before, the non-optimized path (a `MATCH` after a `WITH`, `OPTIONAL MATCH`, `UNWIND ... MATCH`, `MERGE`) scanned the whole type unless every property of the index was bound. `PROFILE` shows it as `[index: T[a, b], prefix: a]`. A composite index with a column indexed `BY ITEM`, `BY KEY` or `BY VALUE` is not read this way while that column is left unbound: a record with an empty collection has no entry there, so the statement scans the type.
 
@@ -1521,6 +1546,10 @@ query3 ...]
 ----
 
 IMPORTANT: All queries in a UNION must return the same column names.
+A `RETURN *` branch answers the variables in scope, so `MATCH (a) RETURN * UNION MATCH (b) RETURN *` is refused with
+`DifferentColumnsInUnion`, while `MATCH (a) RETURN * UNION MATCH (a) RETURN a` is accepted. The same rule applies to a
+`UNION` inside `CALL { }` and to the branches of a `WHEN ... THEN ... ELSE` conditional query
+(`DifferentColumnsInConditionalQuery`).
 
 *Examples:*
 
@@ -1599,6 +1628,7 @@ The `CALL` clause invokes procedures and functions. This includes built-in datab
 | `db.propertyKeys()` | Returns all property keys defined in the schema
 | `db.schema()` | Returns schema visualization data
 | `db.schema.visualization()` | Returns schema visualization data (alias)
+| `db.analyticalView.create(name [, vertexTypes, edgeTypes, config])`, `db.analyticalView.list()`, `db.analyticalView.rebuild(name)`, `db.analyticalView.drop(name [, {ifExists: true}])` | Manage a Graph Analytical View, as the SQL statements do. See <<graph-olap,Graph Analytical View>>. _(Since v26.12.1)_
 |===
 
 These procedures only return the types the current user is allowed to read, like `SELECT FROM schema:types` in SQL.
@@ -1852,11 +1882,37 @@ Subqueries allow you to isolate complex query logic, perform computations on imp
 
 NOTE: _(Since v26.12.1, issue #13282)_ In a `CALL { }` without a scope list, the leading `WITH` imports an outer variable only as a plain reference: `WITH x` or `WITH x AS x` (or `WITH *` for all of them). A leading `WITH` that reads an outer variable inside an alias or an expression (`WITH x AS q`, `WITH x + 1 AS q`), or in its own `WHERE` or `ORDER BY`, without also naming it as a plain reference, is refused with an `UndefinedVariable` error that names the rule, as Neo4j does. Import it first and compute afterwards (`WITH x WITH x AS q`, or `WITH x, x * 2 AS d`), or list it in the scope clause (`CALL (x) { WITH x AS q ... }`). Before v26.12.1 such a statement ran and the body read the variable as `null`, so a writing body such as `CALL { WITH x AS q CREATE (:C {q: q}) } IN TRANSACTIONS` created nodes without the property.
 
+A subquery cannot hand back, under its own name, a variable the outer query already binds. With `RETURN *` this means
+every name the outer query binds must be one the subquery imported (`CALL (z) { ... }`, `CALL (*) { ... }`, or a
+leading `WITH z` / `WITH *`) and did not bind again before its `RETURN` (`WITH 1 AS z`, `UNWIND ... AS z`,
+`LOAD CSV ... AS z`, `YIELD z`). Otherwise the query is refused with `VariableAlreadyBound`, as in Neo4j:
+
+[source,cypher]
+----
+// Refused: b is bound outside but not imported, so RETURN * would overwrite it
+MATCH (z:A), (b:B)
+OPTIONAL CALL (z) { MATCH (z)-[r:X]->(b) RETURN * }
+RETURN *
+
+// Accepted: z is imported and returned as it came in
+MATCH (z:A)
+CALL (z) { MATCH (z)-[r:X]->(c) RETURN * }
+RETURN *
+----
+
+_(Since v26.12.1: before, a `RETURN *` subquery overwrote the outer variable with its own value, or with
+`OPTIONAL CALL` kept the outer value on the rows it did not answer, issue #12387.)_
+
 TIP: In a read-only query the subquery hands its rows to the outer query as it finds them, and reads only as many as
 the rest of the query asks for: in `CALL { ... UNION ALL ... } RETURN x LIMIT 3`, a later `UNION` branch does not run
 when the earlier ones already gave 3 rows. A `UNION` inside `CALL { }` removes duplicates exactly as a top-level `UNION`
 does, so `1` and `1.0` count as the same value. _(Since v26.11.1: before, the whole subquery ran before its first row
 was returned, and a `UNION` inside it compared values by their text.)_
+
+`OPTIONAL CALL { ... }` keeps an outer row the subquery returns no row for, and binds every column the subquery returns
+to `null` on it, the same columns a matching row carries (with `RETURN *`, the variables in scope at the subquery's
+`RETURN`). An outer variable the subquery imports keeps its value. _(Since v26.12.1: before, those columns were left
+out of the row, so `RETURN *` answered fewer columns than the query declared.)_
 
 TIP: In a statement that does not write, the body of a `CALL { }`, `EXISTS { }`, `COUNT { }` or `COLLECT { }` is
 planned once per execution of the statement and run again for each outer row, instead of being planned again for every
@@ -2418,6 +2474,8 @@ DROP INDEX person_name IF EXISTS
 
 _(Since v26.10.2)_ The index is created under the name the statement gives it, which is the name <<cypher-show-indexes,`SHOW INDEXES`>> lists, `DROP INDEX` takes, and SQL sees. An index created without a name is named `<Type>[<property>,...]`, for example `Person[name]`: use backtick escaping to drop it, `+DROP INDEX `Person[name]`+`. Before 26.10.2 the name was ignored, so `DROP INDEX person_name` dropped nothing.
 
+_(Since v26.12.1)_ The name of `CREATE INDEX`, `CREATE CONSTRAINT`, `DROP INDEX` and `DROP CONSTRAINT` can be a parameter, as in Neo4j: `CREATE INDEX $name FOR (p:Person) ON (p.name)` names the index with the value of the parameter `name`, which must be a string (otherwise the statement fails with `Expected String, but got: <type>`). Before 26.12.1 the index was named literally `$name`.
+
 Index and constraint names share one namespace, as in Neo4j:
 
 * a name already taken by an index or a constraint is refused, and with `IF NOT EXISTS` the statement does nothing;
@@ -2499,6 +2557,22 @@ Further behavior, all since v26.11.1:
 
 ---
 
+[[cypher-create-text-index]]
+====== CREATE TEXT INDEX
+
+_(Since v26.12.1, issue #13472)_ `CREATE TEXT INDEX` builds a TEXT index on one property of a label or relationship type, and `SHOW INDEXES` lists it as `TEXT` (provider `text-2.0`). Before, the statement built a `RANGE` index, or nothing when the property already had one.
+
+[source,cypher]
+----
+CREATE TEXT INDEX bodyText IF NOT EXISTS FOR (n:Doc) ON (n.body)
+----
+
+* A TEXT index is a full-text index that splits the value into case-sensitive trigrams. The planner uses it for `CONTAINS`, `STARTS WITH` and `ENDS WITH` with a string literal or parameter pattern; see <<cypher-string-operators,String Operators>> for how it narrows the candidates and when a label scan or another index is used instead.
+* It sits next to a `RANGE` index on the same label and property, as in Neo4j. The second index created on the same properties is named `<Type>[<property>]_fulltext` or `<Type>[<property>]_lsm_tree`.
+* It covers exactly one property.
+* `db.index.fulltext.queryNodes` and `queryRelationships` refuse it: query a TEXT index with `CONTAINS`, `STARTS WITH` or `ENDS WITH`.
+* A TEXT index and a `FULLTEXT` index on the same property cannot both exist.
+
 [[cypher-show-indexes]]
 ===== SHOW INDEXES
 
@@ -2511,7 +2585,7 @@ Further behavior, all since v26.11.1:
 SHOW [ALL | RANGE | TEXT | POINT | VECTOR | FULLTEXT | LOOKUP] INDEXES
 ----
 
-The keyword after `SHOW` restricts the list to one type of index, matched against the `type` column. ArcadeDB has no `TEXT` or `LOOKUP` index, so those two list nothing. `YIELD`, `WHERE`, `ORDER BY`, `SKIP`, `LIMIT` and `RETURN` work as on every `SHOW` command.
+The keyword after `SHOW` restricts the list to one type of index, matched against the `type` column. ArcadeDB has no `LOOKUP` index, so that one lists nothing. `TEXT` lists the indexes made by <<cypher-create-text-index,`CREATE TEXT INDEX`>> _(since v26.12.1)_. `YIELD`, `WHERE`, `ORDER BY`, `SKIP`, `LIMIT` and `RETURN` work as on every `SHOW` command.
 
 *Result columns:*
 
@@ -2546,6 +2620,47 @@ WHERE owningConstraint IS NULL
 
 // Count the vector indexes
 SHOW VECTOR INDEXES YIELD name RETURN count(name) AS total
+----
+
+---
+
+[[cypher-show-routines]]
+===== SHOW PROCEDURES / SHOW FUNCTIONS
+
+`SHOW PROCEDURES` and `SHOW FUNCTIONS` list the procedures and functions the database can run, with Neo4j's syntax and columns. _(Since v26.12.1)_ They are answered by the openCypher engine from what is registered, so they give the same answer over every protocol that runs Cypher: HTTP, Studio, gRPC, Bolt and the embedded Java API. Before v26.12.1 Bolt answered no row to both, and gRPC and HTTP refused them.
+
+*Syntax:*
+
+[source,cypher]
+----
+SHOW PROCEDURES
+SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS
+----
+
+Both commands accept `YIELD`, `WHERE`, `ORDER BY`, `SKIP`, `LIMIT` and `RETURN` like every `SHOW` command, see <<cypher-show-filtering,Filtering the output of a SHOW command>>.
+
+*Result columns:*
+
+[%header,cols="1,3"]
+|===
+| Command | Columns
+| `SHOW PROCEDURES` | `name`, `description`, `mode` (`READ`, `WRITE` or `SCHEMA`), `worksOnSystem`
+| `SHOW FUNCTIONS` | `name`, `category`, `description`
+|===
+
+`YIELD *` adds `signature`, `argumentDescription`, `returnDescription`, `admin`, `rolesExecution`, `rolesBoostedExecution`, `isDeprecated`, `deprecatedBy` and `option` for procedures, and `signature`, `isBuiltIn`, `argumentDescription`, `returnDescription`, `aggregating`, `rolesExecution`, `rolesBoostedExecution`, `isDeprecated` and `deprecatedBy` for functions. What the engine does not know, such as the category of a function or the type of an argument, is `null`.
+
+Functions are listed under the name Neo4j spells them (`toString`, `elementId`). A routine that the engine also resolves under the `apoc.` prefix is listed under both names, so `WHERE name STARTS WITH 'apoc'` finds it. Over Bolt, the `db.ping` and `dbms.*` calls the Bolt layer answers itself are listed too, with mode `DBMS`. `EXECUTABLE BY <user>` is parsed and ignored: ArcadeDB has no per-procedure privileges.
+
+*Examples:*
+
+[source,cypher]
+----
+// Is a procedure available?
+SHOW PROCEDURES YIELD name WHERE name = 'db.labels'
+
+// Every function whose name starts with "apoc"
+SHOW FUNCTIONS YIELD name WHERE name STARTS WITH 'apoc'
 ----
 
 ---
@@ -2880,7 +2995,7 @@ ROLLBACK
 
 The optional `ISOLATION` clause is an ArcadeDB extension — GQL does not define isolation levels for `START TRANSACTION`. It accepts `READ_COMMITTED` (the default) or `REPEATABLE_READ`, matching the SQL `BEGIN ISOLATION` statement.
 
-NOTE: To span multiple requests the transaction needs a stateful session. Over HTTP, pass a session id (the `arcadedb-session-id` header); over Bolt, the connection provides the session. Over stateless HTTP without a session each request runs in its own transaction.
+NOTE: To span multiple requests the transaction needs a stateful session. Over HTTP, pass a session id (the `arcadedb-session-id` header); over Bolt, the connection provides the session. Over stateless HTTP without a session, and over gRPC outside a client transaction, each request runs in its own transaction, so `START TRANSACTION`, `COMMIT` and `ROLLBACK` sent there on their own are refused with a client error _(since v26.12.1; before, they were answered OK and did nothing)_.
 
 NOTE: `COMMIT` with no active transaction reports an error; `ROLLBACK` with no active transaction is a no-op. A second `START TRANSACTION` while one is already active opens a nested transaction (as with SQL `BEGIN`). The GQL access modes `READ ONLY` / `READ WRITE` are not implemented (ArcadeDB has no read-only transaction mode); `START TRANSACTION READ ONLY` reports a parse error.
 
