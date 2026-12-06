@@ -511,6 +511,23 @@ says, so a `RESET` or a dropped connection between `RUN` and `PULL` does not rol
 an auto-commit write as one transaction with server-side retry on MVCC conflicts, which deferring the commit would give up.
 The official drivers send `PULL` right after `RUN`, so ordinary driver use is unaffected, and so are explicit transactions.
 
+[[bolt-first-write-retry]]
+====== A refused first write is retried by the server
+
+_(Since v26.12.1.)_ When a write statement is refused because of a concurrent transaction (a conflict raised while the
+statement runs), and the explicit transaction has not written anything yet, the server rolls back, waits, begins a fresh
+transaction and runs the statement again, instead of failing the transaction back to the driver. This saves the driver
+from re-sending the whole transaction after its own retry backoff. It applies only when:
+
+* the transaction is in the default `READ_COMMITTED` isolation level,
+* no other result of the transaction is still open, and
+* the transaction has no changes yet (for example, the first write after statements that wrote nothing).
+
+The number of attempts and the wait between them follow `arcadedb.txRetries`, `arcadedb.txRetryDelayBase` and
+`arcadedb.txRetryDelay`. The `tx_timeout` of `BEGIN` is not extended by the retries. A statement after the transaction's
+first write, and a conflict raised at `COMMIT`, still go to the driver as `Neo.TransientError.*`, so keep using managed
+transactions (`executeWrite`) on contended write paths.
+
 [[bolt-terminate]]
 ===== Listing and terminating running statements
 
