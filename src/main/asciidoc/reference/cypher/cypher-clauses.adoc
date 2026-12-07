@@ -555,6 +555,22 @@ new node, relationship or path under the old name. A `FOREACH` body is not held 
 
 The `MERGE` clause creates nodes or relationships if they don't exist, or matches them if they do (upsert operation).
 
+`MERGE` matches the *whole* pattern, the relationship included. When the pattern does not exist, the whole pattern is
+created, and the nodes of the pattern are created as well, even when a node with the same properties already exists:
+`MERGE (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person {name: 'Bob'})` creates a second Alice and a second Bob when the
+`KNOWS` relationship between them is the only thing that is missing. Neo4j behaves the same way. To reuse the nodes that
+are already there, bind them first with a `MATCH`, or `MERGE` the nodes before the relationship:
+
+[source,cypher]
+----
+// Reuses the Alice and the Bob that are already there
+MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'})
+MERGE (a)-[:KNOWS]->(b)
+----
+
+A `MERGE` whose pattern has a property that a unique constraint covers fails when the pattern does not exist, because
+creating it would duplicate the constrained value, as in Neo4j.
+
 *Syntax:*
 
 [source,cypher]
@@ -565,6 +581,11 @@ The `MERGE` clause creates nodes or relationships if they don't exist, or matche
 ----
 
 `ON CREATE SET` and `ON MATCH SET` accept every form the <<cypher-set,`SET`>> clause does.
+
+Each action can be repeated. Every `ON CREATE SET` and every `ON MATCH SET` clause is applied, in the order written,
+and a later clause reads what an earlier one wrote, so `ON MATCH SET n.v = 10 ON MATCH SET n.v = n.v + 1` sets `v` to
+11. The items of a single clause still read the values from before that clause, as in a stand-alone `SET`. _(Since
+v26.12.1; before, only the last clause of each kind was applied and the others were silently dropped.)_
 
 A property of the `MERGE` pattern cannot be null, since nothing matches a null and the `MERGE` would create the element
 again on every run: `MERGE (n:A {k: null})`, `UNWIND [null] AS x MERGE (n:A {k: x})`, `MERGE (n:A {k: $p})` with `$p`
@@ -800,6 +821,13 @@ A value can be the boolean of a pattern, written as `exists(pattern)`, to store 
 pattern as a value (`SET u.p = (u)-[:MFA_DEVICE]->()`) is still refused with `UnexpectedSyntax: Pattern expressions are
 not allowed in SET values`, see <<cypher-pattern-expression-boolean,a pattern expression is a boolean test>>.
 
+A property declared `NOTNULL` refuses a null, as it does in SQL. _(Since v26.12.1)_ Every openCypher form that writes
+the null is refused with the same "cannot be null" error and writes nothing: `SET n.p = null`, `SET n += {p: null}`,
+`SET n = {p: null}`, `CREATE (n:T {p: null})`, `CREATE (n:T $map)`, `MERGE ... ON CREATE SET` / `ON MATCH SET`, the same
+writes on relationships, and the batched `UNWIND $rows ... SET n += row.props` upserts. Removing the property
+(`REMOVE n.p`, or leaving it out of `SET n = {...}`) is still accepted, and a null for a property that is not `NOTNULL`
+still removes it or leaves it unstored. Up to 26.11.1 these forms silently accepted the null (issue #13227).
+
 *Concurrent updates.* A `SET` (stand-alone, or in `MERGE ... ON CREATE SET` / `ON MATCH SET`) computes the value it
 writes from the latest committed version of the record, even under the default `READ_COMMITTED` isolation. So
 `SET n.count = n.count + 1` run by concurrent transactions never silently loses an increment: a change committed by
@@ -833,11 +861,18 @@ A target is usually a variable, but any expression that evaluates to a node, a r
 
 NOTE: A node cannot be deleted if it has relationships. Use `DETACH DELETE` to delete a node and all its relationships.
 
+NOTE: A relationship that `DETACH DELETE` removes together with its node is deleted for the rest of the statement, as if
+the query had deleted it with `DELETE r`. In `MATCH (a)-[r]->(b) DETACH DELETE b RETURN r.k`, reading a property of `r`
+fails with the deleted-entity error and the statement rolls back, while `type(r)` still answers. _(Since v26.12.1;
+before, the row still answered the deleted relationship's old property values.)_
+
 NOTE: The check runs once the whole statement is processed, so `MATCH (n)-[r]-() DELETE r, n` deletes a node that has several relationships. A node that still has a relationship at the end fails the statement and nothing is deleted.
 
 NOTE: _(Since v26.12.1)_ These two failures are client errors, as in Neo4j, not server faults. A node that still has a relationship answers HTTP `409` and `Neo.ClientError.Schema.ConstraintValidationFailed` over Bolt. Reading, setting or linking a node deleted earlier in the same statement (`MATCH (n:A) DELETE n RETURN n.x`) answers HTTP `404` and `Neo.ClientError.Statement.EntityNotFound`. Before, both answered `500` and `Neo.DatabaseError.General.UnknownError`.
 
 NOTE: _(Since v26.12.1)_ The same error is raised when the deleted node or relationship is reached through another variable, a list, a map or a path the row still holds, for example `MATCH (n:A) WITH n, collect(n) AS ns DELETE n UNWIND ns AS m RETURN m.x`, a relationship removed by `DETACH DELETE` and held in `collect(r)` or in a path, or a record deleted inside a `FOREACH` body. A property read, `keys()`, `properties()`, `labels()` or a map projection of it fails, while `size()` of the list and `type()` of a deleted relationship keep working, and the elements that were not deleted are read as usual. Up to 26.11.1 such a read answered the values the entity had before the delete (issue #12548).
+
+NOTE: _(Since v26.12.1)_ `id()` and `elementId()` of a node or relationship deleted earlier in the same statement answer the id it had, as in Neo4j, so `MATCH ()-[r:R]->() DELETE r RETURN id(r)` returns the id of the removed relationship. This also holds through another variable, a list or a path the row still holds, and for `node.id()` and `rel.id()`. The id of a lightweight edge is still `null`, as it is before the delete. Up to 26.11.1 these functions answered `null` (issue #13582).
 
 NOTE: _(Since v26.12.1)_ A `DETACH DELETE` that follows a relationship pattern (`MATCH (a)-[r]->(b) DETACH DELETE a, b`, directly, behind a `WITH` that neither aggregates nor sorts, or inside a `FOREACH` or `CALL { ... }` body) reads every matched row into memory before the first deletion, so removing the relationships of `a` cannot cut short the walk of `a`'s relationships. The rows count against the query memory limits (`queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`): past them the statement fails and nothing is deleted. A plain `DELETE`, a `DETACH DELETE` of the matched relationship variables only, and a `DETACH DELETE` after a node-only `MATCH` are not read first by this rule (a delete of a relationship can be, see the next note). Up to 26.11.1 such a statement could silently process only part of the rows once `a` had more than about 100 relationships, so it deleted, set or returned only some of the matched nodes (issue #12254).
 
@@ -1088,6 +1123,39 @@ read from `LOAD CSV` rows or from a literal list are not graph properties and ne
 
 NOTE: Up to 26.10.2 the rows were projected in batches of 100, so the rows after the first 100 could see the write and
 return the new value; adding a `WITH *` changed the result (issue #11005).
+
+The other way round, a clause after a write reads the write of every row, as in Neo4j. _(Since v26.12.1)_ A `SET`, a
+`REMOVE`, a `MERGE` with `ON CREATE SET` / `ON MATCH SET`, or a `FOREACH` that another clause follows (a `RETURN`, a
+`WITH` or a read) runs for every row before it hands the first row on, so when several rows hold the same node they all
+read the value the last row wrote:
+
+[source,cypher]
+----
+// One Node with id 1: all 250 rows return 250.
+UNWIND range(1, 250) AS i
+MATCH (n:Node {id: 1})
+SET n.v = i
+RETURN i, n.v
+----
+
+The rows are held in memory meanwhile and count against `queryMaxHeapElementsAllowedPerOp`, so such a write over more
+rows than that limit (500,000 by default) now fails. A write that ends the query, with no clause after it, and a
+`MERGE` without actions keep streaming, so a bulk `UNWIND $rows AS row MATCH (n {id: row.id}) SET n += row` is not
+affected. For a `FOREACH`, setting `opencypher.foreachEagerRead` to `false` restores streaming, at the price of a later
+clause seeing a partly applied `FOREACH`. Up to 26.11.1 the rows were handed on in batches of 100, so the first 100 rows
+of the example returned 100, the rows of a pattern `MERGE ... ON MATCH SET` that created the pattern kept the value they
+held before a later row wrote it, and a `FOREACH` followed by a `RETURN` or a `WITH` streamed its rows (issues #12656
+and #13141).
+
+A write is also seen through every other binding of the written node or relationship. _(Since v26.12.1)_ A list or a
+map that holds it, and an outer variable whose node a `FOREACH` body wrote through a `MERGE` alias, read the new value:
+`WITH collect(a) AS ns FOREACH (n IN ns | SET n.v = 1) UNWIND ns AS m RETURN m.v` returns the new value. A node or
+relationship that a row keeps past an aggregation (for example inside `collect()`), an `ORDER BY` or an eager barrier
+reads the properties a later row of the same statement wrote to it, so
+`UNWIND ns AS m WITH m, last(ns) AS h SET m.v = -2 * m.v WITH head(collect(h)) AS first RETURN first.v` returns the
+value the last row wrote. A row that streams straight from one clause to the next still reads the record as it was when
+the row was produced. Up to 26.11.1 a list, a map or a `MERGE` alias kept the value from before a `FOREACH` wrote it
+(issue #11684), and a held record kept the values it had when its row was produced (issue #12565).
 
 A `MATCH` filter also sees the graph as it was before a later write of the property it filters on. _(Since v26.11.1)_ A `SET`, `REMOVE`, `SET +=` with a map literal, `MERGE ... ON CREATE` or `ON MATCH SET`, `FOREACH` or writing subquery that names the property read by an earlier `MATCH` pattern or `WHERE` plants an eager barrier before the write, so the query holds its input in memory. A query that read its own later write now returns the pre-write answer, and `UNWIND ... MATCH (n {id: row.id}) SET n.id = ...` costs memory.
 An opaque map write that can rewrite a lookup key plants the barrier too: `MATCH (n {id: row.id}) SET n += <anything but row>` over several input rows used to answer duplicate lookups with the rewritten key (150 duplicate lookups answered 100 rows), and now holds the rows in memory, as Neo4j does. The exception is a map taken from the same variable the key is read from (an inline `{id: row.id}`, `WHERE n.id = row.id`, or a key projected by `WITH row, row.id AS id`), which writes back the value the node was found by, so `LOAD CSV` and `UNWIND` upserts keep streaming. A `WITH` rename drops that pairing, and a subquery body with an opaque write is weighed as well.
@@ -1915,6 +1983,14 @@ CALL {
 
 NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `begin()`): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException`, answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead.
 
+_(Since v26.12.1, issue #13913)_ A Bolt `BEGIN` whose extra map carries `tx_type: "IMPLICIT"` opens the auto-commit transaction of a single statement, not a transaction you manage, so `IN TRANSACTIONS` runs in it. The neo4j JDBC driver 6.x sends this `BEGIN` for every statement of a connection in auto-commit mode. A `BEGIN` without that type is still refused as described above.
+
+_(Since v26.12.1, issue #13222)_ The same holds over the PostgreSQL wire protocol for a pipeline: if an earlier statement of the pipeline (before its Sync) has already written something, a following `IN TRANSACTIONS` statement is refused with SQLSTATE `25001`, because committing its batches would also commit those earlier writes. Send a Sync (or `COMMIT`) before the statement. A pipeline that has only read, or whose earlier statements wrote nothing, is not affected.
+
+_(Since v26.12.1, issue #13172)_ As an auto-commit statement, it also commits what the statement wrote before the `CALL` (for example `SET n:Label`) before each batch, so every batch sees those writes. Those writes stay even if a later batch fails. Existence constraints are checked right before each of these commits, see <<cypher-constraint-when-checked,when existence constraints are checked>>.
+
+_(Since v26.12.1, issue #13223)_ Once a batch, or the writes before the `CALL`, has committed something, the server does not retry the request on a conflict (HTTP, gRPC and MCP otherwise retry an auto-committed request by themselves), because the retry would apply the already committed batches a second time. The conflict is returned to the caller as a non-retryable error instead, see <<partially-committed-blocks,blocks that committed part of their work>>.
+
 _(Since v26.12.1)_ The rows a batch receives see what the earlier batches committed, even when those rows were produced before the commits (for example by a `WITH ... ORDER BY` in front of the `CALL`): a record an earlier batch wrote is read again before it is used, so writing it again no longer fails with a `ConcurrentModificationException`. To do this, a body that writes keeps the identities of the records it wrote, about 16 bytes each, until the statement ends.
 
 _(Since v26.12.1, issue #12983)_ The batch size, written as a literal or as a parameter (`OF $batch ROWS`), must be a positive integer. `OF 0 ROWS`, a negative size, a fraction such as `1.5` or a value that is not a number is refused with a `CommandParsingException` (answered as a client error) and nothing is written. A size above 2147483647 is not wrapped: it means one batch of every row. Before, `OF 0 ROWS` and `OF 4294967296 ROWS` ran nothing and answered success.
@@ -1981,6 +2057,10 @@ RETURN root.name AS name
 * FOREACH is useful for batch operations and creating multiple elements from lists
 * What a FOREACH body writes is subject to <<cypher-reads-and-writes,Reads and Writes in the Same Query>>
   like any other write
+* _(Since v26.12.1)_ When a clause follows the FOREACH, the FOREACH runs for every input row before the first row is
+  handed on, and its writes are seen through every binding of the written node (a list, a map, a `MERGE` alias), as
+  described in <<cypher-reads-and-writes,Reads and Writes in the Same Query>>. A FOREACH that ends the query keeps
+  streaming, and `opencypher.foreachEagerRead` set to `false` streams in every case
 * _(Since v26.12.1, issue #14476)_ A FOREACH whose body only runs `SET` and `REMOVE` (nested FOREACH of those included),
   when no later clause reads what it writes, runs the rows one at a time, in order, as a `SET` does: with two FOREACH
   clauses that write the same property of the same node, the first FOREACH of a later row no longer runs before the second
@@ -2225,6 +2305,8 @@ MERGE (n:Record {id: $id}) SET n.orgId = $orgId RETURN n
 Any clause of the same statement may supply the property. A statement that ends without supplying it fails, and the incomplete record is removed.
 
 A label item of a `SET` clause is deferred the same way. It moves the node under the type of the new label, and the items that follow it may supply the property that type requires: `SET n:Record, n.orgId = 1` is accepted like `SET n.orgId = 1, n:Record`. The constraints of the new label are checked once the clause has applied every item. A clause that leaves one unmet, such as `SET n:Record` alone, is refused and the node stays as it was. _(Since v26.12.1, issue #14509; before, the label item checked the constraints at once, so `SET n:Record, n.orgId = 1` was refused with `Constraint violated (MANDATORY)` while the same items in the other order were accepted.)_
+
+_(Since v26.12.1)_ `CALL { ... } IN TRANSACTIONS` commits partway through the statement, so the check also runs right before each of those commits: before the statement's writes ahead of the `CALL` are committed, and before each batch. A record must therefore be complete before the commit that stores it; one created by a batch cannot be completed by a clause after the `CALL`. An incomplete record in a batch fails that batch: the statement fails under `ON ERROR FAIL`, while under `ON ERROR CONTINUE` or `BREAK` only that batch is rolled back. An incomplete record written before the `CALL` fails the statement whatever `ON ERROR` says. No incomplete record is left stored.
 
 Only `CREATE`/`MERGE` pattern writes and the label item of a `SET` are deferred this way. Every other constraint (`IS TYPED`, `min`, `max`, regular expressions, read-only) is still checked at the moment of the write, as are writes issued from SQL, the Java API and `CALL` procedures.
 
