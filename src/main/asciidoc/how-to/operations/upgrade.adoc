@@ -186,6 +186,18 @@ These functions answered differently from APOC 5.26 and now answer the same (iss
 *Action:* none for a query that did not rely on the identity text. To get text from a `BINARY` value, use `apoc.convert.toJson()` or encode it with the SQL function `encode(value, 'base64')`.
 
 [discrete]
+====== 26.12.1 - The `+apoc.date.*+` functions answer what APOC answers
+
+In openCypher, `apoc.date.add`, `apoc.date.convert`, `apoc.date.field`, `apoc.date.fields`, `apoc.date.format`, `apoc.date.parse` and `apoc.date.toISO8601` used to be the same functions as `+date.*+`. They now follow APOC 5.26 (issue #12106; see <<ext-fns-date-math,Date & Math Functions>>), and the plain `+date.*+` names are unchanged.
+
+* The default pattern is `yyyy-MM-dd HH:mm:ss`, times are read and written in UTC unless a time zone is given, and `apoc.date.toISO8601` always prints milliseconds.
+* `apoc.date.fields` answers the keys `years`, `months`, `days`, `hours`, `minutes`, `seconds`, `weekdays` and `zoneid`.
+* `apoc.date.add(time, unit, addValue, addUnit)` takes four arguments; the three-argument form is now an error.
+* An unknown unit, time zone or pattern is a client error.
+
+*Action:* call `+date.*+` for the previous behavior, or adapt the pattern, the zone and the argument list of the `+apoc.date.*+` call.
+
+[discrete]
 ====== 26.12.1 - The `text.*` functions answer what APOC answers
 
 Fifteen `text.*` functions, documented as APOC compatible, answered differently from APOC 5.26 on ordinary input and now answer the same (issue #12104; see <<ext-fns-text,Text Functions>>). The ones a query can notice:
@@ -741,6 +753,42 @@ A database opened with `ComponentFile.MODE.READ_ONLY` already refused every reco
 *Impact:* code that changed the schema of a `READ_ONLY` handle, including changes that only lived in memory and were never saved (a custom value, a property attribute), now gets a `DatabaseIsReadOnlyException`. `createTypeIndex()` raises it as it is, not wrapped in an `IndexException`. `createDocumentType()` and `createProperty()` raise it instead of a `TransactionException`.
 
 *Action:* open the database in the default read-write mode to change its schema. See <<java-tutorial,the Java tutorial>>.
+
+[discrete]
+====== 26.12.1 - The Java remote client does not resend a write after a proxy's `503` page
+
+When an ingress, a load balancer or a sidecar in front of the server answers an error with a page that is not JSON (a `502`, `503` or `504` page), the Java `RemoteDatabase` client now maps it on its HTTP status, and the exception names the status and quotes a short excerpt of the page (issue #11387). Before, it raised the JSON parser's `JSONException`, the status was lost, a `503` was never retried, and the log said it was retrying. A `503` page from such a hop is a `RemoteIntermediaryRefusalException`, a `NeedRetryException`.
+
+*Impact:* the hop may have answered `503` after it forwarded the request, so the page does not prove that the server did not run it. A read, a `begin` and a replay-protected command are retried. A command that may write and cannot be replayed safely, a streamed write, a time-series write and a `commit` are not sent again: the exception reaches the caller, and a `commit` fails with a `TransactionException` saying it may have been applied, without a rollback.
+
+*Action:* when a write or a `commit` fails this way, read back the data before retrying it. See <<remote-exception-types,exception types>>.
+
+[discrete]
+====== 26.12.1 - Java remote client: a failed commit keeps the RIDs of the records it created
+
+A failed `commit()` on `RemoteDatabase` or `RemoteGrpcDatabase` reset the RIDs of every record created in the transaction, whatever the failure (issue #11541). After a commit that had in fact landed, saving the same objects again inserted them a second time. The RIDs are now reset only when the failure proves nothing was applied: a retryable refusal from the server, a duplicated key, a connection that was never established, or the gRPC server answering that it did not commit.
+
+*Impact:* after a replication timeout, a proxy's `503` page, a connection lost after the request was sent or a `409` "committed remotely", the records keep their RIDs. So do a few failures that did roll back but are not in the list above (a validation error at commit, a session the server no longer holds, an untyped `500`): saving those objects again now fails with `RecordNotFoundException` instead of inserting a duplicate.
+
+*Action:* after a failed commit, check whether the write landed before saving the same objects again. See <<remote-exception-types,exception types>>.
+
+[discrete]
+====== 26.12.1 - Cypher `PROFILE` of a write with no `RETURN` returns no rows
+
+`PROFILE` of a write that has no `RETURN` (`PROFILE CREATE (n:Person)`) returned the rows of its last write clause, while the same query without `PROFILE` returned none (issue #11386). It now returns no rows over every protocol. The query still runs in full and writes its changes, and the profile is unchanged.
+
+*Impact:* a client that read those rows gets none.
+
+*Action:* add a `RETURN` to the query to get rows back.
+
+[discrete]
+====== 26.12.1 - Bolt announces the column names of a result with no rows
+
+A Bolt `RUN` whose result has no rows announced `fields = []`. It now announces the names of its `RETURN` items (issue #11386), as a result with rows does. A zero-row `RETURN *` announces the variables in scope at the `RETURN`, in the order the rows of the same query carry them, and a standalone `CALL ... YIELD` announces its yielded fields, all the procedure's outputs for `YIELD *` or no `YIELD` (issue #11543). A `RETURN *` reached through a `CALL { ... RETURN * }` subquery announces the subquery's columns too (#11571). A `CALL ... YIELD *` (or no `YIELD`) of a name the procedure registry does not know, such as a user function, still announces no names: its columns depend on the value it returns.
+
+*Impact:* `result.keys()` of an empty result now lists the columns.
+
+*Action:* none, unless a client relied on an empty key list to detect an empty result; check the records instead.
 
 [discrete]
 ====== 26.12.1 - A record that was not saved yet is equal to itself only
@@ -1339,7 +1387,7 @@ On an edge, SQL reads the endpoints as `@out` and `@in`. The plain names `out` a
 [discrete]
 ====== 26.11.1 - Number arguments of SQL and Cypher-style functions are no longer truncated or wrapped
 
-`if`, `randomInt` and `vector.sparseCreate` read a numeric argument through a cast to int, which dropped the fraction and wrapped a value past the int range. `if(0.5, a, b)` and a condition of `3000000000` now return `a`, and `-3000000000` returns `b`. `randomInt` and `vector.sparseCreate` refuse a fractional or out-of-range bound, dimension or index with an error naming the function (issues #10699, #10851). The Cypher-style functions (text, collection, aggregation, path, temporal and others) refuse a fractional or out-of-range INTEGER argument with a `CommandSemanticException` naming the function and the argument, and keep a value past the int range as a long where the function can still answer (`left('abc', 3000000000)` returns `'abc'`). The same check covers the SQL `duration`, `date` and `promql` amounts, `ts.timeBucket`, `substring()`, `util.sleep` and `date.*`. A TEXT argument such as `'2.5'` is refused the same way, with `<fn>() requires a whole number <arg>, but received '2.5'`, instead of a raw `NumberFormatException` (issues #10850, #10953, #10954, #10981).
+`if`, `randomInt` and `vector.sparseCreate` read a numeric argument through a cast to int, which dropped the fraction and wrapped a value past the int range. `if(0.5, a, b)` and a condition of `3000000000` now return `a`, and `-3000000000` returns `b`. `randomInt` and `vector.sparseCreate` refuse a fractional or out-of-range bound, dimension or index with an error naming the function (issues #10699, #10851). The Cypher-style functions (text, collection, aggregation, path, temporal and others) refuse a fractional or out-of-range INTEGER argument with a `CommandSemanticException` naming the function and the argument, and keep a value past the int range as a long where the function can still answer (`left('abc', 3000000000)` returns `'abc'`). The same check covers the SQL `duration`, `date` and `promql` amounts, `ts.timeBucket`, `substring()`, `util.sleep` and `+date.*+`. A TEXT argument such as `'2.5'` is refused the same way, with `<fn>() requires a whole number <arg>, but received '2.5'`, instead of a raw `NumberFormatException` (issues #10850, #10953, #10954, #10981).
 
 *Impact:* an `if` whose condition is a fraction between -1 and 1, or a number past the int range, can take the other branch. A query that passed `2.5`, or a number past the int range, to one of these functions ran on the truncated or wrapped value and now fails.
 
