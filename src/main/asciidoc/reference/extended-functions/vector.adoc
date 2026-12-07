@@ -234,7 +234,7 @@ vector.neighbors(<index-spec>, <query-vector>, <k>, { <option>: <value>, ... })
 | Key | Type | Description
 | `efSearch` | Integer | Same semantics as the positional form.
 | `filter`   | List of RIDs or RID strings | Restricts the search to the provided set of records. Useful to combine a vector search with a logical filter: first select the candidate RIDs, then pass them as `filter`. An empty list (or a subquery that returns no rows) matches nothing, so the function returns no results. Omit the option, or pass `null`, to search without a restriction. Unknown keys are rejected.
-| `where`    | Map or String | Restricts the search to the records that satisfy a predicate, tested on each candidate as the search meets it: a map of property to value, every entry of which must hold with the SQL `=` semantics (`{ embed_space: :space }`, nested paths such as `meta.source` allowed), or a SQL condition (`'year >= :minYear AND lang = :lang'`, whose parameters are the query's, and in which only statements that read can be nested). Unlike a `filter` subquery it does not load every record in scope and list its RID on every call: only the candidates the search considers are loaded, once each. Combined with `filter`, a candidate must be in the list and satisfy the predicate. Also accepted by `vector.sparseNeighbors`. Since 26.11.1.
+| `where`    | Map or String | Restricts the search to the records that satisfy a predicate, tested on each candidate as the search meets it: a map of property to value, every entry of which must hold with the SQL `=` semantics (`{ embed_space: :space }`, nested paths such as `meta.source` allowed), or a SQL condition (`'year >= :minYear AND lang = :lang'`, whose parameters are the query's, and in which only statements that read can be nested; a named parameter the query does not supply is refused with an error naming it, since 26.12.1, instead of matching nothing). Unlike a `filter` subquery it does not load every record in scope and list its RID on every call: only the candidates the search considers are loaded, once each. Combined with `filter`, a candidate must be in the list and satisfy the predicate. Also accepted by `vector.sparseNeighbors`. Since 26.11.1.
 | `groupBy`  | String | Diversifies the answer by a property: `k` becomes the number of distinct values of that property to return rather than the number of rows, and at most `groupSize` rows are returned per value. Supports nested paths (`meta.source`). Records whose property is missing share the single `null` group.
 | `groupSize` | Integer | Rows to return per group when `groupBy` is set. Defaults to `1`, so the answer is the `k` nearest records with `k` distinct values. Must be `>= 1`; ignored when `groupBy` is absent.
 | `maxDistance` | Number | Drops neighbors further than this distance, turning the query into a radius search bounded by `k`. The result may legitimately hold fewer than `k` rows. Defaults to no bound.
@@ -254,7 +254,12 @@ TIP: Index the properties a selective `where` filters on. When the equalities of
 matching records through that index as soon as it sees that the predicate keeps few records, and scores them directly
 instead of walking the graph (since 26.11.1). On 100,000 vectors, 20 matching records then cost about 0.3 ms instead of
 about 120 ms. A predicate that keeps a large share of the records keeps the graph walk, at no extra cost. The switch is
-bounded by `arcadedb.vectorIndex.prefilterMaxSelectivity`, and setting it to 0 disables it.
+bounded by `arcadedb.vectorIndex.prefilterMaxSelectivity`, and setting it to 0 disables it. A single
+`property IN <values>` condition is listed the same way, one index read per value, so a search scoped to a set of tenants
+(`'tenant IN :tenants'`) takes the fast path too (since 26.12.1). The values are a parameter or a literal list of up to 256
+non-null items, and the property has to be declared in the schema. A `NOT IN`, a subquery, a second `IN`, an `IN` and an
+equality on the same property, an empty or longer list, and a `Set` of values are tested on each candidate instead, with the
+same answer. The candidate limit applies to all the values together.
 
 *Returns:* List - Nearest neighbors with distances
 
@@ -348,6 +353,8 @@ ORDER BY score DESC
 ----
 
 NOTE: `db.index.vector.queryNodes()` returns `score` in [0, 1] (1.0 = identical, as Neo4j reports it), while `vector.neighbors()` returns `distance` (0.0 = identical). For COSINE the relationship is `score = 1 - distance / 2`; for DOT_PRODUCT `score = -distance`; for EUCLIDEAN `score = 1 / (1 + distance)`.
+
+NOTE: The openCypher function `vector.similarity.euclidean(a, b)` returns `1 / (1 + d^2)`, where `d` is the Euclidean distance between the two vectors, as Neo4j does and as the `EUCLIDEAN` index score does. Since v26.12.1 it no longer returns `1 / (1 + d)`: for `[0, 0]` and `[3, 4]` the result is 1/26, not 1/6, so a threshold written against the old values must be lowered. Vectors closer than about 1e-8 to each other both score 1.0. _(Issue #13450.)_
 
 NOTE: A `WHERE` after the `YIELD` runs on the `k` rows the search already returned, so it can leave fewer than `k` rows, or none. To filter during the search, pass the `where` or `filter` option: to `vector.neighbors()` in its options map (`where` since 26.11.1), as in SQL above, or to `db.index.vector.queryNodes()` in an optional fourth argument (since 26.11.1), for example `CALL db.index.vector.queryNodes('Document[embedding]', 10, $queryVector, { where: { tenantId: 'acme' } })`. The fourth argument is an ArcadeDB extension to the Neo4j signature.
 
