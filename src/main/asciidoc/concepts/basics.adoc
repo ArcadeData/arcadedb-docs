@@ -84,6 +84,10 @@ int pageId = floor(rid.getPosition() / maxRecordsInPage);
 int positionInPage = floor(rid.getPosition() % maxRecordsInPage);
 ----
 
+A record position is never negative, and it never goes past the last page a bucket can number (2,147,483,648 pages).
+An RID that names such a position, such as `#12:-1`, names no record _(since v26.12.1, issue #14518)_: reading it raises a `RecordNotFoundException` (HTTP `404`, gRPC `NOT_FOUND`), deleting it deletes nothing, and a client transaction that receives the refusal stays open.
+Before v26.12.1 a delete of `#12:-1` that did not load the record first (gRPC `DeleteRecord`, or an embedded `lookupByRID(rid, false).delete()`) answered success and removed every record of the first page of the bucket, and a read failed with an `IndexOutOfBoundsException`.
+
 [[types]]
 === Types
 
@@ -403,6 +407,8 @@ The animation shows three threads firing inserts at the same instant; each threa
 The bucket is chosen by hashing the value of a named property and mapping the hash to a bucket index. Two records that share the same key always land in the same bucket, deterministically.
 
 The big win is on read. When you later query by that property, ArcadeDB knows exactly which bucket can possibly contain the row, so the index lookup hits a single sub-index instead of scanning every bucket's index in turn. For point lookups by key this can be much faster than `round-robin` or `thread`.
+
+The lookup also reaches the records of the sub-types of the type, at any depth. A sub-type keeps its records in its own buckets, so for each sub-type ArcadeDB works out the bucket with the sub-type's own strategy (or reads all its buckets when that strategy cannot narrow the search), and a `UNIQUE` index on the key refuses a duplicate of a key held by a record of any sub-type. _(Since v26.12.1, issue #14175: before, only the direct sub-types were visited, so a lookup of a key held by a record of a grandchild type found nothing, and a second record with the same key was accepted. A database that already holds such duplicates is not repaired automatically.)_
 
 The trade-offs:
 

@@ -42,7 +42,7 @@ The Server output will contain this line:
 
 [source,shell]
 ----
-2026-10-29 05:19:27.030 INFO  [PostgresNetworkListener] <ArcadeDB_0> Listening for incoming connections on /0.0.0.0:5432 (protocol v.-1, TLS: DISABLED)
+2026-10-29 05:19:27.030 INFO  [PostgresNetworkListener] <ArcadeDB_0> Listening for incoming connections on /0.0.0.0:5432 (protocol v.3.0, TLS: DISABLED)
 2026-10-29 05:19:27.031 INFO  [PluginManager] <ArcadeDB_0> - PostgresProtocolPlugin plugin started
 ----
 
@@ -63,6 +63,8 @@ Check out the following list with the official drivers for the most popular prog
 - https://github.com/sfackler/rust-postgres[Rust]
 
 For the complete list, please check https://wiki.postgresql.org/wiki/List_of_drivers[Postgres website].
+
+The plugin speaks version 3.0 of the PostgreSQL frontend/backend protocol, the one every current driver uses. _(Since v26.12.1)_ A client whose startup packet announces another major version (for example 2.0) is refused, as PostgreSQL refuses it, with a `FATAL` error and SQLSTATE `08P01` (`unsupported frontend protocol 2.0: server supports 3.0`), and the connection is closed. Before, such a client was asked for its password and served as if it spoke 3.0. A 3.x minor version is still accepted.
 
 ===== Other query languages
 
@@ -497,9 +499,18 @@ PostgreSQL JDBC driver does from its `prepareThreshold`-th execution). Declared 
 type. To get a native type back for a property in a prepared statement, declare it, for example
 `CREATE PROPERTY Event.score INTEGER`.
 
+_Since v26.12.1_, this applies only to clients that keep one description for every later execution of a statement
+(PostgreSQL JDBC from `prepareThreshold`, npgsql, pgx's statement cache, asyncpg, node-postgres named queries). A client
+that describes every execution on its own, such as libpq's `PQprepare` with `PQexecPrepared` (psycopg 3, PHP, Ruby) and
+pgx `ExecPrepared`, now gets the same native types for undeclared properties as an unprepared query, instead of
+`varchar` from its 6th execution (issue #11838).
+
 _Since v26.12.1_, the column names and types a query takes from a type's declarations follow the `readRecord` permission
 of the user's <<groups,group>>: they are used when the user may read the type, or one of its sub-types, which inherit
 them. Otherwise the columns are described as for a name that matches no type.
+
+_Since v26.12.1_, a `uuid` parameter (OID 2950) can be bound, in text or binary form, and it is stored as the canonical
+lower-case text.
 
 _Since v26.11.1_, `pg_type` also lists the array types of `int2`, `bytea`, `bpchar`, `varchar`, `date` and `timestamp`,
 and a parameter bound as one of them is accepted - for example the `varchar[]` the PostgreSQL JDBC driver sends for
@@ -534,6 +545,15 @@ the relation's name. Only an index has `reltype = 0`. A column's `pg_attribute.a
 `0` for every other type, as `pg_type.typcollation` says. _(Before, `reltype` and `attcollation` were 0 for every relation and
 column, so the join from a table to its row type answered no rows, issue #10873.)_ A client that enumerates `pg_type` now
 reads one more row per type of the database.
+
+_Since v26.12.1_, the `pg_type` row of every built-in type the protocol sends reports the same `typlen`, `typbyval`,
+`typcategory`, `typispreferred`, `typalign`, `typstorage` and I/O function names (`typinput`, `typoutput`,
+`typreceive`, `typsend`) as PostgreSQL 16. `timestamptz`, `time` and `timetz` are in category `D` and `interval` in
+category `T`; the preferred type of `D` is `timestamptz` (not `timestamp`), of `T` is `interval` and of `N` includes
+`oid`; `char` is in category `Z`; and `timestamptz`, `time`, `timetz`, `interval` and `jsonb` name their I/O functions
+as PostgreSQL does (`timestamptz_in`, `jsonb_send`, ...). _(Before, these types reported category `U`, no preferred
+flag and ArcadeDB-specific function names, issue #12313.)_ `typarray`, `typelem` and `typcollation` still read `0` for
+a few types where PostgreSQL names an array type or a collation (issue #12449).
 
 ===== Transactions
 
@@ -691,6 +711,15 @@ Every parameter PostgreSQL 17 knows is accepted, as is any name the client sent 
 * a parameter PostgreSQL lets only the server configuration change, such as `shared_buffers` or `wal_level`, is refused
 with `55P02`.
 
+_Since v26.12.1_, the identity and transaction settings above are held to the same rule when a client names them in its
+startup packet, or in the `options` parameter of it (for example pgjdbc's `options=-c default_transaction_read_only=on`).
+Once the client has logged in, the connection is ended with a `FATAL` error `0A000` if it asked for another user in `role`
+or `session_authorization`, for read-only transactions in `transaction_read_only` or `default_transaction_read_only`, or
+for an isolation level in `transaction_isolation` or `default_transaction_isolation` that transactions do not run at. A
+request the connection can honor connects as usual: the login user as `role` or `session_authorization`, `role` set to
+`none`, read-only `off`, or the isolation level the database runs at. Any other startup parameter the server cannot apply
+is still ignored.
+
 [[postgres-cancel]]
 ===== Cancelling a statement
 
@@ -783,6 +812,10 @@ fails with the SQLSTATE PostgreSQL answers the same refusal with, so a driver ma
 
 Before v26.12.1 every refused value answered `22023` (`invalid_parameter_value`), and a call of an unknown SQL function
 answered `XX000` (internal error).
+
+_(Since v26.12.1.)_ A parameter bound under a type OID the server does not decode (for example `point`, OID 600, or `money`, OID 790) is
+refused with SQLSTATE `0A000` (`feature_not_supported`) and the message `Parameter type with OID <n> is not supported`, in text and in binary
+format. The connection stays usable. Before v26.12.1 it answered `XX000` (internal error).
 
 [[postgres-command-tag]]
 ===== Schema changes and command tags
