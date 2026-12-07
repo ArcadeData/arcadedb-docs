@@ -183,6 +183,29 @@ holds (see <<gav-permissions,Read permissions>>). For any other user `nodeCount`
 `buildDurationMs` are `0`, and `buildTimestamp` and `contractionHierarchies` are left empty. The openCypher procedure
 `db.analyticalView.list()` reports the same figures.
 
+*Managing views from Cypher*
+
+Since v26.12.1 the same operations are available as Cypher procedures, so a Cypher-only client does not need to switch to SQL:
+
+[source,cypher]
+----
+CALL db.analyticalView.create('roads', ['City'], ['ROAD'], {properties: ['name'], updateMode: 'SYNCHRONOUS', cch: ['distance']})
+CALL db.analyticalView.list()
+CALL db.analyticalView.rebuild('roads')
+CALL db.analyticalView.drop('roads', {ifExists: true})
+----
+
+[%header,cols="3,5"]
+|===
+| Procedure | Description
+| `db.analyticalView.create(name [, vertexTypes, edgeTypes, config])` | Same as `CREATE GRAPH ANALYTICAL VIEW`. `vertexTypes` and `edgeTypes` are lists of type names (omitted or `null`: all types). `config` accepts `properties`, `edgeProperties`, `updateMode` (`OFF`, `SYNCHRONOUS`, `ASYNCHRONOUS`), `compactionThreshold`, `cch` and `ifNotExists`. Like the SQL statement, it returns while the view is still building.
+| `db.analyticalView.list()` | One row per view, with the same fields as `SELECT FROM schema:graphAnalyticalViews`.
+| `db.analyticalView.rebuild(name)` | Same as `REBUILD GRAPH ANALYTICAL VIEW`: waits for the build.
+| `db.analyticalView.drop(name [, {ifExists: true}])` | Same as `DROP GRAPH ANALYTICAL VIEW [IF EXISTS]`.
+|===
+
+The procedures share their implementation with the SQL statements, so both languages give the same permissions, checks and results: `create`, `rebuild` and `drop` need the `UPDATE_SCHEMA` permission, and `list` needs none. An unknown config key, update mode or type name, a blank name or a negative `compactionThreshold` is refused before anything is written. A view name that already exists is refused unless `ifNotExists` is `true`. A `CALL` of `create`, `rebuild` or `drop` counts as a schema change, so in an HA cluster a follower forwards it to the leader like the SQL statement. As with SQL, a view's definition is not transactional: rolling back the caller's transaction keeps the view.
+
 ==== Builder Options
 
 [%header,cols="3,5,2"]
@@ -303,6 +326,19 @@ NOTE: Before 26.10.2 a view never learned about a lightweight edge created after
 by `GraphBatch`: a *SYNCHRONOUS* view answered as if those edges did not exist, and a transaction or batch that touched
 nothing else left an *OFF* view READY (issue #9572). Rebuild a view on such a graph after upgrading.
 
+[[gav-auto-create]]
+==== Automatic View for Small Graphs
+
+NOTE: Available.
+
+By default a view exists only if you create it with `CREATE GRAPH ANALYTICAL VIEW`. For small graphs you can ask ArcadeDB to build one for you. The feature is off by default: set `arcadedb.gavAutoCreate` to `true` and, every time the database is opened without a view of its own, ArcadeDB builds a view named `_auto`. It covers every type, copies no properties (topology only) and uses `SYNCHRONOUS` updates.
+
+No view is built when the graph has no edges, has more than `arcadedb.gavAutoCreateMaxEdges` edges (default 1,000,000, every edge type counted, lightweight edges not counted), or when its estimated size is more than `arcadedb.gavAutoCreateMaxHeapPercent` percent of the maximum heap (default 10). The estimate comes from the vertex and edge counts and does not include temporary build memory or the growth of the delta overlay. A failure never prevents the database from opening.
+
+The definition of `_auto` is not saved in the schema: the decision is made again at every open, and a persisted CSR is reused as described in <<gav-csr-persistence,CSR Persistence>>. The view shows up in `schema:graphAnalyticalViews` and `db.analyticalView.list`, and can be rebuilt with `REBUILD GRAPH ANALYTICAL VIEW _auto`. `DROP GRAPH ANALYTICAL VIEW _auto` frees it until the next open, when it is built again while the setting is on. Creating a view of your own switches the automatic one off at the next open, and a view called `_auto` cannot be created by hand while the automatic one exists.
+
+Because the updates are synchronous, every commit pays for keeping the view current. Leave the setting off for write-heavy databases. The limits are checked only at open: a graph that grows past them keeps its view until the next open.
+
 [[gav-csr-persistence]]
 ==== CSR Persistence
 
@@ -314,6 +350,8 @@ A `READY` view (with no pending overlay changes) writes its CSR to disk at a cle
 * finds a mismatch - anything was committed in between, to any type, not only the ones the view covers - and falls back to an async rebuild.
 
 This means the speedup only applies to reopening a database that was **not written to** since its last clean close. A database that receives writes between every session still pays the rebuild on every open.
+
+Since v26.12.1 this holds for a commit made with the WAL off too (`database.setUseWAL(false)`, `async().setTransactionUseWAL(false)`, a batch built `withWAL(false)`, `arcadedb.txWAL=false`): it takes a transaction id like a logged commit, so the persisted CSR no longer matches and the view is rebuilt. Before, such a commit left the id where it was, and the next open restored the file written before it as current, so the view answered without the edges and vertices of that commit while the records held them (issue #14341).
 
 Persistence is controlled by the `arcadedb.gavPersistCsr` <<arcadedb-settings,database-level setting>> (default `true`). Set it to `false` to skip writing the CSR file, for example to avoid its disk footprint or the extra write at close.
 
@@ -645,7 +683,7 @@ Since v26.12.1 any other count anchored by an index lookup (a non-unique key, an
 `WHERE p.id < 500`) runs as that index seek plus the expansion from what it finds when the lookup finds few vertices of
 the label, and as the push-down otherwise. The push-down walks the whole label, while the seek costs only what it finds,
 so the index entries the lookup finds are counted with the parameters of the execution, without reading a record, up to
-a cap: a key or an `IN` list is seeked when it finds fewer than one vertex in a hundred of the label, a range when it
+a cap: a key or an `IN` list is sought when it finds fewer than one vertex in a hundred of the label, a range when it
 finds fewer than one in four (issues #11680, #11889). `EXPLAIN` then shows the index seek instead of `COUNT CHAIN PATHS`
 or `COUNT STAR JOIN`. Both plans return the same count; only the time differs.
 

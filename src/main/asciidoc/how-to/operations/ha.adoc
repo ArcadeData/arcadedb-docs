@@ -348,6 +348,30 @@ runs longer than that leaves concurrent writers racing the schema entry. A long 
 so this is not new, but batching makes long sessions more common. Keep DDL scripts to schema definition, run data loads
 separately, or set `arcadedb.schemaBulkDDLScript=false` to go back to one entry per statement.
 
+_(Since v26.12.1.)_ A leader does not acknowledge a client DDL statement that it judged against a schema change the cluster has
+not published (issue #14576). A schema change is in the leader's own schema from the moment its session ends, before the
+cluster has accepted its entry. If the entry is then refused (for instance because the leader is stepping down for a leadership
+transfer), the database is <<ha-quarantine,quarantined>> on the leader and the resync discards the change. A
+`CREATE ... IF NOT EXISTS` or `DROP ... IF EXISTS` retried in that window used to find the unpublished object, run no session
+and answer success, and the resync then removed what the client had been told exists. Now:
+
+* while the leader holds an unpublished schema change, client DDL (a SQL script that contains DDL included) is refused with a
+retryable error, and the retry goes to the leader that follows. Reads, record writes and the server's own internal calls are not
+affected, and neither is a follower, which forwards DDL to the leader;
+* a DDL statement that returns while a schema change of the same database is still being published waits for it, up to
+`arcadedb.ha.quorumTimeout`, and is refused with a retryable error if that change was not published or the wait gave up. A DDL
+that opens a session of its own already waits on the same bound. A SQL script containing DDL waits before it runs. When the
+refusal comes after the script ran, it is a non-retryable `CommandExecutionException`, so the statements it already committed
+are not run again: check what it did before running it again;
+* the wait costs latency only for a DDL that overlaps another schema change of the same database. It is logged at HA `DETAILED`
+level with its duration, and at `BASIC` when it gives up.
+
+A statement that did publish its change can still be refused when an unrelated schema change of the same database failed to
+publish while it ran. The client then retries, and a retry without `IF NOT EXISTS` fails with "already exists" although the
+change is there. Known limits, tracked upstream: the Java schema API on the leader and the implicit label types of openCypher
+still act on the unpublished schema (#15256), and a statement that starts after a schema entry timed out once dispatched, whose
+commit is not known, is not refused (#15257).
+
 On the follower, a DDL entry is applied incrementally: only the components for the files the entry created
 are instantiated, instead of every component in the database being rebuilt (`arcadedb.ha.schemaIncrementalApply`, on by
 default). Building a large schema used to cost time quadratic in the number of types.
@@ -775,6 +799,11 @@ _(Since v26.12.1.)_ While a replica's copy of a database is replaced from the le
 
 The leader's answer is used only for a request outside a session that forwarded exactly one write. Its body is the leader's rendering of the statement: in the client's own `serializer`, `limit` and `typeHints` when the forward carried the whole request, otherwise in the default rendering (`record` serializer, default row limit, no type hints). A request that wrote or ran a command on the replica, or forwarded several writes, keeps the retryable `503`, and so does a write refused with `Server is installing a snapshot, please retry`, which is refused before anything is forwarded.
 
+[[ha-schema-after-resync]]
+===== Schema and settings after a resync
+
+_(Since v26.12.1.)_ The copy of a database a replica installs from the leader already carries every schema change and every database setting change up to the position the leader served it at, so the replica does not apply those entries again when it catches up. A write of the replica's own that is still waiting to be confirmed, for any database, no longer changes that: it is only a reason to apply a transaction again, never a schema change or a database setting change. Before v26.12.1 such a replica applied an older schema change over the installed copy, which rolled its `schema.json` back, so a type created in between was missing on that replica (`Type with name '...' was not found`) while the other servers had it, and the cluster check reported a schema divergence (issue #14422). A database setting change could be rolled back the same way.
+
 [[ha-create-database-committed-first]]
 ===== Creating a database in a cluster
 
@@ -905,7 +934,7 @@ Both are `null` on a healthy node, and both raise a matching entry in `alerts`. 
 
 NOTE: The full text of the error behind `criticalHalt` and `raftLogFailure` is shown to the `root` user only. Other users see the condition, the position and the time, which is what a monitoring rule needs.
 
-A node in either state answers `503` on `/api/v1/ready`, so Kubernetes takes it out of the Service. This does not depend on `arcadedb.server.readinessRequiresHA`: a node whose replication has stopped is never ready, whatever that setting says.
+A node in either state answers `503` on `/api/v1/ready`, so Kubernetes takes it out of the Service. This does not depend on `arcadedb.server.readinessRequiresHA`: a node whose replication has stopped is never ready, whatever that setting says. The same holds while the Raft state machine no longer applies entries, while the old Raft server cannot be closed for an in-place restart, and while the health monitor has stopped or stalled. When the old Raft server never closes, each restart attempt counts toward `arcadedb.ha.ratisRestartMaxRetries`, and once they are spent the server shuts down so a process supervisor can start it again. _(Since v26.12.1: the health monitor could stop after its first attempt and leave the node out of the cluster, still answering `204`.)_
 
 [[ha-quarantine]]
 ====== Quarantined databases
@@ -920,13 +949,29 @@ stands the node:
 `details.divergedDatabases` and `details.divergenceCauses` name the database and the cause;
 * refuses reads that need linearizability on that database instead of serving them stale, and does not checkpoint its Raft
 log;
-* keeps the quarantine across restarts: it is recorded in `.raft/applied-index`. _(Since v26.12.1)_ The writes of that file that a restart depends on (while a quarantine or a read floor stands, the write that lifts it, a snapshot install, a resync) are flushed to disk with their directory, so a power loss cannot leave the file empty and lose the quarantine.
+* keeps the quarantine across restarts: it is recorded in `.raft/applied-index`. _(Since v26.12.1)_ The writes of that file that a restart depends on (while a quarantine or a read floor stands, the write that lifts it, a snapshot install, a resync) are flushed to disk with their directory, so a power loss cannot leave the file empty and lose the quarantine;
+* _(Since v26.12.1.)_ when it is the leader and the cause is a schema change that was never published, refuses client DDL with a
+retryable error, so that no DDL is answered from a schema the cluster does not hold (see <<ha-schema-replication>>).
 
 Since v26.11.1 an index compaction on the leader is quarantined too when the cluster cannot say whether it accepted the
 compaction: the publication timed out and, after waiting up to the quorum timeout, the outcome is still unknown, or the entry
 was lost to a leadership change. The leader keeps its old index files and schema untouched until the compaction is accepted,
 so a leader that crashes in between restarts on the same files as every other server. Before, an unknown outcome was left
 alone and the old leader's index could silently miss entries written by the next leader.
+
+_(Since v26.12.1.)_ A server that was killed during a schema change quarantines the database at its next start. A schema change
+runs on the proposing server first and its Raft entry is published afterwards, and the leader writes `schema.json` later still,
+at the end of the transaction the statement runs in. A leader that died anywhere in that stretch (`kill -9`, an out-of-memory
+kill) used to restart with files and a schema that no entry accounted for, and stayed different from its peers for good: a dropped
+type still listed without its bucket, or a created type missing from `schema.json` (issue #14592). Now a schema change leaves a
+small node-local marker, `.raft/open-schema-session-<database>`, from the moment it starts until it is published and `schema.json`
+is written. A marker found at start means the previous run ended inside a schema change: the server logs a SEVERE message ("The
+previous run of this server ended during a schema change of database '<name>' ..."), quarantines the database under the cause
+`UNPUBLISHED_SCHEMA_CHANGE`, hands leadership off when it is the leader and resyncs the database from the cluster. A node that
+is the only voter has no peer to resync from: it only logs a SEVERE message and is not quarantined, so run `CHECK DATABASE`
+there. The cost is one small file created and removed per schema change, and a resync of the database after a crash inside one.
+Known limits: the marker is not synced to disk, so it does not cover a power loss (see <<ha-power-loss,After a power loss>>), and
+an index compaction leaves none, since the leader keeps its old index files until the compaction is accepted.
 
 [[ha-power-loss]]
 *After a power loss.* _(Since v26.11.1)_ In production mode, the crash recovery of a database can abort on a gap in its write-ahead log. Before, the database opened anyway and the node served wrong property values and missing index data. Now a database whose crash recovery did not complete is quarantined under the cause `LOCAL_RECOVERY_INCOMPLETE`, and a database that opens with an unavailable unique index under `UNAVAILABLE_UNIQUE_INDEX`. _(Since v26.12.1)_ The same cause covers a unique index whose compacted part could not be loaded (the log says `Invalid sub-index ... File with id N was not found`), which only enforced its constraint on part of the keys. The node refuses readiness, hands leadership off and resyncs the database from the leader, as for any other quarantine. A node that is the only voter has no leader to resync from and only logs a SEVERE message. _(Since v26.12.1)_ The unavailable unique index and the emptied dictionary are checked not only when the node starts, but also after a replicated schema change reloads the schema, whenever the database is opened again while the node runs (after an idle close, or a lazy open), and on a copy installed from a snapshot, which is rolled back instead of published if it opens damaged.
@@ -983,6 +1028,16 @@ setting the held one named;
 * the node restarts and applies the entry again.
 
 If the warning keeps appearing, fix the cause (free the disk, restore write access) and restart the node.
+
+Since v26.12.1 the node also stops checkpointing the Raft log while a database is closed without having written its
+committed pages to disk: its flush did not finish in time, a disk sync failed or the database was fenced. Such a close
+leaves the pages to the recovery of the next open, and until then the Raft log is the only durable copy of the entries
+that wrote them. The node logs at `WARNING`, at most every five minutes:
+
+`Skipping snapshot checkpoint at index <n>: database(s) [<path>] closed without making their pages durable, so the log must stay replayable until they are reopened and forced`
+
+Checkpoints resume once the database is reopened and its next sync succeeds, or once it is dropped. A restart in the
+meantime replays the entries from the Raft log. If the warning keeps appearing, reopen the database (or restart the node).
 
 A committed entry for a single database that fails to apply, whatever the cause, now quarantines that database and resyncs
 it (see <<ha-quarantine>>), instead of being skipped.
@@ -1113,7 +1168,7 @@ All endpoints require authentication as the `root` user.
 
 |POST
 |`/api/v1/cluster/security-seed`
-|Leader-only: replicate the cluster security documents to the calling node. Requires the cluster token and is called by peers, not by operators. The caller may send digests of the copies it already holds, in which case a node already in step is answered without anything being written. Any other server answers `409` and names the current leader. See <<ha-security-documents,Cluster security documents>>.
+|Leader-only: replicate the cluster security documents to the calling node. Requires the cluster token and is called by peers, not by operators. The caller may send digests of the copies it already holds, in which case a node already in step is answered without anything being written. Any other server answers `409` and names the current leader. A leader whose own documents are not yet confirmed since a snapshot install answers `503` and the caller retries _(since v26.12.1)_. See <<ha-security-documents,Cluster security documents>>.
 |===
 
 [NOTE]
@@ -1256,6 +1311,8 @@ That second case covers a Kubernetes pod whose data volume is persistent but who
 A node asks the leader for the current documents shortly after it first sees one, and again after it receives a snapshot, sending digests of the copies it already holds so that a node already in step costs one HTTP request and no Raft entries.
 +
 With `arcadedb.server.readinessRequiresHA` on, a node that joined at runtime or was caught up by a snapshot is held NOT READY until its documents converge, for at most `arcadedb.ha.securityConvergenceReadinessTimeout` (30 s by default), so a load balancer does not route logins to it while it still enforces stale credentials. See <<observability-health-security-convergence,security-convergence readiness>>.
++
+_(Since v26.12.1.)_ After a snapshot install, a node's documents count as *unconfirmed* until a leader has answered a catch-up made after that install with nothing left uncommitted: either its copies matched the leader's, or the leader sent the ones that differed and all of them committed. The snapshot carries none of them, so until then they can be older than the cluster's. The state is kept in the `security-unconfirmed-since-install` file of the state-machine directory, so a restart does not clear it, and there is no setting for it. While a node is unconfirmed, it does not send its own copies to the cluster: a seed it would run (on a membership change, for an admission or a catch-up, or the re-run of one that was owed) is not run, and `POST /api/v1/cluster/security-seed` is answered `503` with `"seeded": false`, also when the caller's digests match, so the caller retries. It does not keep leadership either: the cluster hands it to a peer whose documents are confirmed. A follower in this state asks the leader again every 30 seconds, so a catch-up that ran out of attempts does not leave the node unconfirmed until the next leader change.
 +
 NOTE: A node that is already leading the cluster by the time its catch-up runs has no peer to ask, so its own copy becomes the cluster's reference. It says so once, at `INFO`, starting with `This node leads the cluster by the time its security catch-up ran`. If that node's `config/` directory was restored out of band, re-apply the security changes made while it was away.
 

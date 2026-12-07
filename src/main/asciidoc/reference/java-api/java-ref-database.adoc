@@ -82,6 +82,10 @@ try( Database db = arcade.open(); ) {
 }
 ----
 
+A database directory can be open only once per JVM.
+While it is open, another `open()` or `create()` of the same directory fails with `DatabaseOperationException: Found active instance of database '<path>' already in use`, also when it reaches the directory through a different spelling of its path, such as a symbolic link.
+_(Since v26.12.1)_ Concurrent calls of `open()` and `create()` on the same directory take turns, even from different `DatabaseFactory` objects: the caller that loses is refused before it touches any file, so the database that is already open is never affected.
+
 '''
 
 [[factoryopenmode]]
@@ -290,6 +294,8 @@ again. An empty directory left behind (for example a mount point) is not a failu
 again. Previously `drop()` only logged a warning and returned normally while the database was still on disk: `create()` of the same
 path was refused as "already exists" and `open()` brought the dropped data back. On the server, a failed drop no longer deregisters
 the database.
+
+_(Since v26.12.1)_ The path stays reserved until the files are deleted: a `DatabaseFactory.create()` or `open()` of the same path made by another thread in the meantime is refused with `Found active instance ... already in use`. Retry once `drop()` has returned (issue #12808).
 
 Syntax:
 
@@ -841,6 +847,13 @@ makes the commit fail with the same `ValidationException` and rolls the whole tr
 left on the record by a `save()` that was refused and handled. Earlier versions stored it without any check (issue
 #12612). The before-update listeners still run only at `save()`. A list, map or embedded document changed in place is
 not tracked: call `save()` again after changing it.
+
+NOTE: A record that was not saved yet has no RID, so it is equal to itself only: two new records are never equal, whatever
+their content, and a new record is not equal to a saved one. Since v26.12.1 `equals()` of new records agrees with their
+hash code and `RID.equals()` of a new record answers `false` (issue #14363). Earlier versions made any two new records
+equal, so a list of new records answered `indexOf()`, `contains()` and `remove()` for the wrong record, and `RID.equals()`
+threw a `NullPointerException`. The hash code of a record changes when `save()` gives it a RID, so do not keep a new
+record in a `HashSet` or as a map key across `save()`.
 
 NOTE: When an index refuses a `save()` (a vector of the wrong dimension, or with a NaN or an Infinity, a duplicate of a
 UNIQUE key, the change of the primary key of a partitioned type) the exception can be handled and the transaction goes

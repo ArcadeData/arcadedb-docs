@@ -153,6 +153,26 @@ openCypher can not, so such a property can be read and returned but never copied
 Over Bolt it is reported as `Neo.ClientError.Statement.TypeError`, Neo4j's own code for this refusal, and over HTTP
 as `400`. To move such a property through openCypher, flatten it into scalar properties, or do the write in SQL.
 
+[[cypher-path-property-value]]
+===== A Path Cannot Be Stored in a Property
+
+A path is not a property value either, as in Neo4j: a `p = (...)` variable, the result of `shortestPath()`, or the
+`path` an `algo.*` or `path.*` procedure yields. `CREATE`, `MERGE`, `SET`, `SET +=`, `SET =`, relationship property
+maps and `apoc.merge.node` / `apoc.merge.relationship` refuse one, alone or inside a (nested) list, and nothing is
+written:
+
+[source,cypher]
+----
+MATCH p = (:A)-[:R]->() CREATE (n:N {v: p})     // refused
+MATCH p = (:A)-[:R]->() CREATE (n:N {v: [p]})   // refused
+----
+
+The refusal is the same `TypeError: InvalidPropertyType` as for a map, and it reads "Encountered a path assigned to
+property 'v'" (with "inside the list" for a path in a list). Over HTTP it is a `400`, over Bolt
+`Neo.ClientError.Statement.TypeError`. Before v26.12.1 the write answered success and the value was silently lost:
+the property was missing, a path in a list was stored as `null`, and a `MERGE` on it never matched what an earlier
+run had created. Store a value computed from the path instead, such as `length(p)` or `[x IN nodes(p) | x.name]`.
+
 [[cypher-var-length-relationship-variable]]
 ===== The Variable of a Variable-Length Relationship Is a List
 
@@ -461,6 +481,11 @@ error. A whole number written as a float, such as `3.0`, is accepted;
 `datetime({epochMillis: ...})` and `date({year: 2020})`. The same holds for the map of `duration()` (`duration({DAYS: 2})`)
 and for the adjustment map of the `+*.truncate()+` functions. Two spellings of one key in the same map, such as `year` and
 `YEAR`, are an error.
+
+The components of a temporal value are read case-insensitively too, as in Neo4j: `date().YEAR`, `datetime().Hour` and
+`duration().MinutesOfHour` answer the same as `date().year`, `datetime().hour` and `duration().minutesOfHour`, also for
+a parameter (`$now.SECOND`) and in the map-index form (`date()['YEAR']`). A name that is no component of the value in any
+case, such as `date().HOUR` or `date().FOO`, is still an error (`No such field`).
 
 Strings are parsed with the ISO-8601 forms Neo4j accepts, among them `2015-Q3`, `2015-W30-2`, `2015-202`,
 `+2015-07-21`, `2015-7-21`, `21:40:32,142`, `T21:40`, and zone names in any case (`[europe/london]`). A string whose

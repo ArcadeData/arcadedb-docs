@@ -100,6 +100,15 @@ A Gremlin Server session, which the remote `g.tx()` of the TinkerPop drivers ope
 *Action:* send sessionless traversals, each of which is a transaction of its own, or run the Gremlin statements of one transaction with `database.command("gremlin", ...)` between `begin()` and `commit()` of a `RemoteDatabase`. See <<gremlin-sessions,Transactions via Remote Driver>>.
 
 [discrete]
+====== 26.12.1 - `IMPORT DATABASE` and `LOAD CSV` read local files for `root` only unless directories are listed
+
+`IMPORT DATABASE` and openCypher `LOAD CSV` apply one rule to a path on the disk of the server (`file://` or a plain path), taken from `arcadedb.server.security.importAllowedLocalPaths`. When directories are listed, a path outside them is refused to every user, `root` included (`LOAD CSV` did not read the list before). When the list is empty, which is the default, local paths are available to `root` and to an embedded application with no user, and every other user of a server is refused. Before, they were available to every user holding the `updateSecurity` permission of the database. `http(s)://` sources and the `classpath://` resources of `IMPORT DATABASE` are unchanged.
+
+*Impact:* a user other than `root` that reads a local file with `IMPORT DATABASE` or `LOAD CSV` gets an error that names `arcadedb.server.security.importAllowedLocalPaths`.
+
+*Action:* none for `root` and for embedded applications. For another user, list the directories it may read in `arcadedb.server.security.importAllowedLocalPaths` (a list that holds `/` restores every path). See <<setting-server,server settings>>, <<sql-import-database,IMPORT DATABASE>> and <<cypher-load-csv,LOAD CSV>>.
+
+[discrete]
 ====== 26.12.1 - `CHECK DATABASE ... COMPRESS` follows the `TYPE` and `BUCKET` scope
 
 `CHECK DATABASE TYPE <type> COMPRESS` and `CHECK DATABASE BUCKET <bucket> COMPRESS` compressed every bucket of the database, whatever the scope. They now compress only the buckets in scope.
@@ -143,6 +152,20 @@ Creating a user, by any route (Studio, `POST /api/v1/server/users`, the `create 
 *Impact:* a query whose window came out as `0` or negative (a parameter, or a ratio that rounds to 0), had a fraction, or used `{}`, now fails instead of returning the raw series or a window of another size.
 
 *Action:* pass a whole number of rows, at least 1, as the window. The window is read once, from the first row of the aggregation.
+
+[discrete]
+====== 26.12.1 - `convert.toJson`, `util.md5`/`sha*`, `util.compress`/`decompress` and `coll.flatten` answer what APOC answers
+
+These functions answered differently from APOC 5.26 and now answer the same (issue #12108; see <<ext-fns-utility,Utility Functions>>):
+
+* `apoc.convert.toJson('x')` returns `"x"` (quoted JSON) instead of `x`; nodes, relationships and paths use APOC's `{id, type, labels, properties}` layout instead of ArcadeDB's record layout.
+* `apoc.util.md5`, `sha1`, `sha256` and `sha512` of a list hash the concatenation of the elements' string forms, so `md5(['a'])` is the MD5 of `a`, not of `[a]`.
+* `apoc.util.compress()` returns a byte array instead of a Base64 string and takes a config map. `decompress()` still accepts the old Base64 strings.
+* `apoc.coll.flatten(list, true)` flattens every level and `false` flattens one level. It was the other way round. `flatten(null)` returns `[]`.
+
+*Impact:* hashes, JSON text and compressed values computed before the upgrade differ from the ones computed after it.
+
+*Action:* recompute stored hashes if you compare them with new ones, and swap `true` and `false` in `coll.flatten` calls that relied on the old meaning.
 
 [discrete]
 ====== 26.12.1 - openCypher `toString()` refuses a `BINARY` value and `convert.toJson()` writes it as an array
@@ -363,6 +386,15 @@ Four requests that are a mistake of the caller answered `500` before (issue #129
 *Impact:* over HTTP these answer `400`, with `QueryNotIdempotentException`, `OperationNotAvailableException`, `CommandSemanticException` and `CommandSQLParsingException` (`CommandParsingException` for JavaScript), and over the other protocols the matching validation error. A trigger whose body does not parse is no longer created, and `Schema.createTrigger()` in embedded Java code throws the same exception. Embedded Java code that caught `UnsupportedOperationException` around `query("js", ...)` or `query("java", ...)` must catch `QueryNotIdempotentException` (or `ArcadeDBException`). A trigger body that parses but fails when it runs is still accepted.
 
 *Action:* none for a request that ran. A client that retried or alerted on `500` for these cases stops doing so. A trigger created before 26.12.1 with a body that does not parse still loads: drop it and create it again with a valid body. See <<sql-create-trigger,CREATE TRIGGER>> and <<http-executequery,Execute a query>>.
+
+[discrete]
+====== 26.12.1 - `POST /api/v1/query` refuses `"awaitResponse": false`
+
+`POST /api/v1/query` is read-only, but a body with `"awaitResponse": false` skipped that check: the statement was queued for asynchronous execution and answered `202`, even an `INSERT`, a `CREATE TYPE` or a `DROP TYPE ... UNSAFE` (issue #14680). The endpoint now refuses the flag with `400`, a read included, and runs nothing.
+
+*Impact:* a client that sent `"awaitResponse": false` to `/api/v1/query` gets `400` instead of `202`. A write or a schema change sent that way, which ran before, no longer does.
+
+*Action:* send a statement that has to run asynchronously to `POST /api/v1/command/{database}`, which is unchanged. Remove `"awaitResponse": false` from a read: nobody receives the rows of an asynchronous query. See <<http-executequery,Execute a query>>.
 
 [discrete]
 ====== 26.12.1 - A statement that runs out of its time limit answers `400`, not `500`
@@ -660,6 +692,15 @@ The remote Java client sent query parameters and the values of a saved record as
 *Action:* upgrade the server before, or together with, the client. See <<java-api-remote,Java Remote API>>.
 
 [discrete]
+====== 26.12.1 - The remote Java clients keep the type of a bulk-loaded date-time, a `Calendar` and a time of day
+
+`RemoteDatabase.batch()` wrote a `java.util.Date`, `LocalDateTime`, `Instant` or `LocalDate` as its `toString()`: a DATETIME property refused a `Date` and failed the whole load with HTTP 400, and an undeclared property stored the others as a STRING. A `BigDecimal` went as a JSON number, read back as a double. A `java.util.Calendar` was bound as a LONG over HTTP and as the text `GregorianCalendar[time=...]` over gRPC, and a `LocalTime` or `OffsetTime` was bound as a STRING over HTTP. The HTTP client now sends these values as <<vector-http-typed-markers,typed markers>>, with the new `$localTime` and `$offsetTime` next to the existing ones, the batch endpoint decodes them, and the gRPC client sends a `Calendar` as the DATETIME a `Date` travels as (issues #13936, #13937).
+
+*Impact:* a server older than this change reads `$localTime` and `$offsetTime` as a one-key map, and its batch endpoint decodes only the `$double` and `$float` markers, so a batch loaded by the new client into an older server stores a map where it stored a text. On the batch endpoint, a property whose value is a map with the single key of a marker (`$datetime`, `$rid`, ...) is now decoded instead of stored as a map; a map with other keys next to it is unchanged.
+
+*Action:* upgrade the server before, or together with, the client. See <<http-batch,Batch import>>.
+
+[discrete]
 ====== 26.12.1 - The remote Java clients read a link back as a `RID`
 
 A link stored in a property the schema does not declare was read back by the HTTP client (`RemoteDatabase`) as its rid text, such as `"#1:0"`, and a list or map of links as a list or map of strings, while a projection of the same single link answered a `RID`. The gRPC client (`RemoteGrpcDatabase`) answered the rid text for every link, in records and projections. `(Identifiable) doc.get("friend")` threw `ClassCastException`. Both clients now answer a `RID`, and a list or map of `RID`s, as the embedded API does. For HTTP the server marks those properties in the record it sends; a string that only looks like a RID, such as `'#1:0'` stored as text, still reads back as a string (issue #12195). The HTTP client reads the links in a property declared as a bare `LIST` or `MAP`, without `OF LINK`, as `RID`s too, and a `NaN` or infinite number in such a collection as a `Double` (issue #12598).
@@ -739,6 +780,15 @@ A Bolt `RUN` whose result has no rows announced `fields = []`. It now announces 
 *Impact:* `result.keys()` of an empty result now lists the columns.
 
 *Action:* none, unless a client relied on an empty key list to detect an empty result; check the records instead.
+
+[discrete]
+====== 26.12.1 - A record that was not saved yet is equal to itself only
+
+In the Java API, a new `MutableDocument`, `MutableVertex` or `MutableEdge` that has no RID yet (not saved, or whose creation was rolled back) is now equal only to itself (issue #14363). Before, `equals()` compared the missing RIDs, so any two new records were equal to each other, a document and a vertex included, while their hash codes differed. `RID.equals()` of a new record answers `false` instead of throwing a `NullPointerException`. Once a record is saved, it is still equal to the same record loaded again, and embedded documents and detached copies still compare by content.
+
+*Impact:* `List.indexOf()`, `contains()` and `remove()` over new records now find the record asked for instead of the first one. Code that relied on two new records being equal now sees them as different. The hash code of a record still changes when `save()` gives it a RID, so a new record put in a `HashSet` or used as a map key before it is saved is not found after the save.
+
+*Action:* compare records by `getIdentity()` once they are saved, or by their properties (`toMap()`) when they are new, and do not keep a new record in a hash-based collection across `save()`. See <<newdocument-typename,newDocument( typeName )>>.
 
 [discrete]
 ====== 26.11.1 - MCP writes need `allowSchemaChange` to create a type
@@ -1934,6 +1984,15 @@ A `NeedRetryException` now tells whether retrying on the same server can succeed
 * PostgreSQL: `SERIALIZABLE`, `READ ONLY` and `AND CHAIN` in `BEGIN` / `START TRANSACTION` / `COMMIT` / `ROLLBACK` are refused with SQLSTATE `0A000` instead of a syntax error (issues #9631, #9753).
 
 *Action:* do not retry a write the client reports as possibly applied without checking its outcome, and branch on the `error` field or the status instead of the `message` text.
+
+[discrete]
+====== 26.7.2 - The gRPC Java client refuses to send credentials in cleartext to a remote host
+
+`RemoteGrpcServer` built with `plaintext=true` for a host other than the loopback interface no longer sends the user name and password. The first call throws `SecurityException` ("Refusing to send credentials over a plaintext gRPC channel to non-loopback host ...") (issue #5048).
+
+*Impact:* a client that connected to a remote server without TLS stops working on upgrade. Clients that use TLS (`plaintext=false`) or connect to `localhost` are unaffected.
+
+*Action:* enable TLS on the server (`grpc.tls.enabled`, `grpc.tls.cert`, `grpc.tls.key`) and connect with `plaintext=false`. On a trusted network only, keep cleartext with the eight-argument constructor and `allowInsecureCredentials=true`. See <<grpc-client-transport-security,gRPC Transport Security>>.
 
 [[upgrade-single-server]]
 ===== Single-server upgrade

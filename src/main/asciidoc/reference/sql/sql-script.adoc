@@ -139,7 +139,7 @@ BEGIN [ISOLATION <READ_COMMITTED | REPEATABLE_READ>]
 
 By default a script runs inside an implicit `READ_COMMITTED` transaction. Use `BEGIN` only when you want to set a different isolation level, or to mark the start of a `BEGIN ... COMMIT RETRY` block.
 
-* `READ_COMMITTED` (default): each `SELECT` sees the latest committed data.
+* `READ_COMMITTED` (default): each `SELECT` sees the latest committed data, except for the pages the transaction has already read: a page is pinned when the transaction first reads it, so a type it has read keeps answering the state of that read. See <<isolation,Isolation>>.
 * `REPEATABLE_READ`: subsequent reads of the same record return the same content for the lifetime of the transaction, and so does `count(*)` on a type _(since v26.11.1)_. It is not a snapshot of the whole database: see <<isolation,Isolation>>, and <<sql-script-lock,`LOCK TYPE`>> for a reader that needs one committed state of a whole type.
 
 [source,sql]
@@ -150,6 +150,8 @@ LET v1 = SELECT FROM Account WHERE id = 1;
 LET v2 = SELECT FROM Account WHERE id = 1;  -- guaranteed to match v1
 COMMIT;
 ----
+
+A top-level `ROLLBACK` closes the innermost open `BEGIN` block, as a `COMMIT` without `RETRY` does, and the statements after it run normally. A `ROLLBACK` in the middle of a block ends that block, so a later `COMMIT` of the same block is refused with `Found COMMIT statement without a BEGIN`. A `BEGIN` still open at the end of the script is refused before the script runs with `Found BEGIN statement without a COMMIT or ROLLBACK`, a client error (`400` over HTTP) _(since v26.12.1, before the rest of the script was silently skipped)_.
 
 Transactions nest up to a limit (3 by default). A `BEGIN` inside a loop that never commits goes past it, and the script fails with `Cannot execute BEGIN: Exceeded number of 3 nested transactions...`, a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_.
 
@@ -234,7 +236,7 @@ COMMIT;
 
 A `LOCK` has to come before the first modification of the transaction, and only one is allowed per transaction. A `LOCK` after a modification (or after the script ended its transaction), or a second `LOCK`, fails with `Cannot execute LOCK TYPE ...: Explicit lock must be acquired before any modification` (or `Explicit lock already acquired`), a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_. A lock that cannot be taken in time is still a retryable conflict.
 
-NOTE: Every type written in the transaction has to be locked. Committing a transaction that modified a type (or bucket) that was not locked fails with `Cannot commit transaction because not all the modified resources were locked`. In the example above `Audit` is written, so it is listed in `LOCK TYPE` together with `Account`.
+NOTE: Every type written in the transaction has to be locked. Committing a transaction that modified a type (or bucket) that was not locked fails with `Cannot commit transaction because not all the modified resources were locked`. In the example above `Audit` is written, so it is listed in `LOCK TYPE` together with `Account`. A `LOCK` covers only the types and buckets it names, whatever an earlier transaction on the same thread locked. _(Since v26.12.1: a `LOCK` also took the locks of every type and bucket an earlier `LOCK` on the same thread had named, so a transaction that wrote a type it never locked could commit, and writers of unrelated types waited on each other.)_
 
 `LOCK TYPE` also locks every subtype, and for a vertex type every file its vertices write: the edge-list buckets and the <<supernodes,super-node>> stripe buckets. _(Since v26.10.2: adding an edge to a vertex of a subtype, or to a super-node, under `LOCK TYPE` failed the commit with the error above.)_
 
@@ -272,6 +274,14 @@ LET hubs = SELECT FROM City WHERE category = 'hub';
 LET count = $hubs.size();
 INSERT INTO Stat SET name = 'hub-count', value = $count;
 RETURN $count;
+----
+
+When a `LET` holds the rows of a projection, a later `SELECT ... FROM $var` reads those rows as they are, exactly like `FROM (SELECT ...)`: computed columns are kept and rows without `@rid` are not dropped. A column the projection did not select gives `null`. `UPDATE $var` and `DELETE FROM $var` over rows that carry no `@rid` fail with an error. A variable that holds plain records, record ids or only `@rid` still loads the stored records.
+
+[source,sql]
+----
+LET a = SELECT k, i * 10 AS z FROM T;
+SELECT k, z FROM $a;
 ----
 
 *Dynamic typing.* Type names in `SELECT`, `INSERT`, `CREATE`, etc. can come from a variable -- but only when the statement is itself the right-hand side of a `LET`:
@@ -507,6 +517,15 @@ The script uses the <<sql-update,`UPDATE ... UPSERT`>> clause for the vertices. 
 CREATE VERTEX TYPE City   IF NOT EXISTS;
 CREATE VERTEX TYPE Account IF NOT EXISTS;
 CREATE EDGE   TYPE Lives   IF NOT EXISTS;
+
+-- The properties the script writes. The two the indexes are built on have to
+-- be declared first: CREATE INDEX refuses a property the type does not have.
+CREATE PROPERTY City.name        STRING;
+CREATE PROPERTY City.country      STRING;
+CREATE PROPERTY Account.name      STRING;
+CREATE PROPERTY Account.email     STRING;
+CREATE PROPERTY Account.updatedAt DATETIME;
+CREATE PROPERTY Lives.since       DATETIME;
 
 CREATE INDEX IF NOT EXISTS ON City    (name)  UNIQUE;
 CREATE INDEX IF NOT EXISTS ON Account (email) UNIQUE;
