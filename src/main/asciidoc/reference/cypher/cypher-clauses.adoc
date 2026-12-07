@@ -847,7 +847,7 @@ NOTE: This includes the incoming edges of a unidirectional edge type, which the 
 
 NOTE: _(Since v26.12.1)_ Deleting a relationship that the statement already removed is a no-op, as in Neo4j. In `MATCH (a)-[r]->(b) DETACH DELETE a DELETE r`, the `DETACH DELETE` removes `r` together with `a`, and the `DELETE r` that follows does nothing more: `relationshipsDeleted` counts the relationship once, and `count(*)` on its type stays right. Up to 26.11.1 the relationship was deleted twice, so `relationshipsDeleted` counted it twice and `count(*)` on the type under-reported, also after a restart, until `CHECK DATABASE FIX` recomputed it (issue #12253).
 
-NOTE: _(Since v26.12.1)_ A `DELETE` after a `MERGE` that runs once per row, and a `MATCH` that starts a read after a `DELETE`, get the `EAGER (read/write barrier)` step in front of them, so every row is merged (or deleted) before the next clause runs for the first row, and the rows are held in memory meanwhile. See <<cypher-reads-and-writes>>.
+NOTE: _(Since v26.12.1)_ A `DELETE` after a `MERGE` that runs once per row, and a `MATCH` that starts a read after a `DELETE`, get the `EAGER (read/write barrier)` step in front of them, so every row is merged (or deleted) before the next clause runs for the first row, and the rows are held in memory meanwhile. So does a `CALL { ... }` body, an `EXISTS { ... }`, `COUNT { ... }` or `COLLECT { ... }` subquery, a pattern predicate, a pattern comprehension or a `MERGE` that reads the graph after a `DELETE`. See <<cypher-reads-and-writes>>.
 
 *Examples:*
 
@@ -1028,6 +1028,25 @@ Up to 26.11.1 the `MERGE` of a later row looked up what the `DELETE` of an earli
 MERGE (x)-[:S]->(c:C) DETACH DELETE x`) failed with HTTP `404` on the node the first row had already deleted. The `MATCH`
 of the second example kept reading the nodes the rows not pulled yet had not deleted, and answered 12500 instead of 0 once
 more than about 200 nodes were deleted (issue #14502).
+
+Any other read of the graph that runs per row after a `DELETE` gets the barrier too. _(Since v26.12.1)_ That is a `MATCH`
+inside a `CALL { ... }` body, an `EXISTS { ... }`, `COUNT { ... }` or `COLLECT { ... }` subquery, a pattern predicate and a
+pattern comprehension, wherever they appear (`WITH`, `WHERE`, `RETURN`, `ORDER BY`), and the lookup of a `MERGE`. A
+`CALL { ... }` body that deletes counts as a `DELETE` for the clauses after it. A pattern that names only nodes bound before
+it, with no relationship, reads nothing new and keeps streaming, so `MATCH (n) DETACH DELETE n RETURN count(*)` is not drained:
+
+[source,cypher]
+----
+// With 250 :A nodes: 0 (every node is deleted before the subquery runs for the first row).
+MATCH (a:A) DETACH DELETE a
+WITH a
+CALL (a) { MATCH (b:A) RETURN count(b) AS k }
+RETURN sum(k) AS c
+----
+
+Up to 26.11.1 the subquery of the first rows still read the nodes the later rows had not deleted yet, so this example (and
+`WITH a RETURN sum(COUNT { MATCH (b:A) })`) answered 5000 instead of 0, and the answer changed with the number of rows
+and the batch size (issue #15226).
 
 A `MERGE` that looks up a label or a relationship type that a `MERGE` before it creates gets the barrier as well.
 _(Since v26.12.1)_ Every row of the second `MERGE` then matches every node the first one created, as Neo4j does:
