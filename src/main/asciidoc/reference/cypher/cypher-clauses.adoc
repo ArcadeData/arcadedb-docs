@@ -288,6 +288,8 @@ NOTE: A node variable an `OPTIONAL MATCH` left null is still bound, to null. A l
 later `OPTIONAL MATCH` of the same hop keeps the row with `x` null _(since v26.12.1; before, the hop read `x` as unbound and bound
 a vertex to it)_.
 
+NOTE: A node an earlier clause left null cannot match again. In `OPTIONAL MATCH (a)-[:R]->(b) OPTIONAL MATCH (b), (c:Node)`, a null `b` keeps the row once with `c` null, and a later `MATCH (b)` drops the row, as in Neo4j _(since v26.12.1, issue #11761; before, a bare `(b)` over a null was taken as matched, so the row was repeated once per `Node` or kept by `MATCH`)_.
+
 NOTE: The same holds for a variable bound to something that is not a node, such as a link read from a property, a string or a number
 (`WITH c, b.mentor AS m MATCH (c)-[:knows]->(m)`). The hop matches nothing: a `MATCH` drops the row and an `OPTIONAL MATCH` keeps it
 with its variables unchanged, also for `[:knows*1..2]`, quantified paths, `WHERE (c)-[:knows]->(m)`, `EXISTS { }`, `COUNT { }` and pattern
@@ -800,6 +802,13 @@ run at the same time by several transactions claims the record once. The same ch
 `ON MATCH SET` / `ON CREATE SET` of a `MERGE`, to a write inside `FOREACH` or a `CALL { }` body, and to a condition that sits
 before a `WITH r AS x` renaming the variable. See <<conditional-updates,conditional updates>>, which also lists what this does
 not cover yet. _(Since v26.12.1, issues #11818 and #12593; before, two such statements could both claim the record.)_
+
+The node or relationship written can also come from an expression in parentheses, in `SET` and in `REMOVE` alike:
+`SET (head(ns)).v = 10`, `REMOVE (head(ns)).s`, `REMOVE (head(ns))[key]`. A target that is null is skipped, and a value
+that is not a node or a relationship is refused. _(Since v26.12.1)_ A node or relationship held in a list or a map (from
+`collect()`, a list or a map literal) reads what a later `SET`, `REMOVE` or writing `CALL { ... }` of the same statement
+wrote to it, so `RETURN head(ns).v` after `SET (head(ns)).v = 10` returns `10`. Up to 26.11.1 `REMOVE (expr).prop` was
+silently ignored, and a node held in a list kept the values it had before the write (issue #11754).
 
 A label change (`SET n:Label`, `REMOVE n:Label`, or `ON CREATE SET` / `ON MATCH SET` of a label in a `MERGE`) rewrites
 the node under its new type and re-creates its relationships, so the node and its relationships get new RIDs (see
