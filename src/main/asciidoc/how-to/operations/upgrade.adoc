@@ -44,6 +44,15 @@ The rows answered by an openCypher statement that writes, and by a SQL `UPDATE` 
 *Action:* none for most installations. When a large write does not need its rows, leave out the openCypher `RETURN` (or answer an aggregate such as `RETURN count(*)`) and the SQL `RETURN BEFORE`, `RETURN AFTER` or `RETURNING`. Otherwise raise the setting the error names when the heap allows, or split the write into smaller statements. An application that uses the embedded Java API should close the result set once it has read it, which gives its heap back. See <<setting-table,`queryMaxHeapElementsAllowedPerOp`>>.
 
 [discrete]
+====== 26.12.1 - openCypher `LOAD CSV` reads an empty field as `null`
+
+`LOAD CSV` reads a CSV source as Neo4j does. An unquoted field with nothing in it is `null`, and only a quoted `""` is the empty string. An empty line is no longer a row and takes no line number, a leading UTF-8 byte order mark is ignored, and a quoted field that is never closed is an error.
+
+*Impact:* a query that expects `''` for an empty field, such as `WHERE row.name = ''`, no longer matches those rows. An empty field written with `CREATE` or `SET` leaves the property unset (`SET` removes an existing one), and a `MERGE` on such a field fails. A file with an unclosed quote, which used to load, now fails the statement.
+
+*Action:* where a query needs the empty string, use `coalesce(row.name, '')`. Test for a missing value with `row.name IS NULL`. See <<cypher-load-csv,LOAD CSV>>.
+
+[discrete]
 ====== 26.12.1 - openCypher `LOAD CSV` has a maximum length for a record that spans lines
 
 A record whose quoted field spans several lines can be up to `arcadedb.opencypher.loadCsv.maxRecordLength` characters long (default `16777216`). A double quote opens a quoted field only where a field starts, and the command timeout and the termination of a statement apply while the source is being read.
@@ -167,6 +176,22 @@ An `ORDER BY` expression over a projected aggregate, such as `-count(*)`, did no
 *Action:* compute the aggregate in a `WITH` before the `UNWIND` or the `CALL`, add the aggregate you sort on as an item of its own, and define or correct the variable. See <<cypher-order-by,ORDER BY>>.
 
 [discrete]
+====== 26.12.1 - openCypher checks variable names and kinds before the statement runs
+
+Statements that Neo4j refuses used to run, and answered empty or wrong rows (issue #13889). They are now refused before they run, with a client error (HTTP `400`):
+
+* an `UNWIND ... AS x`, `LOAD CSV ... AS x`, `CALL ... YIELD x` or `MATCH x = ...` that takes a name already in scope, which replaced the earlier value (`VariableAlreadyBound`, issue #13880);
+* an undefined variable in an `UNWIND` list, in an inline property map of a `MATCH`, a pattern predicate or a subquery pattern, in the arguments of a procedure `CALL` or in the `WHERE` after its `YIELD`, which was read as `null` (`UndefinedVariable`, issue #13848);
+* a node, relationship or path variable used as another kind inside `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern predicate or a pattern comprehension, which was treated as a new variable (`VariableTypeConflict`, issue #14179);
+* a literal, the variable of an `UNWIND` over literals or the result of `collect()` used as a node or a relationship (`VariableTypeConflict`, issue #14193).
+
+Also, a variable that only an `EXISTS { }`, `COUNT { }`, `COLLECT { }` or pattern comprehension uses is no longer confused with one of the same name that a later `MATCH` binds (issue #14180).
+
+*Impact:* a statement written in one of these ways now fails instead of answering, and a query of the last kind can return different rows.
+
+*Action:* give the second variable its own name, define or correct the missing one, and import an outer variable into a `CALL { }` before reading it. See <<cypher-variable-checks,Variable Names and Kinds Are Checked>>.
+
+[discrete]
 ====== 26.12.1 - openCypher queries Neo4j refuses are now refused instead of answered
 
 Several invalid queries used to run and return a plausible answer. They now fail with a client error (HTTP `400`), as in Neo4j:
@@ -183,6 +208,15 @@ A WGS-84 longitude outside [-180, 180] is not refused but wrapped into range, as
 *Impact:* a query written in one of these ways now fails instead of answering. The likeliest to be hit is a `CALL { }` subquery that returns an imported variable under its own name, a common shape. A point built from an out-of-range longitude has a different longitude.
 
 *Action:* in a `CALL { }`, return an imported variable under a new name (`RETURN r AS r2, x`); the outer variable stays in scope. Move a clause that followed a `RETURN` before it, or into a `WITH`. Wrap a non-string argument of `left()`, `right()` or `substring()` in `toString()`. Bind or correct the variable of a map projection, a pattern comprehension or a list slice, and check latitudes before building points. See <<cypher-call,CALL>>, <<cypher-return,RETURN>> and <<cypher-invalid-input-refusals,invalid inputs are refused>>.
+
+[discrete]
+====== 26.12.1 - In an openCypher map projection `.*` no longer overwrites the entries written before it
+
+`.*` is applied before every other item of a map projection, wherever it is written, as in Neo4j (issue #14017).
+
+*Impact:* an entry written before `.*` is now kept. `n{status: 'archived', .*}` returns `'archived'` where it returned the stored `status` property.
+
+*Action:* if a query relied on a trailing `.*` to replace an earlier entry with the stored property, remove that entry. See <<cypher-map-projections,Map Projections>>.
 
 [discrete]
 ====== 26.12.1 - openCypher `CALL { ... } IN TRANSACTIONS` is refused inside a transaction you opened
