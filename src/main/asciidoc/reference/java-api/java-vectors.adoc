@@ -257,7 +257,6 @@ CREATE INDEX ON LargeDoc (embedding) LSM_VECTOR METADATA {
   "beamWidth": 100,
   "addHierarchy": true,              -- Robustness for large scale
   "storeVectorsInGraph": true,       -- Fast co-located access
-  "locationCacheSize": 200000,
   "mutationsBeforeRebuild": 1000
 };
 ----
@@ -342,18 +341,13 @@ This configuration reduces memory usage while maintaining acceptable recall
 
 ===== Memory and Performance Tuning
 
-ArcadeDB provides three global configuration settings to control memory consumption and performance of LSM Vector indexes. These settings can be configured globally via database settings or per-index through metadata.
+ArcadeDB provides configuration settings to control memory consumption and performance of LSM Vector indexes. Most of them can be configured globally via database settings or per-index through metadata.
 
 ====== Configuration Parameters
 
-*Location Cache Size* (`locationCacheSize`)
+*Location Cache Size* (`locationCacheSize`), no longer supported
 
-Controls the maximum number of vector location metadata entries cached in memory. Each entry uses approximately 56 bytes.
-
-- *Default*: `-1` (unlimited, backward compatible)
-- *Per-index metadata*: `"locationCacheSize": 100000`
-- *Global setting*: `arcadedb.vectorIndex.locationCacheSize`
-- *Recommended*: 100,000 for datasets with 1M+ vectors (~5.6 MB RAM)
+Since v26.10.1 the vector location index is always held in full, at about 32 bytes per live vector (~32 MB per million vectors): a location is the only mapping from a vector id to its record, so evicting one dropped that vector from searches. A `CREATE INDEX` or index builder that sets the per-index `locationCacheSize` metadata to a positive value is refused with `'locationCacheSize' is no longer supported`. The global setting `arcadedb.vectorIndex.locationCacheSize` is still accepted, so an existing startup line does not stop the server, but it is ignored and a positive value is reported once per index at WARNING level. Size the heap for the live vectors instead.
 
 *Graph Build Cache Size* (`graphBuildCacheSize`)
 
@@ -456,7 +450,6 @@ System.out.println("Fetched from docs: " + stats.get("vectorFetchFromDocuments")
 [source,sql]
 ----
 -- Configure globally for all vector indexes
-ALTER DATABASE `arcadedb.vectorIndex.locationCacheSize` 50000;
 ALTER DATABASE `arcadedb.vectorIndex.graphBuildCacheSize` 5000;
 
 -- Or configure per-index for small datasets
@@ -465,7 +458,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "maxConnections": 8,
   "beamWidth": 100,
-  "locationCacheSize": 50000,        -- Limit location cache: ~2.8 MB
   "graphBuildCacheSize": 5000,       -- Limit graph building: ~15 MB peak
   "mutationsBeforeRebuild": 150,     -- Moderate rebuild frequency
   "storeVectorsInGraph": false       -- Use document cache for small datasets
@@ -473,9 +465,7 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
 ----
 
 *Memory Impact*: For 1M vectors with 768 dimensions:
-- Location cache: 50K entries = ~2.8 MB (vs ~56 MB unlimited)
 - Graph build cache: 5K vectors = ~15 MB (vs ~3 GB unlimited)
-- *Total savings: ~98.5% memory reduction during graph building*
 
 *Balanced Configuration* (Production workloads with moderate scale):
 
@@ -486,7 +476,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "maxConnections": 16,
   "beamWidth": 100,
-  "locationCacheSize": 100000,       -- Balance memory vs performance
   "graphBuildCacheSize": 10000,      -- Default (30 MB for 768-dim)
   "mutationsBeforeRebuild": 100,     -- Standard rebuild frequency
   "storeVectorsInGraph": false       -- Use document cache for moderate scale
@@ -494,7 +483,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
 ----
 
 *Memory Impact*: For 1M vectors with 768 dimensions:
-- Location cache: 100K entries = ~5.6 MB (90% reduction)
 - Graph build cache: 10K vectors = ~30 MB (99% reduction)
 
 *Large-Scale Configuration with Inline Vector Storage* (100K+ vectors, high-throughput search):
@@ -508,7 +496,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "quantization": "INT8",            -- 4x memory reduction
   "maxConnections": 16,
   "beamWidth": 100,
-  "locationCacheSize": 200000,       -- Larger cache for hot vectors
   "graphBuildCacheSize": 10000,      -- Standard build cache
   "mutationsBeforeRebuild": 1000,    -- Reduce rebuild frequency (vectors in graph)
   "storeVectorsInGraph": true        -- Co-locate vectors with graph topology
@@ -537,14 +524,13 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "maxConnections": 32,
   "beamWidth": 200,
-  "locationCacheSize": -1,           -- Unlimited cache (no eviction)
   "graphBuildCacheSize": 50000,      -- Large cache: ~150 MB for 768-dim
   "mutationsBeforeRebuild": 50,      -- Frequent rebuilds for freshness
   "storeVectorsInGraph": true        -- Enable for large indexes to reduce cache pressure
 };
 ----
 
-*Performance Impact*: Best query performance with highest memory usage. For large indexes (100K+ vectors), enabling `storeVectorsInGraph` reduces document cache pressure even with unlimited location cache.
+*Performance Impact*: Best query performance with highest memory usage. For large indexes (100K+ vectors), enabling `storeVectorsInGraph` reduces document cache pressure.
 
 ====== Performance Tuning Examples
 
@@ -557,7 +543,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "maxConnections": 12,
   "beamWidth": 80,
-  "locationCacheSize": 100000,
   "graphBuildCacheSize": 10000,
   "mutationsBeforeRebuild": 300,     -- Reduce rebuild frequency for write throughput
   "storeVectorsInGraph": false       -- Disable: frequent updates make graph storage costly
@@ -575,7 +560,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "maxConnections": 24,
   "beamWidth": 150,
-  "locationCacheSize": 200000,       -- Larger cache for hot vectors
   "graphBuildCacheSize": 10000,
   "mutationsBeforeRebuild": 50,      -- Frequent rebuilds for fresh results
   "storeVectorsInGraph": true        -- Enable: search-heavy benefits from co-location
@@ -591,7 +575,6 @@ Set global defaults for all vector indexes in the database:
 [source,sql]
 ----
 -- Configure global defaults
-ALTER DATABASE `arcadedb.vectorIndex.locationCacheSize` 100000;
 ALTER DATABASE `arcadedb.vectorIndex.graphBuildCacheSize` 10000;
 ALTER DATABASE `arcadedb.vectorIndex.mutationsBeforeRebuild` 100;
 ALTER DATABASE `arcadedb.vectorIndex.inactivityRebuildTimeoutMs` 15000;
@@ -604,31 +587,23 @@ Per-index metadata settings override global defaults. Use global settings to est
 
 ====== Memory Consumption Reference
 
-For 1 million vectors with 768 dimensions:
+Graph build cache for 1 million vectors with 768 dimensions. The vector location index adds about 32 MB per million live vectors in every configuration, since it cannot be limited:
 
-[cols="2,1,1,1", options="header"]
+[cols="2,1", options="header"]
 |===
-|Configuration |Location Cache |Graph Build Cache |Total Peak Memory
+|Configuration |Graph Build Cache
 
-|Unlimited (legacy)
-|~56 MB
+|Whole corpus cached
 |~3 GB
-|~3.06 GB
 
-|Recommended (100K/10K)
-|~5.6 MB
+|10K vectors
 |~30 MB
-|~35.6 MB
 
-|Memory Constrained (50K/5K)
-|~2.8 MB
+|Memory Constrained (5K)
 |~15 MB
-|~17.8 MB
 
-|Savings vs Unlimited
-|90-95%
+|Savings vs whole corpus
 |99%
-|98.8%
 |===
 
 *Formula for Graph Build Cache*:
@@ -642,7 +617,7 @@ RAM (MB) = cacheSize × (dimensions × 4 + 64) / 1024 / 1024
 
 ====== Best Practices for Tuning
 
-1. *Start with Defaults*: Default settings (locationCacheSize=-1, graphBuildCacheSize=10000, mutationsBeforeRebuild=100, storeVectorsInGraph=false) work well for most use cases under 100K vectors.
+1. *Start with Defaults*: Default settings (graphBuildCacheSize=0, auto-sized, mutationsBeforeRebuild=100, storeVectorsInGraph=false) work well for most use cases under 100K vectors.
 
 2. *Monitor Memory Usage*: For large-scale deployments (1M+ vectors), set explicit limits to prevent unbounded growth.
 
@@ -652,11 +627,9 @@ RAM (MB) = cacheSize × (dimensions × 4 + 64) / 1024 / 1024
 
 5. *Per-Index Tuning*: Use global settings as baseline, then override for specific indexes based on workload characteristics.
 
-6. *Cache Hit Monitoring*: If queries become noticeably slower after setting `locationCacheSize` limits, increase the cache size or use `-1` (unlimited) for that index.
+6. *Write vs Read Trade-offs*: Write-heavy workloads benefit from higher `mutationsBeforeRebuild` (200-500), while read-heavy workloads benefit from lower values (50-100).
 
-7. *Write vs Read Trade-offs*: Write-heavy workloads benefit from higher `mutationsBeforeRebuild` (200-500), while read-heavy workloads benefit from lower values (50-100).
-
-8. *Enable Graph Storage for Large Indexes*: For indexes with 100K+ vectors and read-heavy workloads, enable `storeVectorsInGraph=true` to eliminate document lookups and reduce RAM pressure. Keep disabled for small indexes (<10K) and write-heavy workloads.
+7. *Enable Graph Storage for Large Indexes*: For indexes with 100K+ vectors and read-heavy workloads, enable `storeVectorsInGraph=true` to eliminate document lookups and reduce RAM pressure. Keep disabled for small indexes (<10K) and write-heavy workloads.
 
 9. *Combine Quantization + Graph Storage*: For maximum efficiency on large indexes, use `quantization=INT8` (or BINARY) with `storeVectorsInGraph=true`. This provides 4x-32x memory reduction plus fast co-located access.
 
@@ -825,7 +798,6 @@ CREATE INDEX ON Document (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "quantization": "INT8",           -- 4x memory reduction
   "storeVectorsInGraph": true,      -- Fast co-located access
-  "locationCacheSize": 200000,
   "mutationsBeforeRebuild": 1000
 };
 ----
@@ -925,7 +897,6 @@ CREATE INDEX ON LargeDoc (embedding) LSM_VECTOR METADATA {
   "similarity": "COSINE",
   "quantization": "INT8",
   "storeVectorsInGraph": true,     -- Co-locate vectors with graph
-  "locationCacheSize": 200000,     -- Cache hot vectors
   "mutationsBeforeRebuild": 1000   -- Reduce rebuild frequency
 };
 ----
@@ -961,7 +932,6 @@ CREATE INDEX ON EdgeDoc (embedding) LSM_VECTOR METADATA {
   "quantization": "BINARY",         -- Extreme compression (32x)
   "maxConnections": 8,              -- Reduce graph size
   "beamWidth": 100,
-  "locationCacheSize": 50000,       -- Limit cache
   "graphBuildCacheSize": 5000,      -- Limit build cache
   "storeVectorsInGraph": true       -- Reduce I/O
 };
@@ -1234,7 +1204,6 @@ final JSONObject metadata = new JSONObject()
     .put("idPropertyName", "id")
     .put("addHierarchy", true)          // Default since 26.12.1; false builds a flat graph
     .put("storeVectorsInGraph", false)  // Enable for large indexes (100K+)
-    .put("locationCacheSize", 100000)   // Optional: limit cache size
     .put("graphBuildCacheSize", 10000)  // Optional: limit build cache
     .put("mutationsBeforeRebuild", 100); // Optional: rebuild frequency
 
