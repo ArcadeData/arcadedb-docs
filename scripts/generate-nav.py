@@ -175,7 +175,7 @@ NAV_STRUCTURE: list[dict] = [
             ("Self-Managed Deployment", [
                 ("how-to/operations/binaries.adoc", "Install from Binaries"),
                 ("how-to/operations/install-docker.adoc", "Install with Docker"),
-                ("how-to/operations/native-image.adoc", "Native Image (Experimental)"),
+                ("how-to/operations/native-image.adoc", "Native Image"),
                 ("how-to/operations/kubernetes.adoc", "Kubernetes"),
                 ("how-to/operations/aws-marketplace.adoc", "AWS Marketplace (EC2)"),
                 "tutorials/embed-server.adoc",
