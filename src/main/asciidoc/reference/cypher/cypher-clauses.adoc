@@ -898,6 +898,10 @@ NOTE: _(Since v26.12.1)_ These two failures are client errors, as in Neo4j, not 
 
 NOTE: _(Since v26.12.1)_ The same error is raised when the deleted node or relationship is reached through another variable, a list, a map or a path the row still holds, for example `MATCH (n:A) WITH n, collect(n) AS ns DELETE n UNWIND ns AS m RETURN m.x`, a relationship removed by `DETACH DELETE` and held in `collect(r)` or in a path, or a record deleted inside a `FOREACH` body. A property read, `keys()`, `properties()`, `labels()` or a map projection of it fails, while `size()` of the list and `type()` of a deleted relationship keep working, and the elements that were not deleted are read as usual. Up to 26.11.1 such a read answered the values the entity had before the delete (issue #12548).
 
+NOTE: _(Since v26.12.1)_ A node or relationship that a `CALL { ... }` body deletes is deleted for the outer query too. After `MATCH (a:A) CALL { WITH a DELETE a }`, reading a property of `a`, `keys(a)`, `labels(a)` or setting a property on it fails with the same error and the statement rolls back, while `id(a)`, and `type(r)` of a deleted relationship, still answer. Up to 26.11.1 `labels(a)` answered the old labels and the statement committed, and the other accesses failed with a record-not-found error (issue #14547).
+
+NOTE: _(Since v26.12.1)_ A deleted path stays a path. After `MATCH p = (:A)-->() DELETE p` (or `DETACH DELETE p`), `length(p)`, `nodes(p)`, `relationships(p)` and `RETURN p` still answer, while reading a property of one of its nodes or relationships fails with the same error. In a JSON response the deleted nodes and relationships of the path show as `<deleted>`. Up to 26.11.1 the three functions failed with a type mismatch error and the statement rolled back, and `RETURN p` answered the string `<deleted>` (issue #14545).
+
 NOTE: _(Since v26.12.1)_ `id()` and `elementId()` of a node or relationship deleted earlier in the same statement answer the id it had, as in Neo4j, so `MATCH ()-[r:R]->() DELETE r RETURN id(r)` returns the id of the removed relationship. This also holds through another variable, a list or a path the row still holds, and for `node.id()` and `rel.id()`. The id of a lightweight edge is still `null`, as it is before the delete. Up to 26.11.1 these functions answered `null` (issue #13582).
 
 NOTE: _(Since v26.12.1)_ A `DETACH DELETE` that follows a relationship pattern (`MATCH (a)-[r]->(b) DETACH DELETE a, b`, directly, behind a `WITH` that neither aggregates nor sorts, or inside a `FOREACH` or `CALL { ... }` body) reads every matched row into memory before the first deletion, so removing the relationships of `a` cannot cut short the walk of `a`'s relationships. The rows count against the query memory limits (`queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`): past them the statement fails and nothing is deleted. A plain `DELETE`, a `DETACH DELETE` of the matched relationship variables only, and a `DETACH DELETE` after a node-only `MATCH` are not read first by this rule (a delete of a relationship can be, see the next note). Up to 26.11.1 such a statement could silently process only part of the rows once `a` had more than about 100 relationships, so it deleted, set or returned only some of the matched nodes (issue #12254).
@@ -1090,6 +1094,22 @@ MERGE (x)-[:S]->(c:C) DETACH DELETE x`) failed with HTTP `404` on the node the f
 of the second example kept reading the nodes the rows not pulled yet had not deleted, and answered 12500 instead of 0 once
 more than about 200 nodes were deleted (issue #14502).
 
+The body of a `FOREACH` after such a `MERGE` is ordered the same way. _(Since v26.12.1)_ A body that deletes, or that
+creates something the `MERGE` can match (a node with a label that a single-node `MERGE` names, any node when it names no
+label, or a relationship of a type that a path `MERGE` names), gets the barrier too:
+
+[source,cypher]
+----
+// 101 rows, and 102 :T nodes: every row MERGEs the same node first, then each row creates one more.
+UNWIND range(1, 101) AS i
+MERGE (n:T {k: 'c'})
+FOREACH (_ IN [1] | CREATE (:T {k: 'c'}))
+RETURN count(*)
+----
+
+Up to 26.11.1 the `MERGE` of the rows after the first 100 also matched the nodes the `FOREACH` of the earlier rows had
+created, so the example answered 201 rows and left 202 nodes, and with 110 rows it left more than 100,000 (issue #14473).
+
 Any other read of the graph that runs per row after a `DELETE` gets the barrier too. _(Since v26.12.1)_ That is a `MATCH`
 inside a `CALL { ... }` body, an `EXISTS { ... }`, `COUNT { ... }` or `COLLECT { ... }` subquery, a pattern predicate and a
 pattern comprehension, wherever they appear (`WITH`, `WHERE`, `RETURN`, `ORDER BY`), and the lookup of a `MERGE`. A
@@ -1172,6 +1192,10 @@ clause seeing a partly applied `FOREACH`. Up to 26.11.1 the rows were handed on 
 of the example returned 100, the rows of a pattern `MERGE ... ON MATCH SET` that created the pattern kept the value they
 held before a later row wrote it, and a `FOREACH` followed by a `RETURN` or a `WITH` streamed its rows (issues #12656
 and #13141).
+
+This includes an aggregation that groups by the written node. _(Since v26.12.1)_ In
+`MATCH (n:T) UNWIND range(1, 250) AS i SET n.v = i WITH n, sum(n.v) AS s RETURN s`, with one `:T` node, every row is
+written before `sum()` reads, so `s` is 62500 (250 times 250). Up to 26.11.1 it was 42500 (issue #15218).
 
 A write is also seen through every other binding of the written node or relationship. _(Since v26.12.1)_ A list or a
 map that holds it, and an outer variable whose node a `FOREACH` body wrote through a `MERGE` alias, read the new value:
