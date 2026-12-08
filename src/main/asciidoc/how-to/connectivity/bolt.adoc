@@ -158,6 +158,7 @@ Neo4j drivers gate feature negotiation off the server identity they receive duri
 
 * In the `HELLO`/`SUCCESS` response the server reports itself as `Neo4j/5.26.0 compatible (ArcadeDB <version>)`.
 * `CALL dbms.components()` returns `Neo4j Kernel`, version `5.26.0`, edition `community`.
+* `dbms.components()`, `dbms.info()`, `db.ping()` and `dbms.clientConfig()` are regular Cypher procedures, so they work wherever a `CALL` is allowed (after `UNWIND` or `WITH`, in a `CALL { }` subquery, in a `UNION` branch) and over every protocol, including HTTP and gRPC, not only as a standalone call over Bolt. `dbms.clientConfig()` returns no rows.
 
 This advertised identity is the contract against which every certification result is measured: it declares the Neo4j 5.26-era feature envelope the drivers may assume. The following capabilities are **certified as working** against the official drivers:
 
@@ -485,7 +486,7 @@ _(Since v26.12.1.)_ The access mode and the timeout a driver declares are enforc
   runs with `Neo.ClientError.Statement.AccessMode`, as Neo4j does.
 * **Transaction timeout**: the `tx_timeout` sent with `BEGIN` (`TransactionConfig.withTimeout()` in the drivers) bounds the
   whole explicit transaction. A statement that runs past what is left of it is stopped with
-  `Neo.ClientError.Transaction.TransactionTimedOut`, and a `COMMIT` after the timeout is refused with the same code and the
+  `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`, and a `COMMIT` after the timeout is refused with the same code and the
   transaction is rolled back. The `tx_timeout` of an auto-commit `RUN` bounds that query. The timeout is enforced through
   the engine's command timeout (`arcadedb.command.timeout`): when both are set, the earlier one wins.
 
@@ -502,6 +503,12 @@ try (Transaction tx = session.beginTransaction(TransactionConfig.builder().withT
 ----
 
 Before v26.12.1 both were ignored: a write ran in a READ transaction, and `tx_timeout` had no effect.
+
+====== Unique constraint violations in an explicit transaction
+
+Since v26.12.1, in an explicit transaction a write of a key that a committed node already holds in a `UNIQUE` index fails the statement that writes it, with `Neo.ClientError.Schema.ConstraintValidationFailed`, as in Neo4j. Before, the statement succeeded and the error came back with the `COMMIT`, which drivers and OGMs such as neomodel cannot tell from other commit failures.
+
+The check follows the order of the writes: a key freed first and taken next is accepted, but a key taken while its committed holder still has it is refused, even if a later write of the same statement would have freed it (for example two nodes swapping their keys, with the taker written first). A duplicate written by a concurrent transaction that commits afterwards is still refused at `COMMIT`.
 
 [[bolt-autocommit-commit-point]]
 ====== When an auto-commit write commits
@@ -610,14 +617,14 @@ Server errors are mapped to Neo4j-style structured status codes so driver-side e
 | `Neo.ClientError.Procedure.ProcedureNotFound` | a `CALL` (or `OPTIONAL CALL`) of a procedure that does not exist. Since v26.12.1; before, `UnknownError`
 | `Neo.ClientError.Procedure.ProcedureCallFailed` | a guard of `apoc.util.validate` or `apoc.util.validatePredicate` fired. The message is the one Neo4j with APOC sends, ``Failed to invoke procedure `apoc.util.validate`: Caused by: java.lang.RuntimeException: <your message>`` (`function` and `apoc.util.validatePredicate` for the function form), so clients such as `@neo4j/graphql` can recognize their own guard messages. Since v26.12.1; before, `ArgumentError` with the bare message
 | `Neo.ClientError.Statement.AccessMode` | a write sent in a READ transaction or a READ auto-commit query (see <<bolt-access-mode-timeout,Access mode and transaction timeout>>). Since v26.12.1; before, the write ran
-| `Neo.ClientError.Statement.TypeError` | a value cannot be stored in a property (a map, or a list containing one, see <<cypher-compatibility,Map-Valued Properties>>), or an operation met a value of a type it is not defined for while the query ran: a property read off a list (`UNWIND [[1]] AS l RETURN l.x`), an index into a value that is no list. Since v26.11.1 the runtime cases are `TypeError` too; before, `UnknownError` or `ArgumentError`
+| `Neo.ClientError.Statement.TypeError` | a value cannot be stored in a property (a map, or a list containing one, see <<cypher-compatibility,Map-Valued Properties>>), or an operation met a value of a type it is not defined for while the query ran. The runtime cases are a property read off a list (`UNWIND [[1]] AS l RETURN l.x`) and an index into a value that is no list (since v26.11.1; before, `UnknownError` or `ArgumentError`), and since v26.12.1 also: a list, map or node passed to `toString()`, `toInteger()`, `toFloat()` or `toBoolean()`, and a function handed a stored value of a type it does not accept, such as `size(n.i)` or `abs(n.s)` (before, `SemanticError`); arithmetic (`+ - * / % ^`, unary minus) on a boolean, string, list or date operand (issue #13857), and `sum()`, `stDev()` or `stDevP()` over a value that is not a number, such as a string, boolean or date (before, `ArgumentError`)
 | `Neo.ClientError.Transaction.TransactionNotFound` | a transaction reference is unknown
 | `Neo.ClientError.Schema.ConstraintValidationFailed` | a unique-index (constraint) violation, which is permanent, so drivers should not retry. Since v26.12.1 the message starts with Neo4j's sentence, for example ``Node(4) already exists with label `Person` and property `name` = 'Tim'``, followed by the engine text in parentheses, so OGMs that read it (neomodel) raise their duplicate exception. Since v26.12.1 also a `DELETE` of a node that still has relationships (use `DETACH DELETE`); before, `UnknownError`
 | `Neo.ClientError.Statement.EntityNotFound` | an openCypher statement reads, sets or links a node it deleted earlier in the same statement (`MATCH (n:A) DELETE n RETURN n.x`). Since v26.12.1; before, `UnknownError`
 | `Neo.ClientError.Statement.ExternalResourceFailed` | a `LOAD CSV` URL that cannot be opened or read, such as a file that does not exist. Since v26.12.1; before, `UnknownError`
 | `Neo.ClientError.Schema.IndexWithNameAlreadyExists`, `Neo.ClientError.Schema.ConstraintWithNameAlreadyExists`, `Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists`, `Neo.ClientError.Schema.IndexAlreadyExists`, `Neo.ClientError.Schema.ConstraintAlreadyExists` | a create or rename onto a name already held by an index, by a constraint, or by another schema object (a type, a property, ...). Since v26.11.1; before, `SemanticError` or `UnknownError`. Since v26.12.1 an index or constraint that exists already is answered as Neo4j 5.26 does: the same name with the same definition is `EquivalentSchemaRuleAlreadyExists`; the same definition under another name is `IndexAlreadyExists` / `ConstraintAlreadyExists`; the same name with another definition is `IndexWithNameAlreadyExists` / `ConstraintWithNameAlreadyExists`, by what holds the name. A name held by another schema object (a type, a property, ...) keeps the generic codes. Clients that make schema setup idempotent by ignoring these codes (neomodel `install_labels`) now work on a second run. Before v26.12.1 the same name and definition answered `...WithNameAlreadyExists` and the same definition under another name answered `EquivalentSchemaRuleAlreadyExists`
 | `Neo.DatabaseError.Schema.IndexDropFailed`, `Neo.DatabaseError.Schema.ConstraintDropFailed` | a Cypher `DROP INDEX` or `DROP CONSTRAINT` (without `IF EXISTS`) of a name nothing holds, or the drop of an index that a constraint owns. These are `DatabaseError` codes, as in Neo4j, so a driver raises its database error class for them (langchain-neo4j relies on this). Since v26.12.1; before, `SemanticError`. The names of `CREATE`/`DROP INDEX` and `CREATE`/`DROP CONSTRAINT` can also be given as a `$parameter` since v26.12.1
-| `Neo.ClientError.Transaction.TransactionTimedOut` | a query or transaction ran out of time, including the `tx_timeout` a driver sets (see <<bolt-access-mode-timeout,Access mode and transaction timeout>>)
+| `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration` | a query or transaction ran out of time, including the `tx_timeout` a driver sets (see <<bolt-access-mode-timeout,Access mode and transaction timeout>>). Since v26.12.1, the code Neo4j 5.26 uses; before, `TransactionTimedOut`
 | `Neo.ClientError.Transaction.Terminated` | the statement was stopped by `TERMINATE TRANSACTIONS`, `terminate query` or a terminate from Studio; drivers do not retry it (see <<bolt-terminate,Listing and terminating running statements>>). Since v26.10.2
 | `Neo.ClientError.Request.Invalid` | a malformed or out-of-sequence protocol message
 | `Neo.TransientError.Transaction.DeadlockDetected` | a concurrent-modification / lock-timeout conflict — drivers retry managed transactions on this code
