@@ -229,6 +229,39 @@ A pattern comprehension that starts from a node bound to `null`, such as
 `OPTIONAL MATCH (n:Missing) RETURN [(n)-->(m) | m]`, returns an empty list, as in Neo4j. _(Since v26.12.1, issue #11685:
 before, the `null` node was read as an unbound one and the comprehension scanned the graph.)_
 
+[[cypher-variable-checks]]
+===== Variable Names and Kinds Are Checked
+
+_(Since v26.12.1.)_ As in Neo4j, a statement that breaks one of these rules is refused before it runs, with a client
+error (HTTP `400`):
+
+* *A new variable needs a new name.* `UNWIND ... AS x`, `LOAD CSV ... AS x`, `CALL ... YIELD x` and a path variable
+(`MATCH x = ...`) cannot take a name already in scope (`VariableAlreadyBound`). The name is free again after a `WITH`
+that does not carry it over. The binding variable of a <<cypher-search,SEARCH>> clause is the exception: a bound one
+restricts the search.
+* *A variable must be defined where it is read* (`UndefinedVariable`), also in the list of an `UNWIND`, in an inline
+property map such as `(n {id: x})`, in the arguments of a procedure `CALL` and in the `WHERE` after its `YIELD`. After a
+`YIELD *` on a call with no declared output columns, names are known only when it runs, see <<cypher-call,CALL>>.
+* *A variable keeps its kind* (`VariableTypeConflict`). A node, a relationship, the list of a variable-length
+relationship or a path cannot be used as one of the others. This includes `EXISTS { }`, `COUNT { }`, `COLLECT { }`,
+pattern predicates and pattern comprehensions, which see the outer variables. A `CALL { }` subquery that does not
+import a name can use it for something else.
+* *A plain value is not a node or a relationship* (`VariableTypeConflict`): a literal, a map, a literal list, the
+variable of an `UNWIND` over literals, or the result of `collect()`. A `collect()` that may hold relationships can still
+be matched by a variable-length relationship, see <<cypher-bound-relationship-list,Matching a Bound Relationship List>>.
+
+A property value (it can hold a link to a record) and the variable of an `UNWIND` over any other list, such as
+`range(1, 10)` or a parameter, are known only while the query runs, so they are not refused in advance.
+
+[source,cypher]
+----
+UNWIND [1, 2] AS x UNWIND [3, 4] AS x RETURN x                    // VariableAlreadyBound
+MATCH (n:Person {name: nmae}) RETURN n                            // UndefinedVariable
+MATCH (n:Person) WHERE EXISTS { MATCH ()-[n]->() } RETURN n       // VariableTypeConflict: n is a node
+UNWIND [1, 2] AS x MATCH (x:Person) RETURN x                      // VariableTypeConflict: x is a number
+MATCH ()-[r:KNOWS]->() WITH collect(r) AS rs MATCH (a)-[rs*]->(b) RETURN a, b   // accepted
+----
+
 [[cypher-pattern-expression-boolean]]
 ===== A Pattern Expression Is a Boolean Test
 
