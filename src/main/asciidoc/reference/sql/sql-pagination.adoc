@@ -3,7 +3,7 @@
 
 ArcadeDB supports pagination natively. Pagination doesn't consume server side resources because no cursors are used. Only <<rid,Record ID's>> are used as pointers to the physical position in the bucket.
 
-There are 2 ways to achieve pagination:
+There are 3 ways to achieve pagination:
 [discrete]
 
 ===== Use the SKIP-LIMIT
@@ -21,7 +21,7 @@ Where:
 - *records-to-skip* is the number of records to skip before starting to collect them as the result set. It cannot be negative: since v26.12.1 a negative value raises a `CommandExecutionException` (`Cannot execute a query with a negative SKIP`), where earlier versions ran the query as `SKIP 0` and returned the first page again
 - *max-records* is the maximum number of records returned by the query
 
-Since v26.12.1, when the query reads an index in key order (an `ORDER BY` on the indexed property, with or without a range on it in the `WHERE`) and nothing between the index and the `SKIP` needs the record (no other `WHERE` condition, `DISTINCT`, `GROUP BY`, `expand()`, `UNWIND` or `LET`), the skipped rows are counted from the index entries without loading their records, and the projections are not computed for them. `SELECT id FROM P WHERE id >= 0 ORDER BY id SKIP 50000 LIMIT 10` therefore no longer loads 50,000 records to throw them away. The rows returned are the same, records of a type with a read trigger or read event listener are still loaded, and a user who may not read a skipped record still gets the same security error. The index entries are still walked one by one, so a `WHERE` on the last key read (`WHERE id > <last-id> ORDER BY id LIMIT <max-records>`) stays faster for deep pages.
+Since v26.12.1, when the query reads an index in key order (an `ORDER BY` on the indexed property, with or without a range on it in the `WHERE`) and nothing between the index and the `SKIP` needs the record (no other `WHERE` condition, `DISTINCT`, `GROUP BY`, `expand()`, `UNWIND` or `LET`), the skipped rows are counted from the index entries without loading their records, and the projections are not computed for them. `SELECT id FROM P WHERE id >= 0 ORDER BY id SKIP 50000 LIMIT 10` therefore no longer loads 50,000 records to throw them away. The rows returned are the same, records of a type with a read trigger or read event listener are still loaded, and a user who may not read a skipped record still gets the same security error. The index entries are still walked one by one, so a `WHERE` on the last key read (`WHERE id > <last-id> ORDER BY id LIMIT <max-records>`, see <<sql-keyset-pagination,keyset pagination>>) stays faster for deep pages.
 [discrete]
 
 ===== Use the RID-LIMIT
@@ -42,3 +42,64 @@ Where:
 - *max-records* is the maximum number of records returned by the query
 
 In this way, ArcadeDB will start to scan the bucket from the given position *lower-rid* + 1. After the first call, the *lower-rid* will be the rid of the last record returned by the previous call. To scan the cluster from the beginning, use `#-1:-1` as *lower-rid* .
+
+[discrete]
+[[sql-keyset-pagination]]
+===== Use a keyset (the last value of the sort key)
+
+To page in the order of an indexed property, keep the value of that property in the last row of a page and ask for the
+rows past it. The first page leaves the bound out:
+
+[source,sql]
+----
+SELECT FROM Chunk ORDER BY external_id LIMIT 500                          -- first page
+SELECT FROM Chunk WHERE external_id > :after ORDER BY external_id LIMIT 500  -- next pages, :after = last external_id read
+----
+
+With an index on `external_id`, each page is read from the index, starting at `:after`, and the read stops once the page
+is full, so the hundredth page costs about as much as the first. The sort key should be unique: with duplicates, rows that
+share the last value of a page are skipped or repeated. The same technique in OpenCypher is described under
+<<cypher-keyset-pagination,keyset pagination>>.
+
+*Keyset pages inside a partition.* A common shape adds an equality on another property, to walk one partition of the
+type page by page:
+
+[source,sql]
+----
+SELECT FROM Chunk WHERE graph_name = :g AND external_id > :after ORDER BY external_id LIMIT 500
+----
+
+The fastest answer is a composite index on `(graph_name, external_id)`: it returns the rows of the partition already in
+`external_id` order, starting at `:after`. With two separate indexes, one on `graph_name` and one on `external_id`, the
+planner weighs two plans _(since v26.12.1, issue #11700)_:
+
+* read every entry of the `graph_name` index that matches `:g`, load those records, sort them and keep the page;
+* walk the `external_id` index in order from `:after`, keep the records whose `graph_name` matches, and stop once the
+page is full.
+
+The walk needs no sort, but it also reads the entries of the other partitions. If the equality matches m of the N records
+of the type and the page holds n rows (`LIMIT` plus `SKIP`), the walk reads about n × N / m entries, assuming the matches
+are spread evenly along the sort key. The planner counts the entries the equality matches and takes the walk only when it
+reads less than half as many entries as the first plan. On a type of 100,000 records split into 10 partitions, a page of
+100 rows walks the index, while a page of 500 rows still reads the partition and sorts it. `EXPLAIN` shows the plan chosen;
+a walk starts with `FETCH FROM INDEX Chunk[external_id]`, followed by a `FILTER ITEMS WHERE` on `graph_name` and no
+`ORDER BY` step.
+
+The planner considers the walk only when:
+
+* the `LIMIT` (and the `SKIP`, if any) is a literal or a parameter;
+* the `ORDER BY` has a single item, a plain property (ascending or descending), and an index leads with that property
+(not a `BY ITEM`, `BY KEY` or `BY VALUE` index);
+* the `WHERE` has no `OR`, and the statement has no `GROUP BY`, `DISTINCT`, aggregate, `expand()` or `UNWIND`;
+* the other conditions are equalities on literals or parameters (or a single `IN` on a literal list or a parameter), and
+any condition the chosen index does not answer is on the sort key itself (a comparison, a `BETWEEN` or `IS NOT NULL`).
+
+The first page has no bound on the sort key, so the walk reads the whole index from its start. An index does not hold the
+records whose sort key is null, so in ascending order the walk is taken only when no returned record can miss the sort key:
+the property is declared `NOTNULL` and `MANDATORY`, the `WHERE` has a condition a null cannot meet (such as
+`external_id IS NOT NULL`), or the index was created with `NULL_STRATEGY INDEX`. In descending order the records without a
+value come last and are only looked for once the walk has run out, which a full page never reaches.
+
+A statement that takes this decision depends on the size of the type and on the values bound to it, so it is planned again
+on each execution instead of being taken from the execution plan cache. Planning counts at most about √(2 × n × N) index
+entries and loads no record.
