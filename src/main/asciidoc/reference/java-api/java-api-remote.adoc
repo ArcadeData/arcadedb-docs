@@ -15,6 +15,18 @@ When a server becomes unreachable, `RemoteServer` and `RemoteDatabase` refresh t
 
 `RemoteDatabase.begin()` fails over the same way when the server it is connected to cannot be reached: since no transaction exists yet, the begin is sent to another server of the cluster, trying every known server before it tries one again, within the same `arcadedb.ha.errorRetries` budget. It is retried only when the request provably never reached a server. The rest of the transaction (commands, commit and rollback) then goes to the server that began it. With the `FIXED` connection strategy the begin keeps to its server, as every other request does. Before, a `begin()` kept failing with "the server could not be reached" until some other request moved the client to a live server. _(Since v26.12.1.)_
 
+[[remote-transaction-server]]
+A `RemoteDatabase` transaction stays on one server with every connection strategy (`setConnectionStrategy()`): its
+commands, queries, commit and rollback all go to the server that received its `begin()`, because the session of the
+transaction exists on that node only. With `ROUND_ROBIN` (the default) and `FIXED` that is the server the client is
+connected to, and when it is a follower it runs the writes itself and commits them through the cluster. With `STICKY`
+it is the leader, at the leader's own address. A request of an open transaction is never moved to another server, and
+the routes outside a transaction are unchanged: with `ROUND_ROBIN`, for example, a command still goes to the leader and
+a query to the server the client is connected to. Behind a load balancer the client cannot tell which node answered
+`begin()`, so use `STICKY` there, which needs the client to reach the leader's own address. Before, with `ROUND_ROBIN`,
+a client connected to a follower sent the commands of a transaction to the leader, which answered
+`Remote transaction '...' not found or expired`. _(Since v26.12.1, issue #13330.)_
+
 _(Since v26.10.2.)_ `acceptDivergedDatabase(databaseName)` and `acceptStaleSnapshot()` are the operator overrides for a
 node of a replicated cluster that has no peer left to resync from. Both are root only and accept the node's local copy
 as the truth without a resync, so the entries that were skipped are not replayed. `acceptDivergedDatabase` lifts the
