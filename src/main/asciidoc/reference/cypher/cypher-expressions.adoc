@@ -146,6 +146,17 @@ RETURN {
 } AS info
 ----
 
+Two maps can be compared with `<`, `<=`, `>` and `>=`, as in Neo4j. The map with fewer entries is the smaller. For maps of the
+same size, the sorted keys are compared one by one, and when the keys are the same, the values are compared in key order. An
+unknown or incomparable value gives `null`: `{a: 1} < {a: 2}` is `true`, `{a: 1, b: 2} > {a: 1}` is `true`, and
+`{a: 'x'} < {a: 1}` or `{a: null} >= {a: null}` is `null`.
+
+[NOTE]
+====
+Since v26.12.1. Before, these comparisons between two maps always returned `null` (issue #14019). Points keep their own rules,
+described under `point()`.
+====
+
 ===== List Comprehensions
 
 Transform and filter lists using comprehension syntax.
@@ -342,6 +353,29 @@ MATCH (p:Person)-[:LIVES_IN]->(c:City)
 RETURN c.name, collect(p.name) AS residents
 ----
 
+[[cypher-percentilecont]]
+====== percentileCont()
+
+Returns the percentile of numeric values, given as a number from `0.0` to `1.0`, interpolating linearly between the two
+nearest values. `null` values are skipped.
+
+[source,cypher]
+----
+MATCH (p:Person)
+RETURN percentileCont(p.age, 0.5) AS medianAge
+----
+
+It interpolates only when the percentile falls between two values. When it lands on one of them (`percentileCont(x, 0.5)`
+of `1`, `2`, `3`, or a percentile of `0.0` or `1.0`), it answers that value with its own type, as `percentileDisc()` does, so
+an `INTEGER` input gives an `INTEGER` and not a `FLOAT`. An interpolated result is always a `FLOAT`, even when it is a whole
+number (`percentileCont(x, 0.5)` of `2`, `4` is `3.0`). _(Since v26.12.1, issue #13794; before, the answer was always a
+`FLOAT`.)_ Numbers are ranked by value as described under <<cypher-order-by,ORDER BY>>.
+
+When the percentile falls between an infinite value and a finite one, or between two equal infinities, the result is that
+infinity, as in Neo4j: `percentileCont()` of `-Infinity` and `5.0` at `0.5` is `-Infinity`. Between `-Infinity` and
+`Infinity` the result is `NaN`. _(Since v26.12.1, issue #14069; before, two equal infinities, or `-Infinity` next to a
+finite value, answered `NaN`.)_
+
 ---
 
 [[cypher-string-functions]]
@@ -375,12 +409,22 @@ RETURN toLower('HELLO')  // Returns 'hello'
 [[cypher-trim]]
 ====== trim()
 
-Removes leading and trailing whitespace.
+Removes leading and trailing whitespace, or the characters you name.
+
+*Syntax:* `trim(string)`, `trim([BOTH | LEADING | TRAILING] [characters] FROM string)`, `btrim(string [, characters])`, `ltrim(string [, characters])` or `rtrim(string [, characters])`
 
 [source,cypher]
 ----
-RETURN trim('  hello  ')  // Returns 'hello'
+RETURN trim('  hello  ')             // Returns 'hello'
+RETURN trim(BOTH 'x' FROM 'xxhixx')  // Returns 'hi'
+RETURN trim(LEADING FROM '  hello')  // Returns 'hello'
+RETURN ltrim('xxhixx', 'x')          // Returns 'hixx'
+RETURN btrim('  hello  ', '')        // Returns '  hello  '
 ----
+
+Without `characters`, whitespace is removed. With them, each side is stripped of any character found in `characters`.
+
+_(Since v26.12.1, issue #13949)_ An empty `characters` removes nothing in `btrim()`, `ltrim()` and `rtrim()`, and is a client error in the `FROM` form (`trim(BOTH '' FROM string)`), as in Neo4j. Before, both removed whitespace. Unlike Neo4j, the `FROM` form also accepts more than one character.
 
 [[cypher-substring]]
 ====== substring()
@@ -394,6 +438,8 @@ Extracts a substring.
 RETURN substring('hello world', 0, 5)  // Returns 'hello'
 RETURN substring('hello world', 6)      // Returns 'world'
 ----
+
+A negative `start` or `length` is a client error, except on an empty string: every part of `''` is `''`, as in Neo4j _(since v26.12.1, issue #14089)_.
 
 [[cypher-replace]]
 ====== replace()
@@ -433,6 +479,8 @@ Returns the leftmost characters.
 RETURN left('hello', 3)  // Returns 'hel'
 ----
 
+A negative `length` is a client error, except on an empty string, which returns `''` _(since v26.12.1, issue #14089)_.
+
 ====== right()
 
 Returns the rightmost characters.
@@ -443,6 +491,8 @@ Returns the rightmost characters.
 ----
 RETURN right('hello', 3)  // Returns 'llo'
 ----
+
+A negative `length` is a client error, on an empty string too.
 
 ====== reverse()
 
@@ -615,6 +665,8 @@ Creates a list of integers.
 RETURN range(1, 5)     // Returns [1, 2, 3, 4, 5]
 RETURN range(0, 10, 2) // Returns [0, 2, 4, 6, 8, 10]
 ----
+
+NOTE: _(Since v26.12.1)_ The arguments must be whole numbers. A whole float that arrives at run time, such as a parameter (`range(1, $n)` with `n = 3.0`, as sent by a JavaScript driver), is read as the integer it is and returns `[1, 2, 3]`. A float written in the query (`range(1, 3.0)`) is refused before the query runs, and so is a fraction passed as a parameter (`n = 3.5`), which is not truncated (issue #13830).
 
 [[cypher-reverse]]
 ====== reverse() (list)
@@ -889,10 +941,18 @@ MATCH (p:Person)
 RETURN normalize(p.name) AS normalizedName
 
 // Geometric functions
-RETURN distance(point(0, 0), point(3, 4)) AS dist  // Returns ~555811.94 (meters)
+RETURN distance(point(0, 0), point(3, 4)) AS dist  // Returns ~556434.84 (meters)
 ----
 
 `point(0, 0)` creates a WGS-84 point, so `distance()` returns a geodesic distance in meters, not the cartesian distance of 5.0.
+Between two points, `distance()` is Neo4j's old name of `point.distance()` (described below) and returns the same value, so
+`distance(point({x: 0, y: 0}), point({x: 3, y: 4}))` is `5.0`. _(Since v26.12.1, issue #12604; before, it read every point as
+longitude/latitude on a sphere of radius 6,371 km and ignored the third coordinate)_
+
+ArcadeDB also accepts a unit as a third argument, `'m'` (default), `'km'`, `'mi'` or `'nmi'`, which converts the meters of two
+WGS-84 points: `distance(p1, p2, 'km')`. Do not pass a unit with two Cartesian points, because their `x`/`y` are then read as
+longitude/latitude. WKT strings are accepted too (`distance('POINT (0 0)', 'POINT (1 0)')`) and are measured as the SQL
+<<geo-distance,`geo.distance()`>> does, on a sphere of radius 6,371 km.
 
 The Cypher `point()` function returns a map with the coordinates, the `crs` name and the `srid`, as Neo4j does:
 
@@ -912,13 +972,24 @@ returned in the spelling above. A pair that disagrees, or 2D/3D coordinates that
 `longitude`/`latitude` (and `height`): `point({x: 1, y: 2, srid: 4326}).longitude` is `1.0`. A map that has both `x`/`y`
 and `longitude`/`latitude` is built from `x`/`y`, as in Neo4j, and `z` wins over `height`. A coordinate must be finite:
 `Infinity` or `NaN` raises "Cannot create a point with non-finite coordinate values". A map with only one coordinate of
-its pair, such as `point({x: 1})` or `point({latitude: 1})`, raises "A map with keys [x] is not describing a valid point",
-while a coordinate given as `null` (`point({x: null, y: 2})`) still returns `null`. Unlike Neo4j, an unknown `crs` name
-or `srid` is kept as given.
+its pair, such as `point({x: 1})` or `point({latitude: 1})`, raises "A map with keys [x] is not describing a valid point".
+Unlike Neo4j, an unknown `crs` name or `srid` is kept as given.
+
+A `null` value under any key of the map makes the whole call return `null`, as in Neo4j, before any other check of the map.
+This holds for a coordinate (`point({x: null, y: 2})`), for `z`, `height`, `crs` and `srid` (`point({x: 1, y: 2, z: null})`)
+and for a key that is no field of a point (`point({x: 1, y: 2, foo: null})`). When a component is optional in your data,
+leave it out of the map instead of passing `null`:
+
+[source,cypher]
+----
+MATCH (n:Place)
+RETURN CASE WHEN n.z IS NULL THEN point({x: n.x, y: n.y}) ELSE point({x: n.x, y: n.y, z: n.z}) END AS position
+----
 
 The keys of the map are read in any letter case, as in Neo4j: `point({X: 1, Y: 2, Z: 3})` builds the same point as
 `point({x: 1, y: 2, z: 3})`, and the same goes for `longitude`, `latitude`, `height`, `crs` and `srid`. Two spellings of one
-field, such as `point({x: 1, y: 2, X: 3})`, are refused as a duplicate. A key that is no field of a point is ignored.
+field, such as `point({x: 1, y: 2, X: 3})`, are refused as a duplicate. A key that is no field of a point is ignored when it
+has a value.
 
 [NOTE]
 ====
@@ -926,6 +997,8 @@ Since v26.12.1. Before, `point({x: 1, y: 2, srid: 4326})` had a `null` `longitud
 spellings built the WGS-84 point from `longitude`/`latitude`, non-finite coordinates were accepted and an incomplete map
 returned `null` (issue #12276). Before, the keys were read in lower case only: `point({X: 1, Y: 2})` was refused, and a
 `Z`, `Height`, `CRS` or `SRID` was dropped, so a 3D or WGS-84 point was built as a 2D cartesian one (issue #15229).
+Before, a `null` `z`, `height` or `crs`, or a `null` under an unknown key, was ignored and a point was still built, and
+`srid: null` raised an error (issue #14064).
 ====
 
 `ORDER BY`, `min()` and `max()` order points as Neo4j does: by coordinate reference system (srid 4326, 4979, 7203, 9157),
@@ -950,8 +1023,7 @@ geographic point with a Cartesian one. Two WGS-84 points on opposite sides of th
 ====
 Since v26.12.1. Before, both functions ignored the `height` of WGS-84-3D points and `point.withinBBox()` ignored `z` too, a
 mix of 2D and 3D points gave a result instead of `null`, and `point.distance()` used an Earth radius of 6,371,000 m, so every
-geographic distance is now about 0.11% longer. The SQL `geo.*` functions and the bare `distance()` shown above keep the
-6,371 km radius (issue #12273).
+geographic distance is now about 0.11% longer. The SQL `geo.*` functions keep the 6,371 km radius (issue #12273).
 ====
 
 [NOTE]

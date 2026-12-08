@@ -342,6 +342,42 @@ In a quantified path pattern whose inner relationship has no variable (`+((x)-[:
 *Action:* regenerate or normalize stored text that was made with `toString()` of a time or a datetime.
 
 [discrete]
+====== 26.12.1 - openCypher `point()` of a map with a `null` value returns `null`
+
+openCypher `point()` ignored a `null` `z`, `height` or `crs`, or a `null` under an unknown key, and still built a point, while `srid: null` raised an error (issue #14064). A `null` under any key of the map now returns `null`, as in Neo4j.
+
+*Impact:* a query that builds a point from an optional property, such as `point({x: n.x, y: n.y, z: n.z})`, returns `null` for a record without that property, where it returned a 2D point.
+
+*Action:* leave the missing component out of the map, for example with `CASE WHEN n.z IS NULL THEN point({x: n.x, y: n.y}) ELSE point({x: n.x, y: n.y, z: n.z}) END`. See <<cypher-sql-bridge,openCypher `point()`>>.
+
+[discrete]
+====== 26.12.1 - openCypher `vector.similarity.cosine()` returns `(1 + cosine) / 2`, as Neo4j does
+
+`vector.similarity.cosine(a, b)` returned the raw cosine, in [-1, 1], while Neo4j and the score of a `COSINE` vector index use `(1 + cosine) / 2`, in [0, 1]. It now returns the latter (issue #14116).
+
+*Impact:* the ranking is unchanged, the values are not: orthogonal vectors score 0.5 instead of 0, opposite vectors 0 instead of -1, and a zero or empty vector 0.5 instead of 0. A threshold written against the old values lets more rows through. SQL `vector.cosineSimilarity()` is unchanged.
+
+*Action:* convert a threshold with `(1 + old) / 2` (`> 0.6` becomes `> 0.8`) and recompute stored scores. A threshold ported from Neo4j needs no change. See <<vector-cosinesimilarity-ext,vector.cosinesimilarity()>>.
+
+[discrete]
+====== 26.12.1 - openCypher trim functions with an empty trim string no longer remove whitespace
+
+`ltrim(s, '')`, `rtrim(s, '')`, `btrim(s, '')` and `trim(BOTH '' FROM s)` removed whitespace, as the forms without a trim string do. As in Neo4j, the first three now return `s` unchanged, and the `FROM` form with an empty trim string is a client error (issue #13949).
+
+*Impact:* a query that passes an empty string, from a parameter or a property, now keeps the whitespace, or in the `FROM` form fails with an argument error naming `trimCharacterString` (HTTP `400`).
+
+*Action:* to remove whitespace, leave the trim string out: `trim(s)`, `ltrim(s)`, `trim(LEADING FROM s)`. See <<cypher-trim,trim()>>.
+
+[discrete]
+====== 26.12.1 - openCypher `distance()` of two points answers what `point.distance()` answers
+
+`distance(p1, p2)` is Neo4j's old name of `point.distance()`, but it ran the SQL `geo.distance()`, which reads every point as longitude/latitude on a sphere of radius 6,371 km and drops the third coordinate (issue #12604). For two points it now returns what `point.distance()` returns: the Euclidean distance of two Cartesian points, or the meters between two WGS-84 points on Neo4j's Earth radius (6,378,140 m), including the `height` of WGS-84-3D points. A geographic point mixed with a Cartesian one, or a 2D point with a 3D one, gives `null`. The SQL functions and `distance()` of WKT strings are unchanged.
+
+*Impact:* geographic distances from `distance()` are about 0.11% longer, so a filter such as `WHERE distance(a, b) <= 1000` can change for points near the limit. Points built with `x`/`y` and no geographic `srid` or `crs`, such as `point({x: 2.35, y: 48.86})`, are Cartesian, so their distance is no longer in meters.
+
+*Action:* for longitude/latitude data, build the points with `point({longitude: ..., latitude: ...})`. See <<cypher-sql-bridge,SQL Function Bridge>>.
+
+[discrete]
 ====== 26.12.1 - openCypher `sum()` of integers past the 64-bit range is a `long overflow`, not a `DECIMAL`
 
 openCypher `sum()` was the SQL `sum()`, which widens an integer total that does not fit a `LONG` to a `DECIMAL`, a type Cypher does not have (one operation later it was an inexact `FLOAT`), while `+`, `-`, `*`, `reduce()` and `abs()` raise `long overflow`. With a `FLOAT` among the values, the type of the answer also depended on the order of the rows (issue #12993). `sum()` now raises `long overflow` when an all-integer total is out of the `LONG` range, as `+` does. A total that overflows on the way and comes back into range (`[9223372036854775807, 1, -1]`) is the exact `INTEGER`, and with a `FLOAT` among the values the answer is a `FLOAT` whatever the order of the rows. SQL `sum()` and `sql.sum()` called from Cypher are unchanged and still widen to a `DECIMAL`.
