@@ -132,6 +132,7 @@ The native OpenCypher implementation includes a cost-based query optimizer that:
   called or which operator they use. Two candidates of the same cost are decided by the order the query writes them in
   _(since v26.11.1)_
 * Uses range index scans for inequality predicates (`>`, `<`, `>=`, `<=`)
+* Seeks the index for an `IN` over a list the statement computes from literals and parameters, such as `WHERE p.id IN range(100, 2000)`, `[1, 2] + [3]` or `[x IN range(1, 3) | x * 10]`, like it does for a list literal _(since v26.12.1)_. A computed list with more items than the label has vertices is answered by reading the label, so a long `range()` never costs more than a scan. A list that changes from row to row, or built with `rand()` or `date()`, keeps the filter
 * Starts a pattern that has a node with no label from the index of a labelled node _(since v26.12.1)_. In
   `MATCH (p:Person)-[:KNOWS]->(q) WHERE p.id < 500` the unlabelled `q` is reached through the relationship and `p` is
   read by an index seek, an `IN` seek or a range scan, instead of walking every `Person`. Written from the other end,
@@ -184,6 +185,13 @@ The native OpenCypher implementation includes a cost-based query optimizer that:
   `RETURN` is a `RETURN DISTINCT` without aggregations or aggregates only with `count`, `sum` or `avg` over `DISTINCT`
   arguments and with `min` or `max`. A path variable, `SKIP`, `LIMIT`, `WITH` or a function such as `rand()` keeps the
   full walk. The plan shows it as `ExpandToDistinctEnds`
+* Looks up the far end of a single hop by a `UNIQUE` index when the `WHERE` clause keys it with an `IN` list (or an
+  `OR` of equalities), e.g. `MATCH (a:Entity {id: $k})-[:RELATES_TO]->(b:Entity) WHERE b.id IN $list`, instead of
+  walking every relationship of `a`. The choice is made per row: `a` is walked while it has at most 16 relationships
+  per key in the list, otherwise each key is looked up. The plan shows it as `SeekOrWalkExpand`. It applies only when
+  the result cannot show the row order, that is with an `ORDER BY` or when `RETURN` holds only aggregates such as
+  `count(*)`, `sum()` or `max()`: a plain `RETURN`, a `LIMIT` without `ORDER BY` or a `collect()` keeps the walk, so
+  its rows come back in the same order as before _(since v26.12.1, issue #11715)_
 * Optimizes join order based on cardinality estimation
 * Detects bounded patterns for efficient relationship traversal
 * Joins the parts of a pattern no relationship connects - `MATCH (a:Person), (c:City)`, or two `MATCH` clauses - on

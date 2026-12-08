@@ -294,6 +294,14 @@ ArcadeDB> CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {dimensions: 100, 
 
 NOTE: By default, `CREATE INDEX ... LSM_VECTOR` builds the HNSW graph immediately, so the index is ready to query as soon as the command completes. This is the recommended behavior for most use cases. If you prefer to defer graph construction to the first search (lazy mode), set `buildGraphNow: false` in the metadata.
 
+* Create an LSMVectorIndex that takes its dimensions from the first vector written, instead of declaring them:
+
+----
+ArcadeDB> CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {sizeOnFirstVector: true}
+----
+
+NOTE: `dimensions` must be a positive integer. A negative value is always refused, and `0` (or no `dimensions` at all) is refused unless `sizeOnFirstVector` is `true`. A value above the `vectorIndex.maxDimensions` setting (16384 by default) is refused too, and so is a first vector longer than that on a `sizeOnFirstVector` index. SQL and openCypher (`CREATE VECTOR INDEX ... OPTIONS`) apply the same rule.
+
 * Create an LSMVectorIndex with deferred graph building (useful when bulk-loading data after index creation):
 
 ----
@@ -492,6 +500,8 @@ CREATE INDEX ON Doc (tokens, weights) LSM_SPARSE_VECTOR
 
 The two parallel array properties carry the non-zero dimension ids and matching weights for each record. `dimensions` declares the vocabulary cap and rejects out-of-range ids at write time (set to `0` to disable the cap). `modifier: 'IDF'` enables Robertson-Sparck-Jones IDF weighting at query time; omit it (or set to `'NONE'`) for plain dot-product scoring.
 
+With `modifier: 'IDF'`, each query dimension is weighted by `ln((N - df + 0.5) / (df + 0.5) + 1)`, where `N` is the number of records of the type and `df` the number of records holding that dimension, both counted over every bucket of the type. Two records with the same vector therefore get the same score whichever bucket holds them. Up to v26.11.1 `df` was counted in the searched bucket only, so the same dimension could weigh very differently from one bucket to another.
+
 NOTE: _(Since v26.12.1.)_ With `modifier: 'IDF'` on a type that has sub types, the weight of a dimension counts the records holding it and the total number of records over the same population: the buckets of the type and of its sub types. Before, the total left out the records of the sub types, so a dimension the sub types held more often than the type had records got a negative weight and `vector.sparseNeighbors` was refused with `query weights must be non-negative`, and in the other cases the scores were silently wrong. As the weights are made of what every bucket of the index holds, an IDF search of a sub type needs the read permission on its super type as well. A search without the modifier is unchanged.
 
 `weightQuantization` controls how posting weights are stored on disk, bringing the sparse index to parity with the dense `LSM_VECTOR` index's quantization knob:
@@ -677,7 +687,10 @@ For more information, see:
 
 Removes an index from a property defined in the schema.
 
-If the index does not exist, this call just returns with no errors.
+If the index does not exist, the statement is refused with `Index not found`, unless `IF EXISTS` is given: then it returns its
+result row and changes nothing _(since v26.12.1)_. Before v26.12.1, `IF EXISTS` on a missing index still saved the schema and,
+on an HA cluster, replicated a schema change to every server, so running such drops at each application start was slow on a
+cluster.
 
 *Syntax*
 

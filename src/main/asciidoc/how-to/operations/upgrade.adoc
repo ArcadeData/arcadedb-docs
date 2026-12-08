@@ -107,6 +107,15 @@ A Gremlin Server session, which the remote `g.tx()` of the TinkerPop drivers ope
 *Action:* send sessionless traversals, each of which is a transaction of its own, or run the Gremlin statements of one transaction with `database.command("gremlin", ...)` between `begin()` and `commit()` of a `RemoteDatabase`. See <<gremlin-sessions,Transactions via Remote Driver>>.
 
 [discrete]
+====== 26.12.1 - `IMPORT DATABASE` and `LOAD CSV` read local files for `root` only unless directories are listed
+
+`IMPORT DATABASE` and openCypher `LOAD CSV` apply one rule to a path on the disk of the server (`file://` or a plain path), taken from `arcadedb.server.security.importAllowedLocalPaths`. When directories are listed, a path outside them is refused to every user, `root` included (`LOAD CSV` did not read the list before). When the list is empty, which is the default, local paths are available to `root` and to an embedded application with no user, and every other user of a server is refused. Before, they were available to every user holding the `updateSecurity` permission of the database. `http(s)://` sources and the `classpath://` resources of `IMPORT DATABASE` are unchanged.
+
+*Impact:* a user other than `root` that reads a local file with `IMPORT DATABASE` or `LOAD CSV` gets an error that names `arcadedb.server.security.importAllowedLocalPaths`.
+
+*Action:* none for `root` and for embedded applications. For another user, list the directories it may read in `arcadedb.server.security.importAllowedLocalPaths` (a list that holds `/` restores every path). See <<setting-server,server settings>>, <<sql-import-database,IMPORT DATABASE>> and <<cypher-load-csv,LOAD CSV>>.
+
+[discrete]
 ====== 26.12.1 - `CHECK DATABASE ... COMPRESS` follows the `TYPE` and `BUCKET` scope
 
 `CHECK DATABASE TYPE <type> COMPRESS` and `CHECK DATABASE BUCKET <bucket> COMPRESS` compressed every bucket of the database, whatever the scope. They now compress only the buckets in scope.
@@ -143,6 +152,15 @@ Creating a user, by any route (Studio, `POST /api/v1/server/users`, the `create 
 *Action:* trim the names a provisioning script passes, and on a cluster name the users that send requests through a replica with printable ASCII characters. See <<users,Security - Users>>.
 
 [discrete]
+====== 26.12.1 - openCypher `sum()`, `stdev()` and `stdevp()` refuse a LIST or MAP value
+
+openCypher `sum()`, `stdev()` / `stdev_samp()` and `stdevp()` / `stdev_pop()` added the elements of a LIST, or the values of a MAP, as if they were rows, so `UNWIND [1, [1, 2], 2] AS v RETURN sum(v)` answered 6 (issue #13516). They now raise a type error such as `Type mismatch: sum() expects an INTEGER, a FLOAT or a DURATION argument but got LIST<INTEGER>`, as `avg()` and Neo4j do. Numbers, nulls and durations aggregate as before. SQL `sum()` and the explicit `sql.sum()` still add the elements of a multi-valued field.
+
+*Impact:* a Cypher query that aggregated a property holding a list on some records now fails instead of adding the list elements.
+
+*Action:* aggregate the elements explicitly, for example `UNWIND h.v AS x RETURN sum(x)`, or use `sql.sum()` to keep the SQL rule.
+
+[discrete]
 ====== 26.12.1 - `ts.movingAvg()` refuses a window that is not a whole number of at least 1
 
 `ts.movingAvg(value, window)` read a window of `0` or less, or an options map without `window` (`{}`), as a window of 1, so the "moving average" was the raw, unaveraged series, and truncated a fractional window such as `2.5` to 2 (issue #12755). It now refuses each of them, and `null`, with an error such as `ts.movingAvg() requires a <window_size> of at least 1, but received 0`. A whole window of 1 or more is unchanged, as a number, a numeric string (`'2'`) or `{window: n}`, and a window larger than the data still averages whatever rows there are.
@@ -152,6 +170,20 @@ Creating a user, by any route (Studio, `POST /api/v1/server/users`, the `create 
 *Action:* pass a whole number of rows, at least 1, as the window. The window is read once, from the first row of the aggregation.
 
 [discrete]
+====== 26.12.1 - `convert.toJson`, `util.md5`/`sha*`, `util.compress`/`decompress` and `coll.flatten` answer what APOC answers
+
+These functions answered differently from APOC 5.26 and now answer the same (issue #12108; see <<ext-fns-utility,Utility Functions>>):
+
+* `apoc.convert.toJson('x')` returns `"x"` (quoted JSON) instead of `x`; nodes, relationships and paths use APOC's `{id, type, labels, properties}` layout instead of ArcadeDB's record layout.
+* `apoc.util.md5`, `sha1`, `sha256` and `sha512` of a list hash the concatenation of the elements' string forms, so `md5(['a'])` is the MD5 of `a`, not of `[a]`.
+* `apoc.util.compress()` returns a byte array instead of a Base64 string and takes a config map. `decompress()` still accepts the old Base64 strings.
+* `apoc.coll.flatten(list, true)` flattens every level and `false` flattens one level. It was the other way round. `flatten(null)` returns `[]`.
+
+*Impact:* hashes, JSON text and compressed values computed before the upgrade differ from the ones computed after it.
+
+*Action:* recompute stored hashes if you compare them with new ones, and swap `true` and `false` in `coll.flatten` calls that relied on the old meaning.
+
+[discrete]
 ====== 26.12.1 - openCypher `toString()` refuses a `BINARY` value and `convert.toJson()` writes it as an array
 
 `toString()`, `toStringOrNull()` and `apoc.convert.toJson()` of a `BINARY` value (a byte array, such as a `BINARY` property or a bytes parameter) answered Java's identity text of the array, for example `[B@e044818`, which changes from row to row and from run to run (issue #12780). `toString()` now refuses it with `TypeError: InvalidArgumentValue - toString() cannot convert byte[]`, as it does for a list, `toStringOrNull()` answers `null`, and `toStringList()` answers `null` for such an element. `apoc.convert.toJson()` answers the JSON array of the signed bytes (`[1,-1]`), the text it already gave a byte array inside a map. Indexing into a `BINARY` value is still refused, and its message now says `byte[]` instead of `LIST<ANY>`.
@@ -159,6 +191,18 @@ Creating a user, by any route (Studio, `POST /api/v1/server/users`, the `create 
 *Impact:* a query that called `toString()` on a `BINARY` value now fails instead of returning the meaningless text, and a value stored from it keeps the old text.
 
 *Action:* none for a query that did not rely on the identity text. To get text from a `BINARY` value, use `apoc.convert.toJson()` or encode it with the SQL function `encode(value, 'base64')`.
+
+[discrete]
+====== 26.12.1 - The `+apoc.date.*+` functions answer what APOC answers
+
+In openCypher, `apoc.date.add`, `apoc.date.convert`, `apoc.date.field`, `apoc.date.fields`, `apoc.date.format`, `apoc.date.parse` and `apoc.date.toISO8601` used to be the same functions as `+date.*+`. They now follow APOC 5.26 (issue #12106; see <<ext-fns-date-math,Date & Math Functions>>), and the plain `+date.*+` names are unchanged.
+
+* The default pattern is `yyyy-MM-dd HH:mm:ss`, times are read and written in UTC unless a time zone is given, and `apoc.date.toISO8601` always prints milliseconds.
+* `apoc.date.fields` answers the keys `years`, `months`, `days`, `hours`, `minutes`, `seconds`, `weekdays` and `zoneid`.
+* `apoc.date.add(time, unit, addValue, addUnit)` takes four arguments; the three-argument form is now an error.
+* An unknown unit, time zone or pattern is a client error.
+
+*Action:* call `+date.*+` for the previous behavior, or adapt the pattern, the zone and the argument list of the `+apoc.date.*+` call.
 
 [discrete]
 ====== 26.12.1 - The `text.*` functions answer what APOC answers
@@ -716,6 +760,51 @@ A database opened with `ComponentFile.MODE.READ_ONLY` already refused every reco
 *Impact:* code that changed the schema of a `READ_ONLY` handle, including changes that only lived in memory and were never saved (a custom value, a property attribute), now gets a `DatabaseIsReadOnlyException`. `createTypeIndex()` raises it as it is, not wrapped in an `IndexException`. `createDocumentType()` and `createProperty()` raise it instead of a `TransactionException`.
 
 *Action:* open the database in the default read-write mode to change its schema. See <<java-tutorial,the Java tutorial>>.
+
+[discrete]
+====== 26.12.1 - The Java remote client does not resend a write after a proxy's `503` page
+
+When an ingress, a load balancer or a sidecar in front of the server answers an error with a page that is not JSON (a `502`, `503` or `504` page), the Java `RemoteDatabase` client now maps it on its HTTP status, and the exception names the status and quotes a short excerpt of the page (issue #11387). Before, it raised the JSON parser's `JSONException`, the status was lost, a `503` was never retried, and the log said it was retrying. A `503` page from such a hop is a `RemoteIntermediaryRefusalException`, a `NeedRetryException`.
+
+*Impact:* the hop may have answered `503` after it forwarded the request, so the page does not prove that the server did not run it. A read, a `begin` and a replay-protected command are retried. A command that may write and cannot be replayed safely, a streamed write, a time-series write and a `commit` are not sent again: the exception reaches the caller, and a `commit` fails with a `TransactionException` saying it may have been applied, without a rollback.
+
+*Action:* when a write or a `commit` fails this way, read back the data before retrying it. See <<remote-exception-types,exception types>>.
+
+[discrete]
+====== 26.12.1 - Java remote client: a failed commit keeps the RIDs of the records it created
+
+A failed `commit()` on `RemoteDatabase` or `RemoteGrpcDatabase` reset the RIDs of every record created in the transaction, whatever the failure (issue #11541). After a commit that had in fact landed, saving the same objects again inserted them a second time. The RIDs are now reset only when the failure proves nothing was applied: a retryable refusal from the server, a duplicated key, a connection that was never established, or the gRPC server answering that it did not commit.
+
+*Impact:* after a replication timeout, a proxy's `503` page, a connection lost after the request was sent or a `409` "committed remotely", the records keep their RIDs. So do a few failures that did roll back but are not in the list above (a validation error at commit, a session the server no longer holds, an untyped `500`): saving those objects again now fails with `RecordNotFoundException` instead of inserting a duplicate.
+
+*Action:* after a failed commit, check whether the write landed before saving the same objects again. See <<remote-exception-types,exception types>>.
+
+[discrete]
+====== 26.12.1 - Cypher `PROFILE` of a write with no `RETURN` returns no rows
+
+`PROFILE` of a write that has no `RETURN` (`PROFILE CREATE (n:Person)`) returned the rows of its last write clause, while the same query without `PROFILE` returned none (issue #11386). It now returns no rows over every protocol. The query still runs in full and writes its changes, and the profile is unchanged.
+
+*Impact:* a client that read those rows gets none.
+
+*Action:* add a `RETURN` to the query to get rows back.
+
+[discrete]
+====== 26.12.1 - Bolt announces the column names of a result with no rows
+
+A Bolt `RUN` whose result has no rows announced `fields = []`. It now announces the names of its `RETURN` items (issue #11386), as a result with rows does. A zero-row `RETURN *` announces the variables in scope at the `RETURN`, in the order the rows of the same query carry them, and a standalone `CALL ... YIELD` announces its yielded fields, all the procedure's outputs for `YIELD *` or no `YIELD` (issue #11543). A `RETURN *` reached through a `CALL { ... RETURN * }` subquery announces the subquery's columns too (#11571). A `CALL ... YIELD *` (or no `YIELD`) of a name the procedure registry does not know, such as a user function, still announces no names: its columns depend on the value it returns.
+
+*Impact:* `result.keys()` of an empty result now lists the columns.
+
+*Action:* none, unless a client relied on an empty key list to detect an empty result; check the records instead.
+
+[discrete]
+====== 26.12.1 - A record that was not saved yet is equal to itself only
+
+In the Java API, a new `MutableDocument`, `MutableVertex` or `MutableEdge` that has no RID yet (not saved, or whose creation was rolled back) is now equal only to itself (issue #14363). Before, `equals()` compared the missing RIDs, so any two new records were equal to each other, a document and a vertex included, while their hash codes differed. `RID.equals()` of a new record answers `false` instead of throwing a `NullPointerException`. Once a record is saved, it is still equal to the same record loaded again, and embedded documents and detached copies still compare by content.
+
+*Impact:* `List.indexOf()`, `contains()` and `remove()` over new records now find the record asked for instead of the first one. Code that relied on two new records being equal now sees them as different. The hash code of a record still changes when `save()` gives it a RID, so a new record put in a `HashSet` or used as a map key before it is saved is not found after the save.
+
+*Action:* compare records by `getIdentity()` once they are saved, or by their properties (`toMap()`) when they are new, and do not keep a new record in a hash-based collection across `save()`. See <<newdocument-typename,newDocument( typeName )>>.
 
 [discrete]
 ====== 26.11.1 - MCP writes need `allowSchemaChange` to create a type
@@ -1305,7 +1394,7 @@ On an edge, SQL reads the endpoints as `@out` and `@in`. The plain names `out` a
 [discrete]
 ====== 26.11.1 - Number arguments of SQL and Cypher-style functions are no longer truncated or wrapped
 
-`if`, `randomInt` and `vector.sparseCreate` read a numeric argument through a cast to int, which dropped the fraction and wrapped a value past the int range. `if(0.5, a, b)` and a condition of `3000000000` now return `a`, and `-3000000000` returns `b`. `randomInt` and `vector.sparseCreate` refuse a fractional or out-of-range bound, dimension or index with an error naming the function (issues #10699, #10851). The Cypher-style functions (text, collection, aggregation, path, temporal and others) refuse a fractional or out-of-range INTEGER argument with a `CommandSemanticException` naming the function and the argument, and keep a value past the int range as a long where the function can still answer (`left('abc', 3000000000)` returns `'abc'`). The same check covers the SQL `duration`, `date` and `promql` amounts, `ts.timeBucket`, `substring()`, `util.sleep` and `date.*`. A TEXT argument such as `'2.5'` is refused the same way, with `<fn>() requires a whole number <arg>, but received '2.5'`, instead of a raw `NumberFormatException` (issues #10850, #10953, #10954, #10981).
+`if`, `randomInt` and `vector.sparseCreate` read a numeric argument through a cast to int, which dropped the fraction and wrapped a value past the int range. `if(0.5, a, b)` and a condition of `3000000000` now return `a`, and `-3000000000` returns `b`. `randomInt` and `vector.sparseCreate` refuse a fractional or out-of-range bound, dimension or index with an error naming the function (issues #10699, #10851). The Cypher-style functions (text, collection, aggregation, path, temporal and others) refuse a fractional or out-of-range INTEGER argument with a `CommandSemanticException` naming the function and the argument, and keep a value past the int range as a long where the function can still answer (`left('abc', 3000000000)` returns `'abc'`). The same check covers the SQL `duration`, `date` and `promql` amounts, `ts.timeBucket`, `substring()`, `util.sleep` and `+date.*+`. A TEXT argument such as `'2.5'` is refused the same way, with `<fn>() requires a whole number <arg>, but received '2.5'`, instead of a raw `NumberFormatException` (issues #10850, #10953, #10954, #10981).
 
 *Impact:* an `if` whose condition is a fraction between -1 and 1, or a number past the int range, can take the other branch. A query that passed `2.5`, or a number past the int range, to one of these functions ran on the truncated or wrapped value and now fails.
 
@@ -1911,6 +2000,15 @@ A `NeedRetryException` now tells whether retrying on the same server can succeed
 * PostgreSQL: `SERIALIZABLE`, `READ ONLY` and `AND CHAIN` in `BEGIN` / `START TRANSACTION` / `COMMIT` / `ROLLBACK` are refused with SQLSTATE `0A000` instead of a syntax error (issues #9631, #9753).
 
 *Action:* do not retry a write the client reports as possibly applied without checking its outcome, and branch on the `error` field or the status instead of the `message` text.
+
+[discrete]
+====== 26.7.2 - The gRPC Java client refuses to send credentials in cleartext to a remote host
+
+`RemoteGrpcServer` built with `plaintext=true` for a host other than the loopback interface no longer sends the user name and password. The first call throws `SecurityException` ("Refusing to send credentials over a plaintext gRPC channel to non-loopback host ...") (issue #5048).
+
+*Impact:* a client that connected to a remote server without TLS stops working on upgrade. Clients that use TLS (`plaintext=false`) or connect to `localhost` are unaffected.
+
+*Action:* enable TLS on the server (`grpc.tls.enabled`, `grpc.tls.cert`, `grpc.tls.key`) and connect with `plaintext=false`. On a trusted network only, keep cleartext with the eight-argument constructor and `allowInsecureCredentials=true`. See <<grpc-client-transport-security,gRPC Transport Security>>.
 
 [[upgrade-single-server]]
 ===== Single-server upgrade

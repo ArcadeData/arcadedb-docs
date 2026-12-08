@@ -153,6 +153,26 @@ openCypher can not, so such a property can be read and returned but never copied
 Over Bolt it is reported as `Neo.ClientError.Statement.TypeError`, Neo4j's own code for this refusal, and over HTTP
 as `400`. To move such a property through openCypher, flatten it into scalar properties, or do the write in SQL.
 
+[[cypher-path-property-value]]
+===== A Path Cannot Be Stored in a Property
+
+A path is not a property value either, as in Neo4j: a `p = (...)` variable, the result of `shortestPath()`, or the
+`path` an `algo.*` or `path.*` procedure yields. `CREATE`, `MERGE`, `SET`, `SET +=`, `SET =`, relationship property
+maps and `apoc.merge.node` / `apoc.merge.relationship` refuse one, alone or inside a (nested) list, and nothing is
+written:
+
+[source,cypher]
+----
+MATCH p = (:A)-[:R]->() CREATE (n:N {v: p})     // refused
+MATCH p = (:A)-[:R]->() CREATE (n:N {v: [p]})   // refused
+----
+
+The refusal is the same `TypeError: InvalidPropertyType` as for a map, and it reads "Encountered a path assigned to
+property 'v'" (with "inside the list" for a path in a list). Over HTTP it is a `400`, over Bolt
+`Neo.ClientError.Statement.TypeError`. Before v26.12.1 the write answered success and the value was silently lost:
+the property was missing, a path in a list was stored as `null`, and a `MERGE` on it never matched what an earlier
+run had created. Store a value computed from the path instead, such as `length(p)` or `[x IN nodes(p) | x.name]`.
+
 [[cypher-var-length-relationship-variable]]
 ===== The Variable of a Variable-Length Relationship Is a List
 
@@ -219,6 +239,17 @@ MATCH (p:Person) WHERE (p)-->() = true RETURN p             // refused
 MATCH (p:Person) WHERE COUNT { (p)-->() } > 5 RETURN p      // more than 5 outgoing relationships
 MATCH (p:Person) WHERE size([(p)-->(q) | q]) > 5 RETURN p   // the same, with a pattern comprehension
 MATCH (p:Person) WHERE NOT (p)-->() RETURN p                // a boolean position: fine
+----
+
+A bare pattern expression is refused the same way in `RETURN`, `WITH`, `LET` and in the value of a `SET`. The pattern
+inside a function-style `exists()` is a boolean check and is accepted in all of them, so `SET` can store an existence flag _(since v26.12.1)_.
+`exists()` is a boolean check only when the pattern is its whole argument: `exists([(n)-->()])` and
+`exists(coalesce((n)-->()))` are refused.
+
+[source,cypher]
+----
+MATCH (u:User) SET u.hasMfa = exists((u)-[:MFA_DEVICE]->(:MfaDevice))   // stores true or false
+MATCH (u:User) SET u.p = (u)-[:MFA_DEVICE]->()                          // refused: a bare pattern
 ----
 
 NOTE: Since v26.12.1. Before, these statements ran without an error and gave a wrong answer: `size((p)-->())` was `null`
@@ -335,6 +366,11 @@ statement clock. Before v26.12.1, `.transaction()` was an alias of the statement
 
 NOTE: Since v26.11.1 for the time zone form. Before, `datetime('UTC')` and the same form of the other functions read
 the clock at each call, so the value changed from row to row.
+
+NOTE: Since v26.12.1 the `.realtime()` functions, with or without a time zone, such as `datetime.realtime('Europe/Berlin')`,
+read the wall clock at each call. Before, they returned the same frozen instant as `datetime()`, so
+`duration.between(start, datetime.realtime())` was always zero. `.statement()` and `.transaction()` keep returning the
+instant of the statement.
 
 [[cypher-temporal-comparison]]
 ===== Comparing and Ordering Temporal Values
@@ -462,6 +498,11 @@ error. A whole number written as a float, such as `3.0`, is accepted;
 and for the adjustment map of the `+*.truncate()+` functions. Two spellings of one key in the same map, such as `year` and
 `YEAR`, are an error.
 
+The components of a temporal value are read case-insensitively too, as in Neo4j: `date().YEAR`, `datetime().Hour` and
+`duration().MinutesOfHour` answer the same as `date().year`, `datetime().hour` and `duration().minutesOfHour`, also for
+a parameter (`$now.SECOND`) and in the map-index form (`date()['YEAR']`). A name that is no component of the value in any
+case, such as `date().HOUR` or `date().FOO`, is still an error (`No such field`).
+
 Strings are parsed with the ISO-8601 forms Neo4j accepts, among them `2015-Q3`, `2015-W30-2`, `2015-202`,
 `+2015-07-21`, `2015-7-21`, `21:40:32,142`, `T21:40`, and zone names in any case (`[europe/london]`). A string whose
 offset does not match its zone, such as `2015-07-21T21:40:32-04:00[Europe/London]`, is refused with `Timezone and offset
@@ -495,6 +536,25 @@ RETURN [1, null] IS :: LIST<INTEGER NOT NULL>          // false
 ====
 *When upgrading to 26.10.2*: before, `date() IS :: DATE` and the same predicate on the other temporal types answered `false`, and `valueType()` returned the name of the internal Java class, such as `'CYPHERDATE NOT NULL'` for `valueType(date())`. A point was a `MAP`, and `LIST<INTEGER NOT NULL>` did not check the elements for `null`.
 ====
+
+===== List Value Types
+
+`valueType()` of a list reports the type of its elements, as Neo4j does. A list holding values of more than one type answers the union of their types, always in the same order whatever the order of the elements. A `null` element makes the element type nullable, and an empty list has no element type:
+
+[source,cypher]
+----
+RETURN valueType([1, 2])                               // 'LIST<INTEGER NOT NULL> NOT NULL'
+RETURN valueType([1, 'a'])                             // 'LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL'
+RETURN valueType(['a', 1])                             // 'LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL'
+RETURN valueType([1, null])                            // 'LIST<INTEGER> NOT NULL'
+RETURN valueType([null])                               // 'LIST<NULL> NOT NULL'
+RETURN valueType([])                                   // 'LIST<NOTHING> NOT NULL'
+RETURN valueType([[1]])                                // 'LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL'
+----
+
+One difference from Neo4j remains: for nested lists that differ only in whether their elements can be `null`, such as `[[1], [1, null]]`, Neo4j merges the two into one member type, while ArcadeDB lists both.
+
+NOTE: Before v26.12.1, `valueType()` answered `'LIST<ANY> NOT NULL'` for every list.
 
 ===== Relationship Types and Sub-types
 
@@ -533,6 +593,23 @@ cartesian product (`MATCH (a), (b) MATCH p = shortestPath((a)-[*]->(b))`) answer
 *When upgrading to 26.12.1*: before, `*`, `*1..` and a relationship without a quantifier answered the zero-length path
 when both endpoints were the same node (issue #11913).
 ====
+
+===== shortestPath() with a WHERE on the Path
+
+A `WHERE` on the path variable of a `shortestPath()` or `allShortestPaths()` pattern restricts the paths the search may
+answer, as in Neo4j _(since v26.12.1)_. It does not filter the one path found first. `shortestPath()` answers the shortest path that
+satisfies the predicate, and `allShortestPaths()` answers every satisfying path of the smallest length that has one.
+
+[source,cypher]
+----
+MATCH p = shortestPath((:Person {name:'K'})-[*]-(:Person {name:'A'}))
+WHERE any(n IN nodes(p) WHERE n.title = 'M1')
+RETURN p    // the path through M1, even when another path of the same length exists
+----
+
+The predicate is applied to the top-level `AND` conjuncts that read the path variable and otherwise only variables bound
+before the pattern. When such a predicate is present, the search can grow exponentially with the path length, so the
+command timeout applies. Without a predicate on the path, the faster plain search is used.
 
 ===== Self-Loops in Undirected Patterns
 

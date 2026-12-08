@@ -16,15 +16,15 @@ CREATE EDGE <type> [BUCKET <bucket>] FROM <rid>|[<rid>[,]*]|(<query>) TO <rid>|[
                    [BATCH <batch-size>]
 ----
 
-* *`&lt;type&gt;`* defines the type name for the edge.
-* *`&lt;bucket&gt;`* defines the bucket in which you want to store the edge.
+* *`&lt;type&gt;`* defines the type name for the edge. It is required: an edge always belongs to a type, and the statement is refused without one.
+* *`&lt;bucket&gt;`* defines the bucket in which you want to store the edge. The bucket must exist: the statement is refused with `Bucket with name '<bucket>' was not found` otherwise. A type owns the buckets named `<type>_<n>`, and <<sql-create-bucket,`CREATE BUCKET`>> adds one of your own.
 * *`UNIDIRECTIONAL`* creates a unidirectional edge; by default edges are bidirectional.
-* *`IF NOT EXISTS`* skips the creation of the edge if another edge already exists with the same direction (same from/to) and same edge type. _(Since v26.12.1)_ The check holds under concurrent writers too: of two transactions creating the same edge at the same time, the second to commit is refused with a retryable `ConcurrentModificationException`, and its retry finds the edge the first one created (see <<cypher-merge-concurrency,concurrent `MERGE`>>). In v26.11.1 and earlier, concurrent writers could store the edge more than once.
+* *`IF NOT EXISTS`* skips the creation of the edge if another edge already exists with the same direction (same from/to) and same edge type. _(Since v26.12.1)_ The check holds under concurrent writers too: of two transactions creating the same edge at the same time, the second to commit is refused with a retryable `ConcurrentModificationException`, and its retry finds the edge the first one created (see <<cypher-merge-concurrency,concurrent `MERGE`>>). In v26.11.1 and earlier, concurrent writers could store the edge more than once. _(Since v26.12.1)_ On a lightweight edge type the existing edge is returned as it is; a `SET` of the statement is not applied to an edge that already exists.
 * *`JSON`* provides JSON content to set as the record. Use this instead of entering data field by field.
 +
 An `@in` / `@out` set through `SET` or `CONTENT` re-points the new edge, as <<sql-update,`UPDATE ... SET @in`>> does to an existing one: `CREATE EDGE F FROM #1:0 TO #1:1 SET @in = #1:2` creates an edge from `#1:0` to `#1:2`. A named record that does not exist, was deleted in the same transaction, or is not a vertex fails the statement, and no edge is stored. The same applies to an openCypher `CREATE` with an `@in` / `@out` property and to the Java `newEdge()`. _(Since v26.12.1: v26.11.1 stored an edge whose `@in` / `@out` disagreed with the vertex it was linked to, which `CHECK DATABASE FIX` then deleted, and v26.10.1 ignored the value.)_
-* *`RETRY`* defines the number of retries to attempt in the event of conflict (optimistic approach).
-* *`WAIT`* defines the time to delay between retries in milliseconds.
+* *`RETRY`* defines the number of attempts to make in the event of a conflict (optimistic approach), counted as `COMMIT RETRY` counts them: `RETRY 3` runs the statement at most 3 times, and `RETRY 0` and `RETRY 1` both mean one attempt. The whole statement runs again, `FROM` and `TO` included, on a retryable failure such as a `ConcurrentModificationException`, also one found at commit. The retry applies only when `CREATE EDGE` runs in its own transaction. Inside a caller's transaction (an explicit `BEGIN`, a <<sql-script,SQL script>>, an HTTP command) the conflict goes back to the caller on the first attempt and the caller's transaction is left as it was, so the caller retries the whole unit. _(Since v26.12.1; before, the clause was parsed and ignored.)_
+* *`WAIT`* defines the time to delay between retries in milliseconds. It requires `RETRY`: `WAIT` alone is a parse error _(since v26.12.1; before, it was accepted and ignored)_. Without `WAIT`, the pause between attempts follows the <<arcadedb-settings,`arcadedb.txRetryDelay`>> backoff.
 * *`BATCH`* defines whether it breaks the command down into smaller blocks and the size of the batches. This helps to avoid memory issues when the number of vertices is too high. By default, it is set to `100`.
 
 Edges and Vertices form the main components of a Graph database. ArcadeDB supports polymorphism on edges.
@@ -33,6 +33,8 @@ When no edges fail to create, ArcadeDB throws a `CommandExecutionException` erro
 This makes it easier to integrate edge creation in transactions.
 In such cases, if the source or target vertices don't exist, it rolls back the transaction.
 An endpoint that is a document or an edge rather than a vertex, named by its RID or returned by a query, fails the statement with `Invalid vertex for edge creation: the document #5:0 is not a vertex` (a `TypeMismatchException`, answered `400` over HTTP), and no edge is stored. _(Since v26.12.1: earlier versions answered `500`, with a raw `ClassCastException` for a RID.)_
+
+An endpoint that evaluates to `null`, such as a variable that is not set or a `LET` that holds `null`, fails the statement with `Invalid vertex for edge creation: the FROM expression evaluated to null` (or `the TO expression`), a `TypeMismatchException` answered `400` over HTTP, and no edge is stored. _(Since v26.12.1: earlier versions failed with a `NullPointerException` that had no message.)_ In the same version, `<collection> CONTAINS null` no longer fails when the collection comes from a function such as `out('E')`: it is true only when the collection holds a `null` element.
 
 *Examples*
 
@@ -46,13 +48,13 @@ ArcadeDB> CREATE EDGE E1 FROM #10:3 TO #11:4
 * Create an edge in a specific bucket:
 
 ----
-ArcadeDB> CREATE EDGE E1 BUCKET EuropeEdges FROM #10:3 TO #11:4
+ArcadeDB> CREATE EDGE E1 BUCKET E1_0 FROM #10:3 TO #11:4
 ----
 
 * Create an edge and define its properties:
 
 ----
-ArcadeDB> CREATE EDGE FROM #10:3 TO #11:4 SET brand = 'fiat'
+ArcadeDB> CREATE EDGE E1 FROM #10:3 TO #11:4 SET brand = 'fiat'
 ----
 
 * Create an edge of the type `E1` and define its properties:
@@ -64,13 +66,13 @@ ArcadeDB> CREATE EDGE E1 FROM #10:3 TO #11:4 SET brand = 'fiat', name = 'wow'
 * Create multiple edges from a single source vertex to many destination records:
 
 ----
-ArcadeDB> CREATE EDGE E FROM #1:0 TO [#4:0, #7:0];
+ArcadeDB> CREATE EDGE E1 FROM #1:0 TO [#4:0, #7:0];
 ----
 
 * Create no edges from a single source vertex (this is useful when using subqueries for the destination):
 
 ----
-ArcadeDB> CREATE EDGE E FROM #1:0 TO [];
+ArcadeDB> CREATE EDGE E1 FROM #1:0 TO [];
 ----
 
 * Create edges of the type `Watched` between all action movies in the database and the user Luca, using sub-queries:
@@ -83,8 +85,8 @@ ArcadeDB> CREATE EDGE Watched FROM (SELECT FROM account WHERE name = 'Luca') TO
 * Create an edge using JSON content:
 
 ----
-ArcadeDB> CREATE EDGE E FROM #22:33 TO #22:55 CONTENT { "name": "Jay",
-            "surname": "Miner" }
+ArcadeDB> CREATE EDGE E1 FROM #22:33 TO #22:55 CONTENT { "name": "Jay",
+            "surname" : "Miner" }
 ----
 
 * Create an edge only if not previously created:

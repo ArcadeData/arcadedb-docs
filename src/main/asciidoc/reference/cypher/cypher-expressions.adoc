@@ -120,7 +120,7 @@ MATCH (p:Person)
 RETURN p.name, (p.age * 2) + 10 AS result
 ----
 
-NOTE: The `+` operator also works for string concatenation: `RETURN 'Hello' + ' ' + 'World'` returns `'Hello World'`. A number, a boolean or a date/time value is converted to text, eg `'n:' + 1` returns `'n:1'`. Concatenating a string with a node, a relationship, a path, a map or a point raises a type error (`Type mismatch: expected Float, Integer, String or List<T> but was Node`), on either side of `+`: concatenate a property instead, eg `'x:' + n.name`.
+NOTE: The `+` operator also works for string concatenation: `RETURN 'Hello' + ' ' + 'World'` returns `'Hello World'`. A number, a boolean or a date/time value is converted to text, eg `'n:' + 1` returns `'n:1'`. Concatenating a string with a node, a relationship, a path, a map or a point raises a type error (`Type mismatch: expected Float, Integer, String or List<T> but was Node`), on either side of `+`: concatenate a property instead, eg `'x:' + n.name`, or convert a point with `toString()` first.
 
 ===== Map Literals
 
@@ -226,6 +226,8 @@ RETURN p{.*} AS person
 // Returns {name: 'Alice', age: 30, salary: 50000}
 ----
 
+*Column name:* _(Since v26.12.1)_ without an alias, the column is named after the projected variable, as in Neo4j: `RETURN p{.name}` returns a column called `p`, so a client reads `record.p`. Other unaliased expressions keep their text as the column name (issue #13562).
+
 *With aggregates:* a map projection that contains an aggregate groups by its own variable, one row per value of it.
 
 [source,cypher]
@@ -281,7 +283,7 @@ RETURN count(p.email)
 [[cypher-sum]]
 ====== sum()
 
-Returns the sum of numeric values. A sum of floating-point values is the exact sum rounded once, so the same query over the same data returns the same value on every run _(since v26.12.1)_.
+Returns the sum of numeric values. A sum of floating-point values is the exact sum rounded once, so the same query over the same data returns the same value on every run _(since v26.12.1)_. A LIST or MAP value is a type error, as in `avg()`; `sum()` does not add its elements _(since v26.12.1)_. The same holds for `stdev()` and `stdevp()`.
 
 A sum of integers that does not fit a `LONG` fails with `ArithmeticError: long overflow`, as `+` does, instead of widening to a `DECIMAL`, a type Cypher does not have. A total that goes out of range on the way and comes back (`[9223372036854775807, 1, -1]`) is the exact integer, and with a `FLOAT` among the values the result is a `FLOAT` whatever the order of the rows. The SQL `sum()` (`sql.sum()` from Cypher) keeps widening to a `DECIMAL`. _(Since v26.12.1, issue #12993; before, the total was a `DECIMAL`.)_
 
@@ -347,7 +349,7 @@ RETURN c.name, collect(p.name) AS residents
 
 [NOTE]
 ====
-Every STRING-typed argument of these functions (not just the first one) is validated: passing a non-STRING value - for example a list or a number - raises a client error instead of silently converting it to text. If you need to pass a non-string value on purpose, convert it explicitly first with `toString()`, e.g. `split('a,1', toString(1))`.
+Every STRING-typed argument of these functions (not just the first one) is validated: passing a non-STRING value - for example a list or a number - raises a client error instead of silently converting it to text. The one exception is the delimiter of `split()`, which can be a list of strings. If you need to pass a non-string value on purpose, convert it explicitly first with `toString()`, e.g. `split('a,1', toString(1))`.
 ====
 
 [[cypher-toupper]]
@@ -410,12 +412,15 @@ RETURN replace('hello', 'l', 'L')  // Returns 'heLLo'
 
 Splits a string into a list.
 
-*Syntax:* `split(string, delimiter)`
+*Syntax:* `split(string, delimiter)` or `split(string, delimiters)`
 
 [source,cypher]
 ----
-RETURN split('a,b,c', ',')  // Returns ['a', 'b', 'c']
+RETURN split('a,b,c', ',')         // Returns ['a', 'b', 'c']
+RETURN split('a1b2c', ['1', '2'])  // Returns ['a', 'b', 'c']
 ----
+
+_(Since v26.12.1, issue #12396)_ The delimiter can also be a list of strings, as in Neo4j 5: the string is cut wherever any delimiter of the list is found, and where two delimiters start at the same place the first of the list wins (`split('ab', ['ab', 'a'])` is `['', '']`). A delimiter is a literal, never a pattern, and the empty pieces are kept. An empty list splits nothing (`split('abc', [])` is `['abc']`), an empty delimiter splits the string into its characters, and a `null` list or a `null` element of the list makes the result `null`. An element that is not a string is a client error.
 
 ====== left()
 
@@ -457,7 +462,10 @@ Converts a value to string.
 RETURN toString(123)      // Returns '123'
 RETURN toString(3.14)     // Returns '3.14'
 RETURN toString(true)     // Returns 'true'
+RETURN toString(point({x: 1, y: 2}))  // Returns "point({x: 1.0, y: 2.0, crs: 'cartesian'})"
 ----
+
+_(Since v26.12.1, issue #12397)_ A point is rendered as its point literal, with the name of its coordinate reference system (`cartesian`, `cartesian-3d`, `wgs-84` or `wgs-84-3d`). A list, a map that is not a point, a node, a relationship or a path is refused with a type error.
 
 _(Since v26.12.1.)_ A `localtime()`, `time()`, `localdatetime()` or `datetime()` is written as Neo4j 5 writes it: the seconds are always printed, and the fraction of a second has its trailing zeros removed (up to 9 digits). A date, an offset, a zone name and a duration are written as before.
 
@@ -521,12 +529,16 @@ RETURN floor(2.7)  // Returns 2.0
 [[cypher-round]]
 ====== round()
 
-Rounds to nearest integer.
+Rounds to nearest integer, or to a number of decimal places with `round(value, precision [, mode])`. A value exactly half-way between two integers rounds toward positive infinity, and `round(x, 0)` answers the same as `round(x)`. A tie at a precision of one or more decimals rounds away from zero. The optional mode is one of `UP`, `DOWN`, `CEILING`, `FLOOR`, `HALF_UP`, `HALF_DOWN`, `HALF_EVEN` or `UNNECESSARY`, and always wins over the default. `UNNECESSARY` returns the value when no rounding is needed and raises `Rounding necessary` otherwise.
 
 [source,cypher]
 ----
-RETURN round(2.5)  // Returns 3.0
-RETURN round(2.4)  // Returns 2.0
+RETURN round(2.5)      // Returns 3.0
+RETURN round(2.4)      // Returns 2.0
+RETURN round(-2.5)     // Returns -2.0
+RETURN round(-2.5, 0)  // Returns -2.0
+RETURN round(-2.25, 1) // Returns -2.3
+RETURN round(1.0, 0, 'UNNECESSARY')  // Returns 1.0
 ----
 
 [[cypher-rand]]
@@ -815,10 +827,16 @@ RETURN relationships(path)
 
 Converts to integer.
 
+_(Since v26.12.1, issue #12400)_ A text is read as it is written: the whole text must be the number, so a text with surrounding whitespace returns `null`. A fraction is truncated towards zero. An integer text outside the 64-bit range is an error; `toIntegerOrNull()` and `toIntegerList()` return `null` for it instead.
+
 [source,cypher]
 ----
 RETURN toInteger('42')      // Returns 42
 RETURN toInteger(3.7)       // Returns 3
+RETURN toInteger('12.5')    // Returns 12
+RETURN toInteger('1e3')     // Returns 1000
+RETURN toInteger(' 12 ')    // Returns null
+RETURN toInteger('9223372036854775808')  // Error: the integer is too large
 ----
 
 ====== toFloat()
@@ -835,9 +853,13 @@ RETURN toFloat(42)          // Returns 42.0
 
 Converts to boolean.
 
+_(Since v26.12.1, issue #12400)_ A text is trimmed before it is read, and the comparison ignores case. Only `true` and `false` are booleans: any other text returns `null`.
+
 [source,cypher]
 ----
 RETURN toBoolean('true')    // Returns true
+RETURN toBoolean(' TRUE ')  // Returns true
+RETURN toBoolean('yes')     // Returns null
 RETURN toBoolean(1)         // Returns true
 RETURN toBoolean(0)         // Returns false
 ----
@@ -1058,18 +1080,21 @@ For the complete function reference, see <<extended-functions>>.
 | `NOT` | Logical NOT | `WHERE NOT n.active = false`
 |===
 
+[[cypher-string-operators]]
 ====== String Operators
 
 [%header,cols="2,3,3"]
 |===
 | Operator | Description | Example
 | `STARTS WITH` | String prefix match. Uses an ordered index on the property, except a case insensitive one | `WHERE n.name STARTS WITH 'A'`
-| `ENDS WITH` | String suffix match | `WHERE n.email ENDS WITH '@gmail.com'`
-| `CONTAINS` | Substring match | `WHERE n.name CONTAINS 'son'`
+| `ENDS WITH` | String suffix match. Uses a TEXT index on the property when there is one | `WHERE n.email ENDS WITH '@gmail.com'`
+| `CONTAINS` | Substring match. Uses a TEXT index on the property when there is one | `WHERE n.name CONTAINS 'son'`
 | `=~` | Regular expression | `WHERE n.phone =~ '[0-9]{3}-[0-9]{4}'`
 |===
 
 NOTE: _(Since v26.12.1)_ The four operators answer `null` (unknown) when the value or the pattern is not a string, so `n.age =~ '4.*'` on a stored number or boolean selects no row, as in Neo4j. Up to 26.11.1 `=~` matched the text of the value (the number `42` matched `'4.*'`).
+
+NOTE: _(Since v26.12.1, issue #13472)_ A TEXT index on a property (see <<cypher-create-text-index,`CREATE TEXT INDEX`>>) answers `CONTAINS`, `STARTS WITH` and `ENDS WITH` with a string literal or a parameter, instead of a scan of the whole label. It finds the records that hold every trigram of the pattern, then checks the predicate on each, so the result is the same as without the index. A pattern shorter than 3 characters cannot be narrowed and scans the label. An equality index is preferred when there is one, and so is a RANGE index for `STARTS WITH`.
 
 NOTE: `MATCH (n:Label) RETURN min(n.prop)` (and `max`) reads one end of the index when `prop` has an ordered index on `Label` and the query has no other clause. A `WHERE` that is only a range of the same property (`WHERE n.prop > 500000`, `<`, `>=`, `<=`) reads the first matching entry of the range instead of the whole range. SQL does the same for `SELECT min(prop) FROM Type WHERE prop > 500000`. A range bound that is `null` matches nothing, with or without an index.
 
