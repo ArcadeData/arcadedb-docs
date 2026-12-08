@@ -1184,6 +1184,25 @@ bulk upsert: a `MERGE` of a single node by the same label and the same keys as a
 them with an `ON CREATE SET` or `ON MATCH SET` (`UNWIND $rows AS row MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})`),
 because a key finds the one node whichever of the two `MERGE` clauses created it.
 
+The same holds for what the body of a `CALL { ... }` that runs once per row creates (with `CREATE` or `MERGE`, also inside
+a `FOREACH`, a nested `CALL { ... }` or any branch of a `UNION`, or through a write procedure). _(Since v26.12.1)_ A
+`MERGE` or `MATCH` after the subquery that names such a label or relationship type starts only once the body has run for
+every row:
+
+[source,cypher]
+----
+// 250 rows: 15626 (the body creates 250 nodes, the MERGE matches the 62 or 63 of the row's group).
+UNWIND range(1, 250) AS i
+CALL (i) { CREATE (:C {id: i, g: i % 4}) }
+MERGE (c:C {g: i % 4})
+RETURN count(*)
+----
+
+Up to 26.11.1 the lookup of a row could find only the nodes the body had created so far, so past 200 rows the answer was
+too low (issue #15227). A lookup of a label or relationship type the body does not create keeps streaming, and so does the
+bulk upsert above when the earlier `MERGE` is in the body. A `CREATE` has no such exemption, because it creates a node
+even when one with the same key exists.
+
 A value the query reads before a write keeps the value it had when it was read. When a `WITH`, an `UNWIND` or the
 value of a `SET` reads a property that a later `SET`, `REMOVE`, `MERGE` action, `FOREACH`, writing subquery or
 writing procedure changes, every row is read before the first write runs:
