@@ -94,7 +94,7 @@ _(Since v26.12.1)_ A value written to an `OFFSET_TIME`, `LOCAL_TIME` or `DURATIO
 - `LOCAL_TIME` takes a local time as it is. A value that carries an offset is read on the UTC clock, as a `DATETIME` reads one: `time('10:00+01:00')` and the text `'10:00+01:00'` are stored as `09:00`. A datetime keeps its time of day, on the UTC clock when it carries an offset.
 - `DURATION` takes a duration, its ISO 8601 text, a `java.time.Duration` or a `java.time.Period`.
 
-Anything else is refused: text that does not parse, a number, a boolean, a list, a `date()` and, for a `DURATION`, any point in time or time of day. Before 26.12.1 an unparseable String was stored as `NULL` (on a `NOT NULL` property the write failed with "cannot be null"), a number, a boolean, a list or a date was stored as it was, and another temporal kind failed with an internal `ClassCastException`.
+Anything else is refused: text that does not parse, a number, a boolean, a list, a `date()` and, for a `DURATION`, any point in time or time of day. Before 26.12.1 an unparsable String was stored as `NULL` (on a `NOT NULL` property the write failed with "cannot be null"), a number, a boolean, a list or a date was stored as it was, and another temporal kind failed with an internal `ClassCastException`.
 
 NOTE: a zoned `datetime()` written to a property declared `DATETIME` is stored as an instant and reads back as the UTC wall clock, like any other `java.time` value. Before 26.10.2 it kept the local wall clock of its zone.
 
@@ -220,24 +220,26 @@ These functions and methods provide you with more control to manage dates:
 For example, consider a case where you need to extract only the years for date entries and to arrange them in order.  You can use the <<format-method,`.format`>> method to extract dates into different formats.
 
 ```sql
-arcadedb> SELECT @RID, id, date.format('yyyy') AS year FROM Order
+arcadedb> SELECT @RID, id, `date`.format('yyyy') AS year FROM Order
 ```
 
 ```
 +--------+----+------+
 | @RID   | id | year |
 +--------+----+------+
-| #31:10 | 92 | 2015 |
-| #31:10 | 44 | 2014 |
-| #31:10 | 32 | 2014 |
-| #31:10 | 21 | 2013 |
+| #31:0  | 92 | 2015 |
+| #31:1  | 44 | 2014 |
+| #31:2  | 32 | 2014 |
+| #31:3  | 21 | 2013 |
 +--------+----+------+
 ```
+
+NOTE: The property is called `date`, which is also the name of the `date.*` function namespace, so it is enclosed in back-ticks. Unquoted, `date.format('yyyy')` calls the function `date.format()` and fails with `Cannot convert to timestamp: yyyy`, and `date.asLong()` fails with `Unknown function name 'date.asLong'`. See the warning at the top of <<sql-methods,SQL methods>>. Naming the property differently, such as `created`, avoids the back-ticks.
 
 In addition to this, you can also group the results. For instance, extracting the number of orders grouped by year.
 
 ```sql
-arcadedb> SELECT date.format('yyyy') AS Year, COUNT(*) AS Total FROM Order ORDER BY Year
+arcadedb> SELECT `date`.format('yyyy') AS Year, COUNT(*) AS Total FROM Order GROUP BY Year ORDER BY Year DESC
 ```
 
 ```
@@ -279,11 +281,11 @@ arcadedb> SELECT @RID, city, date FROM V
 [discrete]
 #### Using `.format()` on Insertion
 
-In addition to the above method, instead of changing the date and datetime formats for the database, you can format the results as you insert the date.
+In addition to the above method, instead of changing the date and datetime formats for the database, you can pass the format to `DATE()` as you insert the date, and to `.format()` as you read it.
 
 ```sql
-arcadedb> CREATE VERTEX V SET city = "Rome", date = DATE("yyyy-MM-dd HH:mm:ss GG")
-arcadedb>  SELECT @RID, city, date FROM V
+arcadedb> CREATE VERTEX V SET city = "Rome", date = DATE("0753-04-21 00:00:00 BC", "yyyy-MM-dd HH:mm:ss GG")
+arcadedb> SELECT @RID, city, `date`.format("yyyy-MM-dd HH:mm:ss GG") AS date FROM V
 ```
 
 ```
@@ -294,7 +296,7 @@ arcadedb>  SELECT @RID, city, date FROM V
 +------+------+------------------------+
 ```
 
-Here, you again create a vertex for the traditional date of the foundation of Rome.  However, instead of altering the database, you format the date field in <<sql-create-vertex,`CREATE VERTEX`>> command.
+Here, you again create a vertex for the traditional date of the foundation of Rome.  However, instead of altering the database, you give the format in the <<sql-create-vertex,`CREATE VERTEX`>> command. Without a format in the `SELECT`, the date is shown in the database's format, which has no era: `-0752-04-21 00:00:00` (year 0 is 1 BC).
 
 [discrete]
 #### Viewing Unix Time
@@ -302,18 +304,19 @@ Here, you again create a vertex for the traditional date of the foundation of Ro
 In addition to the formatted date and datetime, you can also view the underlying count from the Unix Epoch, using the <<aslong,`asLong()`>> method for records.  For example,
 
 ```sql
-arcadedb> SELECT @RID, city, date.asLong() FROM #9:4
+arcadedb> SELECT @RID, city, `date`.asLong() AS unixTime FROM #9:4
 ```
 
 ```
-+------+------+------------------------+
-| @RID | city | date                   |
-+------+------+------------------------+
-| #9:4 | Rome | -85889120400000        |
-+------+------+------------------------+
++------+------+-----------------+
+| @RID | city | unixTime        |
++------+------+-----------------+
+| #9:4 | Rome | -85888425600000 |
++------+------+-----------------+
 ```
 
-Meaning that, ArcadeDB represents the date of April 21, 753 BC, as -85889120400000 in Unix time.
+Meaning that, with the database time zone set to UTC, ArcadeDB represents the date of April 21, 753 BC, as -85888425600000 in Unix time.
+ArcadeDB counts these dates on the proleptic Gregorian calendar, so the number differs by about eight days from the one `java.util.Date` gives, since that class uses the Julian calendar before 1582.
 You can also work with dates directly as longs.
 
 A number with a fractional part is rounded down to the unit that contains it (for a
@@ -322,7 +325,7 @@ datetime in milliseconds, `-1.5` is millisecond `-2`), and a number that is not 
 1970-01-01 or as an unrelated date.
 
 ```sql
-arcadedb> CREATE VERTEX V SET city = "Rome", date = DATE(-85889120400000)
+arcadedb> CREATE VERTEX V SET city = "Rome", date = DATE(-85888425600000)
 arcadedb> SELECT @RID, city, date FROM V
 ```
 

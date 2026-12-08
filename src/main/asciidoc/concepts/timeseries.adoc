@@ -862,20 +862,72 @@ Content-Type: application/json
 
 {
   "type": "SensorReading",
-  "from": "2026-02-19T00:00:00Z",
-  "to": "2026-02-20T00:00:00Z",
-  "columns": ["temperature", "humidity"],
+  "from": 1771459200000,
+  "to": 1771545600000,
   "tags": { "sensor_id": "sensor-A" },
-  "aggregation": "AVG",
-  "bucketInterval": "1h"
+  "aggregation": {
+    "bucketInterval": 3600000,
+    "requests": [
+      { "field": "temperature", "type": "AVG" },
+      { "field": "humidity", "type": "AVG" }
+    ]
+  }
 }
 ----
 
-For raw (non-aggregated) queries, omit the `aggregation` and `bucketInterval` fields.
+`from` and `to` are epoch milliseconds (here 2026-02-19T00:00:00Z and 2026-02-20T00:00:00Z); both are optional.
+`aggregation.bucketInterval` is the bucket width in milliseconds (`3600000` is one hour), and each entry of
+`aggregation.requests` names a `field` and an aggregation `type` (`AVG`, `MIN`, `MAX`, `SUM` or `COUNT`), with an
+optional `alias`. The answer has one name per request in `aggregations` (by default `<field>_<type>`, here
+`temperature_avg` and `humidity_avg`) and one entry per non-empty bucket:
 
-The optional `bucketOrigin` (epoch milliseconds, also available on the Grafana endpoint, on gRPC as `bucket_origin_ms`
-and in the Java client as `TimeSeriesQuery.bucketOrigin()`) moves the bucket grid like the `origin` option of
-`ts.timeBucket`, see <<ts-bucket-origin,Moving the bucket grid>>.
+[source,json]
+----
+{
+  "type": "SensorReading",
+  "aggregations": ["temperature_avg", "humidity_avg"],
+  "buckets": [
+    { "timestamp": 1771459200000, "values": [21.0, 51.0] },
+    { "timestamp": 1771462800000, "values": [24.0, 54.0] }
+  ],
+  "count": 2
+}
+----
+
+For raw (non-aggregated) queries, omit `aggregation`. The optional `fields` array picks the columns to return (all of
+them by default), and `limit` caps the rows:
+
+[source]
+----
+POST /api/v1/ts/{database}/query
+Content-Type: application/json
+
+{
+  "type": "SensorReading",
+  "from": 1771459200000,
+  "to": 1771545600000,
+  "fields": ["temperature", "humidity"],
+  "tags": { "sensor_id": "sensor-A" }
+}
+----
+
+The answer lists the `columns`, with the timestamp first, and the `rows`:
+
+[source,json]
+----
+{
+  "type": "SensorReading",
+  "columns": ["ts", "temperature", "humidity"],
+  "rows": [[1771459200000, 20.0, 50.0], [1771461000000, 22.0, 52.0], [1771462800000, 24.0, 54.0]],
+  "count": 3,
+  "limit": 20000,
+  "truncated": false
+}
+----
+
+The optional `aggregation.bucketOrigin` (epoch milliseconds, also available on the Grafana endpoint, on gRPC as
+`bucket_origin_ms` and in the Java client as `TimeSeriesQuery.bucketOrigin()`) moves the bucket grid like the `origin`
+option of `ts.timeBucket`, see <<ts-bucket-origin,Moving the bucket grid>>.
 
 NOTE: _(Since v26.12.1)_ `MIN`, `MAX` and `SUM` over an integral column (also `DATETIME` and `BOOLEAN`) are answered
 exactly, as SQL does: a JSON integer on this endpoint and on the Grafana query endpoint, and `int64_value` (or

@@ -66,12 +66,16 @@ ArcadeDB> MATCH {type: Person, as: person, where: (name = 'John' AND surname = '
  person | friendOfFriend
 --------+----------------
  #12:0  | #12:0
+ #12:0  | #12:0
+ #12:0  | #12:0
  #12:0  | #12:1
  #12:0  | #12:2
- #12:0  | #12:3
+ #12:0  | #12:4
  #12:0  | #12:4
 --------+----------------
 ----
+
+`MATCH` returns one row per matching path, not per record: John Doe (`#12:0`) is a friend of each of his three friends, so he comes back three times, and Mark Bean (`#12:4`) is reached through both Jenny Smith and Frank Bean. Frank Bean (`#12:3`) is a direct friend of John Doe, but no friend of John Doe is a friend of Frank, so he is not in the result. Use `RETURN DISTINCT` to get each pair once.
 
 * Correlate two patterns by a property, here the files whose `path` equals the `filePath` stored on the matched source:
 [source,sql]
@@ -94,7 +98,7 @@ ArcadeDB> MATCH {type: Person, as: person, where: (name = 'John' AND
 --------+----------------
  #12:0  | #12:1
  #12:0  | #12:2
- #12:0  | #12:3
+ #12:0  | #12:4
  #12:0  | #12:4
 --------+----------------
 ----
@@ -105,18 +109,19 @@ ArcadeDB> MATCH {type: Person, as: person, where: (name = 'John' AND
 ArcadeDB> MATCH {type: Person, as: person, where: (name = 'John' AND
             surname = 'Doe')}.both('Friend'){as: friend,
 			where: ($matched.person != $currentMatch), while: ($depth < 6)}
-			RETURN person, friend
+			RETURN DISTINCT person, friend
 
 --------+---------
  person | friend
 --------+---------
- #12:0  | #12:0
  #12:0  | #12:1
  #12:0  | #12:2
  #12:0  | #12:3
  #12:0  | #12:4
 --------+---------
 ----
+
+The `where:` condition excludes John Doe himself. Without `DISTINCT` the statement returns one row per path of up to six hops, 334 rows on this small graph, because a `while:` item returns every route to a node (see <<deep-traversal,Deep Traversal>>).
 
 * Finding friends of friends to six degrees of separation, since a particular date:
 [source,sql]
@@ -240,8 +245,8 @@ Every arrow form means the same inside a nested path `.( )` as at the top level 
 * Aliases defined in the `as:` block.
 * `$matches` Indicating all defined aliases.
 * `$paths` Indicating the full traversed paths.
-* `$elements` Indicating that all the elements that would be returned by the $matches have to be returned flattened, without duplicates.
-* `$pathElements` Indicating that all the elements that would be returned by the $paths have to be returned flattened, without duplicates.
+* `$elements` Indicating that all the elements that would be returned by the $matches have to be returned flattened, one row per element of each match. Use `RETURN DISTINCT $elements` to return each element once.
+* `$pathElements` Indicating that all the elements that would be returned by the $paths have to be returned flattened, one row per element of each match. Use `RETURN DISTINCT $pathElements` to return each element once.
 * *`optional`* if set to true, allows to evaluate and return a pattern even if that particular node does not match the pattern itself (ie. there is no value for that node in the pattern). In current version, `optional` is supported only on right terminal nodes, eg. `{} --&gt; {optional:true}`. On any other node (the first node or a node in the middle of the pattern, eg. `{optional:true} &lt;-- {}`) the engine does not raise an error, but the flag is not applied, so do not rely on it there.
 * *`NOT` patterns* Together with normal patterns, you can also define negative patterns. A result will be returned only if it also DOES NOT match any of the negative patterns, ie. if it matches at least one of the negative patterns it won't be returned.
 * *<<sql-select-unwind,`UNWIND`>>* Designates the field on which to unwind the collection.
@@ -520,12 +525,13 @@ ArcadeDB> MATCH {type: Person, where: (name = 'a')}.out("FriendOf")
 ---------
  a
  b
+ c
 ---------
 ----
 
-Including a `while:` condition on the match path item causes ArcadeDB to evaluate this item as zero to _n_ times. That means that it returns the starting node, (`a`, in this case), as the result of zero traversal.
+Including a `while:` condition on the match path item causes ArcadeDB to evaluate this item as zero to _n_ times. That means that it returns the starting node, (`a`, in this case), as the result of zero traversal. The `while:` condition is checked on the node the walk would expand from: `b` is at depth 1, so `1 < 2` holds and the walk goes on to `c`, at depth 2, which is returned but not expanded further. To stop at `b`, use `while: ($depth < 1)` or `maxDepth: 1`.
 
-To exclude the starting point, you need to add a `where:` condition, such as:
+To exclude the starting point, you need to add a `where:` condition. This statement returns `b` and `c`:
 
 [source,sql]
 ----
@@ -681,6 +687,8 @@ In the RETURN section you can use:
 
 *multiple expressions*, with or without an alias (if no alias is defined, ArcadeDB will generate a default alias for you), comma separated
 
+The examples below run on four `Person` vertices, John (`#12:0`), Joe (`#12:1`), Frank (`#12:2`) and Jenny (`#12:3`), and three `Friend` edges: John to Frank (`#13:0`, `since: 2015`), John to Jenny (`#13:1`, `since: 2015`) and Joe to Jenny (`#13:2`, `since: 2016`). Since `bothE('Friend').bothV()` starts from every `Person`, each edge is matched once from each end, so every pattern below has six matches.
+
 [source,sql]
 ----
 MATCH
@@ -696,6 +704,9 @@ result:
 | #12:0  | #13:0      | #12:2  |
 | #12:0  | #13:1      | #12:3  |
 | #12:1  | #13:2      | #12:3  |
+| #12:2  | #13:0      | #12:0  |
+| #12:3  | #13:1      | #12:0  |
+| #12:3  | #13:2      | #12:1  |
 ----
 
 [source,sql]
@@ -708,11 +719,14 @@ RETURN person.name as name, friendship.since as since, friend.name as friend
 
 result:
 
-| name | since | friend |
--------------------------
-| John | 2015  | Frank  |
-| John | 2015  | Jenny  |
-| Joe  | 2016  | Jenny  |
+| name  | since | friend |
+--------------------------
+| John  | 2015  | Frank  |
+| John  | 2015  | Jenny  |
+| Joe   | 2016  | Jenny  |
+| Frank | 2015  | John   |
+| Jenny | 2015  | John   |
+| Jenny | 2016  | Joe    |
 
 ----
 
@@ -731,6 +745,9 @@ result:
 | John is a friend of Frank  |
 | John is a friend of Jenny  |
 | Joe is a friend of Jenny   |
+| Frank is a friend of John  |
+| Jenny is a friend of John  |
+| Jenny is a friend of Joe   |
 
 ----
 
@@ -751,10 +768,13 @@ result:
 | #12:0  |  #12:2  |
 | #12:0  |  #12:3  |
 | #12:1  |  #12:3  |
+| #12:2  |  #12:0  |
+| #12:3  |  #12:0  |
+| #12:3  |  #12:1  |
 
 ----
 
-*$paths*, to return all the patterns that match current statement. Each row in the result set will be a single pattern, containing all th nodes in the statement. For nodes that have an `as:`, the alias will be returned, for the others a default alias is generated (automatically generated aliases start with `$ORIENT_DEFAULT_ALIAS_`)
+*$paths*, to return all the patterns that match current statement. Each row in the result set will be a single pattern, containing all th nodes in the statement. For nodes that have an `as:`, the alias will be returned, for the others a default alias is generated (automatically generated aliases start with `$ARCADEDB_DEFAULT_ALIAS_`)
 
 [source,sql]
 ----
@@ -766,14 +786,17 @@ RETURN $paths
 
 result:
 
-| person | friend | $ORIENT_DEFAULT_ALIAS_0 |
----------------------------------------------
-| #12:0  | #12:2  | #13:0                   |
-| #12:0  | #12:3  | #13:1                   |
-| #12:1  | #12:3  | #13:2                   |
+| person | friend | $ARCADEDB_DEFAULT_ALIAS_0 |
+-----------------------------------------------
+| #12:0  | #12:2  | #13:0                     |
+| #12:0  | #12:3  | #13:1                     |
+| #12:1  | #12:3  | #13:2                     |
+| #12:2  | #12:0  | #13:0                     |
+| #12:3  | #12:0  | #13:1                     |
+| #12:3  | #12:1  | #13:2                     |
 ----
 
-*$elements* the same as `$matches`, but for each node present in the pattern, a single row is created in the result set (no duplicates)
+*$elements* the same as `$matches`, but each element of a match becomes a row of the result set. An element is returned once for every match it belongs to: `RETURN $elements` on the pattern below returns 12 rows, the `person` and the `friend` of each of the six matches, so John comes back four times. Add `DISTINCT` to return each element once:
 
 [source,sql]
 ----
@@ -781,7 +804,7 @@ MATCH
   {type: Person, as: person}
   .bothE('Friend'){}  -- no 'as:friendship' in this case
   .bothV(){as: friend, where: ($matched.person != $currentMatch)}
-RETURN $elements
+RETURN DISTINCT $elements
 
 result:
 
@@ -794,7 +817,7 @@ result:
 
 ----
 
-*$pathElements* the same as `$paths`, but for each node present in the pattern, a single row is created in the result set (no duplicates)
+*$pathElements* the same as `$paths`, but each element of a match, including the ones without an `as:`, becomes a row of the result set. As with `$elements`, an element is returned once for every match it belongs to: `RETURN $pathElements` on the pattern below returns 18 rows, three for each match. Add `DISTINCT` to return each element once:
 
 [source,sql]
 ----
@@ -802,7 +825,7 @@ MATCH
   {type: Person, as: person}
   .bothE('Friend'){}  -- no 'as:friendship' in this case
   .bothV(){as: friend, where: ($matched.person != $currentMatch)}
-RETURN $pathElements
+RETURN DISTINCT $pathElements
 
 result:
 
