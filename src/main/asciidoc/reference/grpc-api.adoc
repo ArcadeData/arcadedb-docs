@@ -71,6 +71,13 @@ wrote, or nothing, as over HTTP. A `sqlscript` that begins and ends its own bloc
 Before, `CommitTransaction` committed only the transaction the `BEGIN` opened and answered `committed = true`, and the writes made before
 the `BEGIN` were lost.
 
+A `transaction` without a `transaction_id` on `ExecuteCommand` or `StreamQuery` is a transaction for that call alone: `begin`, `commit` or
+`rollback` each open it, and the call ends it with `rollback` if that flag is set, else with `commit`. _(Since v26.12.1.)_ Before, a request
+that set only `commit` or only `rollback` ran with no transaction: the statement committed itself, so `rollback` undid nothing and `commit`
+failed with `INTERNAL` and `Transaction not begun` after the statement was stored. A `BEGIN`, `COMMIT` or `ROLLBACK` statement sent this
+way with only `commit` or `rollback` is still refused before it runs. A `StreamQuery` that fails after opening such a transaction rolls it back
+(issue #14203).
+
 A record that a `BeforeRecordCreateListener` or a `BeforeRecordUpdateListener` vetoed was refused on purpose, and the replies say so
 instead of reporting it as written. The bulk inserts (`BulkInsert`, `InsertStream`, `InsertBidirectional`) count it as `ignored`, and a
 vetoed update under `CONFLICT_UPDATE` does not insert a second record for the key. `UpdateRecord` answers `success = false` and
@@ -86,6 +93,8 @@ of a vetoed edge failed with `INTERNAL` carrying the text of a `NullPointerExcep
 A request that carries a transaction id (`TransactionContext.transaction_id`) runs in the transaction's own database. _(Since v26.12.1)_ The server refuses, with `INVALID_ARGUMENT`, a request that also names another database than the one the transaction was begun on, and the message names both. The names checked are the request's `database`, `TransactionContext.database`, `InsertOptions.database` and the database of the first `InsertChunk` or `Start` message of the insert streams. A blank name is accepted: the transaction id alone selects the database. A refused `CommitTransaction` or `RollbackTransaction` leaves the transaction open. The HTTP API refuses the same mix-up with `Invalid transactional context (different db)`.
 
 NOTE: Before v26.12.1 such a request ran silently in the transaction's database and answered `success = true`, while the database it named was not touched.
+
+_(Since v26.12.1.)_ `CreateRecord` honors the `rollback` flag of its `TransactionContext`, as `UpdateRecord` and `DeleteRecord` do. When the call has to open a transaction of its own (no `transaction_id`), `rollback = true` discards the new document, vertex or edge instead of committing it, and the reply still carries the RID the record would have had. Before, the flag was ignored and the record was stored (issue #14199).
 
 [[grpc-graph-batch-load]]
 ====== Graph batch load
@@ -541,6 +550,15 @@ A `timestamp_value` tagged `datetime`, or with no tag, is still an instant, with
 datetime: the openCypher equality matched no row, the property was stored as a `DATETIME`, and `RETURN $p` came back tagged
 `datetime` (issue #11956).
 
+_(Since v26.12.1)_ A date value that cannot be read or stored is a mistake of the request and is answered `INVALID_ARGUMENT`:
+text that is not a date sent for a `DATE`, `DATETIME`, `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` property in
+`CreateRecord` or `UpdateRecord`, a `timestamp_value` too large to be a date (as a parameter or as a property value), and a
+text date the property cannot hold, such as the year 2500 in a `DATETIME_NANOS` property. A `DATETIME_SECOND` or
+`DATETIME_MICROS` property holds the year 2500 and stores it as sent. Before, unreadable text and an out-of-range timestamp
+were answered `INTERNAL`, a very large `timestamp_value` could be stored as another date, and `CreateRecord` and
+`UpdateRecord` stored a text date past 2262-04-11 in a `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` property as
+that day. Values already stored that way are not changed (issue #14133).
+
 _(Since v26.12.1)_ A `decimal_value` is bounded, the same way a number in an HTTP JSON request is: its `scale` must be between
 -2000 and 2000, and its `unscaled_bytes` may not be longer than 512 bytes (about 1,000 digits). A decimal sent as a
 `string_value` into a `DECIMAL` property has the same scale limit, and its text may not be longer than 4,096 characters. A value
@@ -659,8 +677,20 @@ The change is wire-compatible: older clients ignore the new fields.
 | `InsertOptions` | Transaction mode, conflict handling, and batch size configuration
 |===
 
+_(Since v26.12.1.)_ The database of an insert call can be named in the `database` field of the message that opens it: `BulkInsertRequest.database`,
+`InsertChunk.database` (first chunk) or `Start.database` (`InsertBidirectional`). It takes precedence over `InsertOptions.database`,
+which remains the fallback when the message's own field is empty. Inside a transaction, every database the request names must still be the
+transaction's own (issue #14284).
+
 A row that cannot be applied does not fail the call: it is counted in `failed` and reported as an `InsertError`, and the
 rest of the batch still goes in.
+
+_(Since v26.12.1.)_ The `errors` list of an `InsertSummary` and of an `InsertBidirectional` acknowledgement holds the first
+failed rows only: at most 1000 row errors and 1 MB of them, each message cut to about 6 KB, so that the summary of a load with
+many bad rows stays below the 4 MB a default gRPC client accepts. `failed` still counts every failed row, so `failed` greater
+than the number of row errors listed means the list was cut. A transaction-level error (`row_index` -1) is always listed.
+Before, the list held one error per failed row, and a load with about 25,000 failed rows answered a summary the client
+refused with `RESOURCE_EXHAUSTED`, although the good rows had been committed (issue #14205).
 
 Under `PER_BATCH` a batch is `server_batch_size` rows of the stream, whatever the size of the chunks the client sends:
 a batch can span several chunks, and several batches can be committed inside one chunk. When a commit fails (a
@@ -675,6 +705,17 @@ chunks smaller than `server_batch_size` ran as one transaction and a failure rol
 committed inside a failing chunk were stored but not counted as inserted, so a client retrying the rows reported as not
 inserted could duplicate them (issue #12130). A client that replays a failed `InsertBidirectional` chunk whole can
 still duplicate the rows the acknowledgement reported as inserted: replay only the rest (issue #12576).
+
+`BulkInsert` follows the same counting once it has stored something. Under `PER_BATCH` or `PER_ROW`, when a failure comes
+after rows of the request were committed, the call succeeds and answers an `InsertSummary`: `inserted` and `updated`
+count what is stored, `failed` counts the rows lost with the failed transaction and the rows never reached, and an
+`InsertError` with `row_index` `-1` gives the cause. Check `failed` even when the call succeeds (the Java client's
+`insertBulk` returns this summary without throwing), and do not resend the whole request, which would insert the stored
+rows again. When no row of the request was committed (always the case under `PER_REQUEST`, the default, under
+`PER_STREAM` and inside a client transaction), the failure ends the call with an error status, for example
+`ALREADY_EXISTS` for a duplicated key found at commit. A call stopped with `terminate query` ends with an error status
+whatever it committed before. _(Since v26.12.1.)_ Before, a failure after a commit also ended with an error status, which
+carried no counts although the rows committed earlier were stored (issue #14286).
 
 An edge row is checked before anything of it is stored: an `out` or `in` that names a record which does not exist, or a
 record that is not a vertex, fails the row, and no edge record is left behind. Under `NONE` each edge row runs in a
