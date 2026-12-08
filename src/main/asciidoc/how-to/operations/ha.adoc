@@ -585,9 +585,10 @@ the database on every member and then failed on the removed node, and a security
 on the node that answered the request.)_
 
 [[ha-read-consistency-startup]]
-_(Since v26.12.1.)_ A node that is starting is in a similar position until its HA plugin has started Raft and wrapped every database: its HTTP server already answers, but its databases are plain copies, as the crash recovery left them on disk, that the Raft log has not been replayed over.
+_(Since v26.12.1.)_ A node that is starting is in a similar position until its HA plugin has started Raft and wrapped every database: its HTTP and gRPC servers already answer, but its databases are plain copies, as the crash recovery left them on disk, that the Raft log has not been replayed over.
 Over HTTP, a read that needs the Raft log (`linearizable`, or `read_your_writes` with an `X-ArcadeDB-Read-After` bookmark) is refused during that window with `503` and `Retry-After: 1`, and so is a `linearizable` read that arrives after the databases are wrapped but before the Raft client of the node exists.
-`eventual` reads, and `read_your_writes` reads without a bookmark, are served as before. The Bolt and Postgres wire protocols and gRPC do not have this refusal yet.
+Over gRPC, while the databases are not wrapped yet, a call that needs the Raft log (`linearizable`, or `read_your_writes` with `x-arcadedb-read-after`) is refused with the status `UNAVAILABLE`, which the Java gRPC client raises as a retryable `NeedRetryException`: this covers queries, commands, streams, the begin of a transaction and the statements of a transaction begun in the window, which stays open after the refusal.
+`eventual` reads, and `read_your_writes` reads without a bookmark, are served as before. The Bolt and Postgres wire protocols do not have this refusal yet.
 _(Before v26.12.1: such a `linearizable` read was served from the plain copy and could miss acknowledged writes, and a later one failed with a `NullPointerException` and `500`.)_
 
 A request without an `X-ArcadeDB-Read-Consistency` header is served at the level of `arcadedb.ha.readConsistency`, read from the configuration of the server (the configuration file, `SET SERVER SETTING`, a system property or an environment variable).
@@ -657,6 +658,7 @@ A commit answers the bookmark that covers it, so a client can send it back as `x
 The consistency applies to every statement the call runs: unary and streamed queries, and statements of an open transaction.
 A call without metadata uses the server's `arcadedb.ha.readConsistency`, as an HTTP request without headers does.
 A value that is not a number, or not one of the three levels, is refused with `INVALID_ARGUMENT`.
+A node that is still starting refuses with `UNAVAILABLE` the calls it cannot answer at their level yet, see <<ha-read-consistency-startup,reads on a starting node>>.
 _(Since v26.12.1: gRPC calls answered no bookmark, ignored both request keys, and did not apply `arcadedb.ha.readConsistency`, so a read on a replica right after a commit could miss it.)_
 
 ===== Load Shedding and Backpressure
