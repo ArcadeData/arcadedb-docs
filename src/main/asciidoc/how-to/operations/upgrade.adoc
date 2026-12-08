@@ -10,6 +10,13 @@ The migration is transparent and happens lazily on first open, so the only opera
 This section lists behavior changes that may require action when upgrading.
 
 [discrete]
+====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
+
+*Impact:* none for existing queries and databases. `FACETS`, `TERMS`, `TOP`, `RANGES`, `HISTOGRAM`, `HIERARCHY`, `DISTINCT`, `STATS` and the other keywords of the clause are also valid identifiers, so existing schemas and statements keep parsing; an alias named `unwind` or `timeout` is the only case that needs back-ticks. A database gets a `columnar/` directory next to its files only when you create a `COLUMNAR` index, and only the types that have one pay the write overhead (about 6% for inserts and 10% for updates). Eligible `GROUP BY` queries on a property with a `COLUMNAR` index are answered from the index from then on, with the same result.
+
+*Action:* none. To use the feature, see <<raf,Real-time Aggregated Facets>> and the <<sql-facets,`FACETS` clause>>. To turn the `GROUP BY` acceleration off, set `columnar.groupByAcceleration` to `false`.
+
+[discrete]
 ====== 26.12.1 - With the `groovy` Gremlin engine, statements are sent as commands
 
 With `arcadedb.gremlin.engine` set to `groovy`, every Gremlin statement runs as a Groovy script and counts as one that may write, a plain traversal such as `g.V().count()` included. With `auto`, only a statement the `gremlin-lang` grammar cannot read runs as Groovy. Any other one runs on the `gremlin-lang` engine, and an error it meets is the answer of the request. The default `java` engine is unchanged.
@@ -229,6 +236,15 @@ Fifteen `text.*` functions, documented as APOC compatible, answered differently 
 *Action:* escape the regular-expression characters of the delimiter (`'\\.'` for a dot) or use the openCypher `split()` and `replace()`, write `text.jaroWinklerDistance(a, b) < 0.15` for `> 0.85`, pass the values of `text.format()` as a list, and regenerate the values made with the changed functions.
 
 [discrete]
+====== 26.12.1 - `text.*` and `map.mergeList()` refuse a value of the wrong type, and `CALL util.validate()` returns no value
+
+Where they expect a string, many `text.*` functions turned a number or a boolean into its text (`text.capitalize(false)` gave `'False'`), and `map.mergeList()` skipped an element that is not a map (issue #13812). They now fail with an error such as `Type mismatch: text.capitalize() expects a STRING argument but got BOOLEAN`, in openCypher and in SQL. A `null` is accepted as before. `CALL util.validate(...)` returned one row holding `true` and is now a void call, as in APOC (issue #13798). `util.validatePredicate()` is unchanged.
+
+*Impact:* a query that passed another type, such as a numeric property or a list of numbers to `text.join()`, now fails. A statement that ends with `CALL util.validate(...)` returns no rows. A `CALL util.validate(...)` with `YIELD value` still returns one row holding `true` when the check passes.
+
+*Action:* convert the value first, with `toString()` or `toStringList()` in openCypher and `.asString()` in SQL. Use `util.validatePredicate()` where you need the `true`. See <<ext-fns-text,Text Functions>> and <<util-validate,util.validate()>>.
+
+[discrete]
 ====== 26.12.1 - `create.vNode`, `create.vRelationship`, the `meta.*` procedures and `path.slice()` answer what APOC answers
 
 These functions and procedures, documented as APOC compatible, now answer what APOC 5.26 answers (issue #12109):
@@ -305,6 +321,33 @@ A label predicate (`x:Label`, `x IS Label`) is a test for a node or a relationsh
 *Action:* rename variables and aliases called `inf`, `infinity` or `nan`, remove number suffixes, and test labels only on values that are nodes or relationships (`null` still gives `null`). See <<cypher-number-literals,number literals>> and <<cypher-label-predicates,label predicates>>.
 
 [discrete]
+====== 26.12.1 - An openCypher `WHERE` inside a quantified relationship is applied
+
+The inline `WHERE` of a quantified relationship, such as `+-[r:KNOWS WHERE r.since < 2011]->{1,4}+`, was ignored (issue #14345): every path matched, with every quantifier and in every direction. It now filters every relationship of the repetition, as it does on a plain relationship and inside a quantified group. See <<cypher-gql-conformance-patterns,Graph pattern matching>>.
+
+*Impact:* such a query returns fewer rows and counts, and a `SET` or `DELETE` after the `MATCH` touches only the paths that satisfy the predicate.
+
+*Action:* check data written by a statement of this shape: it may have changed more than intended.
+
+[discrete]
+====== 26.12.1 - openCypher `WITH *` with an aggregation groups by the variables in scope
+
+`WITH *, count(*) AS c`, and the same with `sum()`, `collect()` or any other aggregation, grouped by nothing and answered one row for its whole input, with the variables of the star `null` (issue #13879). The star now stands for every variable in scope, which become the grouping keys, as in Neo4j and in `RETURN *, count(*)`. See <<cypher-with,WITH>>.
+
+*Impact:* such a query returns one row per group instead of a single row. An alias that repeats a variable in scope is now refused, and so is the aggregation when the variables in scope are only known at run time.
+
+*Action:* for one total over the whole input, leave out the star: `WITH count(*) AS c`.
+
+[discrete]
+====== 26.12.1 - An openCypher quantified path pattern does not reuse a relationship, named or not
+
+In a quantified path pattern whose inner relationship has no variable (`+((x)-[:R]->(y)){1,2}+`), the matched relationships did not count for relationship uniqueness, so a later group or hop of the same `MATCH` could walk one of them again (issue #14097). A relationship is now matched at most once per `MATCH`, as when the inner relationship is named and as in Neo4j.
+
+*Impact:* such a query returns fewer rows and lower counts, and no path that walks a relationship twice.
+
+*Action:* none, unless a query relied on the old answer.
+
+[discrete]
 ====== 26.12.1 - In an openCypher type predicate and property type constraint, `INT` is the 64-bit `INTEGER`
 
 `x IS :: INT` and `x IS TYPED INT` read `INT` as `INT32` and were false for every integer a Cypher expression produces, which is always 64-bit (issue #14314). `INT` is now a synonym of `INTEGER`, as in Neo4j, so `1 IS :: INT` is true. `INT32` and `INTEGER32` still name the 32-bit integer, and so does the coordinate type of a vector (`VECTOR<INT>(n)`). See <<cypher-is-typed,IS TYPED data types>>.
@@ -321,6 +364,42 @@ A label predicate (`x:Label`, `x IS Label`) is a test for a node or a relationsh
 *Impact:* a key, an id or a comparison built from `toString()` of a time or a datetime changes (`'10:00'` becomes `'10:00:00'`). A temporal value that a query returns, over HTTP or SQL, keeps its text, and string concatenation with a temporal is unchanged.
 
 *Action:* regenerate or normalize stored text that was made with `toString()` of a time or a datetime.
+
+[discrete]
+====== 26.12.1 - openCypher `point()` of a map with a `null` value returns `null`
+
+openCypher `point()` ignored a `null` `z`, `height` or `crs`, or a `null` under an unknown key, and still built a point, while `srid: null` raised an error (issue #14064). A `null` under any key of the map now returns `null`, as in Neo4j.
+
+*Impact:* a query that builds a point from an optional property, such as `point({x: n.x, y: n.y, z: n.z})`, returns `null` for a record without that property, where it returned a 2D point.
+
+*Action:* leave the missing component out of the map, for example with `CASE WHEN n.z IS NULL THEN point({x: n.x, y: n.y}) ELSE point({x: n.x, y: n.y, z: n.z}) END`. See <<cypher-sql-bridge,openCypher `point()`>>.
+
+[discrete]
+====== 26.12.1 - openCypher `vector.similarity.cosine()` returns `(1 + cosine) / 2`, as Neo4j does
+
+`vector.similarity.cosine(a, b)` returned the raw cosine, in [-1, 1], while Neo4j and the score of a `COSINE` vector index use `(1 + cosine) / 2`, in [0, 1]. It now returns the latter (issue #14116).
+
+*Impact:* the ranking is unchanged, the values are not: orthogonal vectors score 0.5 instead of 0, opposite vectors 0 instead of -1, and a zero or empty vector 0.5 instead of 0. A threshold written against the old values lets more rows through. SQL `vector.cosineSimilarity()` is unchanged.
+
+*Action:* convert a threshold with `(1 + old) / 2` (`> 0.6` becomes `> 0.8`) and recompute stored scores. A threshold ported from Neo4j needs no change. See <<vector-cosinesimilarity-ext,vector.cosinesimilarity()>>.
+
+[discrete]
+====== 26.12.1 - openCypher trim functions with an empty trim string no longer remove whitespace
+
+`ltrim(s, '')`, `rtrim(s, '')`, `btrim(s, '')` and `trim(BOTH '' FROM s)` removed whitespace, as the forms without a trim string do. As in Neo4j, the first three now return `s` unchanged, and the `FROM` form with an empty trim string is a client error (issue #13949).
+
+*Impact:* a query that passes an empty string, from a parameter or a property, now keeps the whitespace, or in the `FROM` form fails with an argument error naming `trimCharacterString` (HTTP `400`).
+
+*Action:* to remove whitespace, leave the trim string out: `trim(s)`, `ltrim(s)`, `trim(LEADING FROM s)`. See <<cypher-trim,trim()>>.
+
+[discrete]
+====== 26.12.1 - openCypher `distance()` of two points answers what `point.distance()` answers
+
+`distance(p1, p2)` is Neo4j's old name of `point.distance()`, but it ran the SQL `geo.distance()`, which reads every point as longitude/latitude on a sphere of radius 6,371 km and drops the third coordinate (issue #12604). For two points it now returns what `point.distance()` returns: the Euclidean distance of two Cartesian points, or the meters between two WGS-84 points on Neo4j's Earth radius (6,378,140 m), including the `height` of WGS-84-3D points. A geographic point mixed with a Cartesian one, or a 2D point with a 3D one, gives `null`. The SQL functions and `distance()` of WKT strings are unchanged.
+
+*Impact:* geographic distances from `distance()` are about 0.11% longer, so a filter such as `WHERE distance(a, b) <= 1000` can change for points near the limit. Points built with `x`/`y` and no geographic `srid` or `crs`, such as `point({x: 2.35, y: 48.86})`, are Cartesian, so their distance is no longer in meters.
+
+*Action:* for longitude/latitude data, build the points with `point({longitude: ..., latitude: ...})`. See <<cypher-sql-bridge,SQL Function Bridge>>.
 
 [discrete]
 ====== 26.12.1 - openCypher `sum()` of integers past the 64-bit range is a `long overflow`, not a `DECIMAL`
@@ -627,7 +706,7 @@ A materialized view or a continuous aggregate stores its `SELECT` as text. Earli
 [discrete]
 ====== 26.12.1 - Bolt enforces the access mode and `tx_timeout`, and `DISCARD n` discards `n` records
 
-A write in a READ transaction or a READ auto-commit query (`session.executeRead`, a READ session) is refused with `Neo.ClientError.Statement.AccessMode`. The `tx_timeout` a driver sends (`TransactionConfig.withTimeout()`) bounds the explicit transaction or the auto-commit query, failing with `Neo.ClientError.Transaction.TransactionTimedOut`. `DISCARD n` discards the next `n` records and keeps the result open while records remain (issue #11392).
+A write in a READ transaction or a READ auto-commit query (`session.executeRead`, a READ session) is refused with `Neo.ClientError.Statement.AccessMode`. The `tx_timeout` a driver sends (`TransactionConfig.withTimeout()`) bounds the explicit transaction or the auto-commit query, failing with `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. `DISCARD n` discards the next `n` records and keeps the result open while records remain (issue #11392).
 
 *Impact:* code that wrote inside `executeRead`, or whose transactions ran longer than the timeout it declared, now fails. A client that relied on `DISCARD n` discarding the whole result gets `has_more = true` back.
 

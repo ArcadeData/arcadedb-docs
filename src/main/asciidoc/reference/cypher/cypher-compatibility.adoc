@@ -335,8 +335,24 @@ RETURN all(x IN list WHERE x IS NOT NULL) AS c  // false: a definite mismatch al
 ----
 
 Evaluation order is not specified for `AND` / `OR`, so ArcadeDB evaluates the operand that cannot run a subquery
-(`COUNT { }`, `EXISTS { }`, `COLLECT { }`, a pattern predicate) first, and skips the subquery when the other operand
-already decides the result. Do not rely on left-to-right order to guard an operand that can raise an error.
+(`COUNT { }`, `EXISTS { }`, `COLLECT { }`, a pattern predicate, a pattern comprehension, `shortestPath()`) first, and
+skips the subquery when the other operand already decides the result. Do not rely on left-to-right order to guard an
+operand that can raise an error.
+
+_(Since v26.12.1.)_ When both operands run a subquery or a pattern, the one that walks less goes first, whichever side
+it is written on: each subquery or pattern counts as one, plus one for each relationship it matches. A variable-length
+relationship counts for the hops it can take, at most 4, and operands combined by an inner `AND` / `OR` add up. The
+count comes from the query text, not from the data, so two operands with the same count run in the order written: put
+first the one that more often decides the result.
+
+[source,cypher]
+----
+MATCH (p:Person)
+WHERE EXISTS { (p)-[:FRIEND]->()-[:WORKS_AT]->(:Company {name: 'Arcade'}) }   // counts 3: runs second
+   OR EXISTS { (p)-[:WORKS_AT]->(:Company {name: 'Arcade'}) }                 // counts 2: runs first
+RETURN p
+----
+
 `coalesce()` stops at its first non-null argument: later arguments are not evaluated.
 
 [[cypher-datetime-identity]]
@@ -356,6 +372,10 @@ As in Neo4j, `datetime()`, `date()`, `time()`, `localdatetime()` and `localtime(
 instant for the whole statement, however many rows it produces, and so does the time zone form, such as
 `datetime('UTC')` or `date('Europe/Rome')`. Use `datetime.realtime()` (and the other `.realtime()` functions) to read
 the clock again at each call.
+
+_(Since v26.12.1.)_ The clock functions read UTC, as Neo4j does, whatever the time zone of the host is: `datetime()` answers
+`2026-11-29T22:28:47.715Z` with a `timezone` of `Z`, and `date()`, `localtime()` and `localdatetime()` answer the UTC day
+and wall time. Before v26.12.1 they read the time zone of the host.
 
 _(Since v26.12.1.)_ `datetime.transaction()` (and `date`, `time`, `localtime`, `localdatetime`) returns the instant
 pinned for the whole transaction: the same value in every statement of an explicit transaction, until the transaction is
@@ -627,6 +647,37 @@ RETURN p    // the path through M1, even when another path of the same length ex
 The predicate is applied to the top-level `AND` conjuncts that read the path variable and otherwise only variables bound
 before the pattern. When such a predicate is present, the search can grow exponentially with the path length, so the
 command timeout applies. Without a predicate on the path, the faster plain search is used.
+
+===== shortestPath() and the Relationship Variable
+
+When the relationship of a `shortestPath()` or `allShortestPaths()` pattern is variable-length and has a variable, the
+variable is the list of the relationships of the path found, in path order, so it can be used after the MATCH like any
+other list. `allShortestPaths()` binds one list per path.
+
+[source,cypher]
+----
+MATCH p = shortestPath((a:City {name:'Rome'})-[r:ROAD*]->(b:City {name:'Oslo'}))
+RETURN size(r), [x IN r | x.km]    // the hop count and the distance of each hop
+----
+
+A `WHERE` conjunct that reads the variable limits the search, as one that reads the path variable does (see the previous section): the answer is
+the shortest path whose relationships pass the test, not the first shortest path tested afterwards.
+
+[source,cypher]
+----
+MATCH p = shortestPath((a:City {name:'Rome'})-[r:ROAD*]->(b:City {name:'Oslo'}))
+WHERE all(x IN r WHERE x.km < 500)
+RETURN length(p)
+----
+
+The relationship variable cannot be a name that an earlier clause, or an earlier pattern of the same `MATCH`, already
+bound: the query is refused with `VariableAlreadyBound`, as in Neo4j.
+
+[NOTE]
+====
+*When upgrading to 26.12.1*: before, the relationship variable of `shortestPath()` was left unbound (`null`), and a
+query that reused a bound name for it ran and silently replaced the value (issue #13944).
+====
 
 ===== Self-Loops in Undirected Patterns
 
