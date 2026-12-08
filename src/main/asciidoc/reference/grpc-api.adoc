@@ -705,6 +705,17 @@ committed inside a failing chunk were stored but not counted as inserted, so a c
 inserted could duplicate them (issue #12130). A client that replays a failed `InsertBidirectional` chunk whole can
 still duplicate the rows the acknowledgement reported as inserted: replay only the rest (issue #12576).
 
+`BulkInsert` follows the same counting once it has stored something. Under `PER_BATCH` or `PER_ROW`, when a failure comes
+after rows of the request were committed, the call succeeds and answers an `InsertSummary`: `inserted` and `updated`
+count what is stored, `failed` counts the rows lost with the failed transaction and the rows never reached, and an
+`InsertError` with `row_index` `-1` gives the cause. Check `failed` even when the call succeeds (the Java client's
+`insertBulk` returns this summary without throwing), and do not resend the whole request, which would insert the stored
+rows again. When no row of the request was committed (always the case under `PER_REQUEST`, the default, under
+`PER_STREAM` and inside a client transaction), the failure ends the call with an error status, for example
+`ALREADY_EXISTS` for a duplicated key found at commit. A call stopped with `terminate query` ends with an error status
+whatever it committed before. _(Since v26.12.1.)_ Before, a failure after a commit also ended with an error status, which
+carried no counts although the rows committed earlier were stored (issue #14286).
+
 An edge row is checked before anything of it is stored: an `out` or `in` that names a record which does not exist, or a
 record that is not a vertex, fails the row, and no edge record is left behind. Under `NONE` each edge row runs in a
 transaction of its own, committed with the row and rolled back when it fails. `CreateRecord` of an edge answers
