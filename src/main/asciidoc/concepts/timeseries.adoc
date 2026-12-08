@@ -324,6 +324,14 @@ so a delete holds no more memory than one row. A
 for a retention pass, for as long as that takes. Under HA the sealed file of each shard a delete changed is shipped to the followers whole, as a retention
 pass ships it, so the cost of a small delete on a shard with a very large sealed file is the size of that file.
 
+_(Since v26.12.1, issue #13344)_ A `DELETE FROM`, a `TRUNCATE TYPE` or a retention pass that finds a shard of the type being
+compacted, merged or downsampled waits for that rewrite to finish before it removes anything, and while it works, a compaction,
+merge or downsampling of the type waits for it. Under HA the leader opens the replication session only after that wait, so the
+other commits of the database are not held up by it. Before, the session was opened first, and every commit on the leader could
+wait behind it for up to `arcadedb.ha.quorumTimeout` (10 seconds by default). A rewrite that the delete waits for, and the delete
+itself, verify the blocks they keep, as described in <<timeseries-damaged-block-rewrites,Damaged Blocks and Rewrites of the
+Sealed File>>.
+
 [NOTE]
 ====
 A delete (`DELETE FROM` and `TRUNCATE TYPE`) marks the time range it removed samples from on every
@@ -1753,6 +1761,22 @@ The report carries `totalTimeSeriesTypes`, `totalTimeSeriesShards`, `totalTimeSe
 `totalTimeSeriesSealedBlocks` alongside the findings, so a clean result can be told apart from a pass that never ran.
 Findings appear in `warnings` with the offending type named in `corruptedTimeSeries`; repairs are counted in
 `repairedTimeSeries` and listed in `timeSeriesRepairs`.
+
+[[timeseries-damaged-block-rewrites]]
+===== Damaged Blocks and Rewrites of the Sealed File
+
+_(Since v26.12.1, issue #13173)_ Retention, delete, compaction, merge, downsampling and the repair of an interrupted
+compaction all rewrite the sealed file of a shard. Each of them verifies the CRC32 of every block it keeps or rebuilds.
+If a block does not match, the operation fails with `CRC mismatch in sealed store block at offset ...`, the live sealed
+file is left as it was, and the block keeps failing its CRC when it is read. Before, a block that was only copied got a
+new CRC computed over the damaged bytes, so the damage could no longer be detected and queries could return wrong values
+with no error.
+
+Until the damage is repaired, a rewrite of that shard that has to keep the block keeps failing. A block that a delete or
+retention removes whole is not verified, so it does not stop the operation. If the damage is met while an interrupted
+compaction is being repaired at database open, the database opens but the storage of that type is reported unavailable,
+as described under <<timeseries-integrity,Integrity Checking>>. `CHECK DATABASE` lists the damaged blocks of a type whose
+storage is available.
 
 ==== Comparison with Other TimeSeries Databases
 
