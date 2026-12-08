@@ -483,6 +483,12 @@ Neo4j. When the variables in scope are only known at run time (after `CALL ... Y
 no signature declares), the star is resolved while the query runs, and an aggregation over it is refused: list the
 grouping keys explicitly. _(Since v26.12.1: before, the items after the star were dropped.)_
 
+The variables named inside a quantified path pattern are in scope too, each bound to a list:
+`+MATCH ((a:Person)-[:KNOWS]->(b:Person)){1,3} RETURN *+` answers `a` and `b`. A statement that names no variable at all,
+such as `+MATCH ((:Person)-[:KNOWS]->(:Person)){1,3} RETURN *+`, is refused with `NoVariablesInScope`. _(Since v26.12.1:
+before, `RETURN *` was also refused when the variables inside the quantified path pattern were the only ones the
+statement named, issue #13886.)_
+
 NOTE: `RETURN *` returns the variables in scope sorted by name, as Neo4j does: the `RETURN *` example above answers `a`, `b`, `r`.
 The columns announced for a result with no rows (the Bolt `fields`) are in the same order. In `RETURN *, expr AS alias`
 the star's variables come first, sorted, and the explicit items follow in the order written. _(Since v26.12.1: before,
@@ -546,6 +552,10 @@ CREATE (a)-[:KNOWS {since: 2024}]->(b)
 // Create chained paths
 CREATE (a:Person {name: 'A'})-[:KNOWS]->(b:Person {name: 'B'})-[:KNOWS]->(c:Person {name: 'C'})
 ----
+
+As in `MATCH`, a `CREATE` pattern can be assigned to a <<cypher-named-paths,path variable>>. A pattern with no relationship
+binds a zero-length path: `CREATE p = (a:Person {name: 'Alice'}) RETURN length(p), nodes(p)` returns `0` and a list holding the
+new node. _(Since v26.12.1, issue #14182; before, `p` was `null` for a pattern with no relationship.)_
 
 NOTE: A property value follows the same rule as <<cypher-set,`SET`>>: it must be a scalar, a list of
 scalars, or a `point()` value.
@@ -613,6 +623,10 @@ value that is null`, on nodes and relationships alike. A relationship endpoint b
 that found nothing, fails the statement as in <<cypher-create,`CREATE`>>. Both match Neo4j _(since v26.11.1; before,
 only the literal `null` was refused, a null from a variable created a node without the property, and a null endpoint
 silently dropped the row)_.
+
+Over Bolt the refusal is `Neo.ClientError.Statement.SemanticError` for all three cases (a null literal, a null from a
+parameter or variable, and a null relationship property), as in Neo4j _(since v26.12.1; before, `ArgumentError` for a
+null met at run time and `SyntaxError` for the literal)_. In the Java API the exception is `CommandSemanticException`.
 
 Like `MATCH`, `MERGE` can name the path it matched or created. The path spans the whole pattern, so
 `length()`, `nodes()` and `relationships()` report what they would for the equivalent `MATCH`, whether or
@@ -898,6 +912,10 @@ NOTE: _(Since v26.12.1)_ These two failures are client errors, as in Neo4j, not 
 
 NOTE: _(Since v26.12.1)_ The same error is raised when the deleted node or relationship is reached through another variable, a list, a map or a path the row still holds, for example `MATCH (n:A) WITH n, collect(n) AS ns DELETE n UNWIND ns AS m RETURN m.x`, a relationship removed by `DETACH DELETE` and held in `collect(r)` or in a path, or a record deleted inside a `FOREACH` body. A property read, `keys()`, `properties()`, `labels()` or a map projection of it fails, while `size()` of the list and `type()` of a deleted relationship keep working, and the elements that were not deleted are read as usual. Up to 26.11.1 such a read answered the values the entity had before the delete (issue #12548).
 
+NOTE: _(Since v26.12.1)_ A node or relationship that a `CALL { ... }` body deletes is deleted for the outer query too. After `MATCH (a:A) CALL { WITH a DELETE a }`, reading a property of `a`, `keys(a)`, `labels(a)` or setting a property on it fails with the same error and the statement rolls back, while `id(a)`, and `type(r)` of a deleted relationship, still answer. Up to 26.11.1 `labels(a)` answered the old labels and the statement committed, and the other accesses failed with a record-not-found error (issue #14547).
+
+NOTE: _(Since v26.12.1)_ A deleted path stays a path. After `MATCH p = (:A)-->() DELETE p` (or `DETACH DELETE p`), `length(p)`, `nodes(p)`, `relationships(p)` and `RETURN p` still answer, while reading a property of one of its nodes or relationships fails with the same error. In a JSON response the deleted nodes and relationships of the path show as `<deleted>`. Up to 26.11.1 the three functions failed with a type mismatch error and the statement rolled back, and `RETURN p` answered the string `<deleted>` (issue #14545).
+
 NOTE: _(Since v26.12.1)_ `id()` and `elementId()` of a node or relationship deleted earlier in the same statement answer the id it had, as in Neo4j, so `MATCH ()-[r:R]->() DELETE r RETURN id(r)` returns the id of the removed relationship. This also holds through another variable, a list or a path the row still holds, and for `node.id()` and `rel.id()`. The id of a lightweight edge is still `null`, as it is before the delete. Up to 26.11.1 these functions answered `null` (issue #13582).
 
 NOTE: _(Since v26.12.1)_ A `DETACH DELETE` that follows a relationship pattern (`MATCH (a)-[r]->(b) DETACH DELETE a, b`, directly, behind a `WITH` that neither aggregates nor sorts, or inside a `FOREACH` or `CALL { ... }` body) reads every matched row into memory before the first deletion, so removing the relationships of `a` cannot cut short the walk of `a`'s relationships. The rows count against the query memory limits (`queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`): past them the statement fails and nothing is deleted. A plain `DELETE`, a `DETACH DELETE` of the matched relationship variables only, and a `DETACH DELETE` after a node-only `MATCH` are not read first by this rule (a delete of a relationship can be, see the next note). Up to 26.11.1 such a statement could silently process only part of the rows once `a` had more than about 100 relationships, so it deleted, set or returned only some of the matched nodes (issue #12254).
@@ -1090,6 +1108,22 @@ MERGE (x)-[:S]->(c:C) DETACH DELETE x`) failed with HTTP `404` on the node the f
 of the second example kept reading the nodes the rows not pulled yet had not deleted, and answered 12500 instead of 0 once
 more than about 200 nodes were deleted (issue #14502).
 
+The body of a `FOREACH` after such a `MERGE` is ordered the same way. _(Since v26.12.1)_ A body that deletes, or that
+creates something the `MERGE` can match (a node with a label that a single-node `MERGE` names, any node when it names no
+label, or a relationship of a type that a path `MERGE` names), gets the barrier too:
+
+[source,cypher]
+----
+// 101 rows, and 102 :T nodes: every row MERGEs the same node first, then each row creates one more.
+UNWIND range(1, 101) AS i
+MERGE (n:T {k: 'c'})
+FOREACH (_ IN [1] | CREATE (:T {k: 'c'}))
+RETURN count(*)
+----
+
+Up to 26.11.1 the `MERGE` of the rows after the first 100 also matched the nodes the `FOREACH` of the earlier rows had
+created, so the example answered 201 rows and left 202 nodes, and with 110 rows it left more than 100,000 (issue #14473).
+
 Any other read of the graph that runs per row after a `DELETE` gets the barrier too. _(Since v26.12.1)_ That is a `MATCH`
 inside a `CALL { ... }` body, an `EXISTS { ... }`, `COUNT { ... }` or `COLLECT { ... }` subquery, a pattern predicate and a
 pattern comprehension, wherever they appear (`WITH`, `WHERE`, `RETURN`, `ORDER BY`), and the lookup of a `MERGE`. A
@@ -1173,6 +1207,10 @@ of the example returned 100, the rows of a pattern `MERGE ... ON MATCH SET` that
 held before a later row wrote it, and a `FOREACH` followed by a `RETURN` or a `WITH` streamed its rows (issues #12656
 and #13141).
 
+This includes an aggregation that groups by the written node. _(Since v26.12.1)_ In
+`MATCH (n:T) UNWIND range(1, 250) AS i SET n.v = i WITH n, sum(n.v) AS s RETURN s`, with one `:T` node, every row is
+written before `sum()` reads, so `s` is 62500 (250 times 250). Up to 26.11.1 it was 42500 (issue #15218).
+
 A write is also seen through every other binding of the written node or relationship. _(Since v26.12.1)_ A list or a
 map that holds it, and an outer variable whose node a `FOREACH` body wrote through a `MERGE` alias, read the new value:
 `WITH collect(a) AS ns FOREACH (n IN ns | SET n.v = 1) UNWIND ns AS m RETURN m.v` returns the new value. A node or
@@ -1205,6 +1243,8 @@ WITH expression [AS alias] [, expression [AS alias] ...]
 [SKIP n]
 [LIMIT n]
 ----
+
+NOTE: _(Since v26.12.1, issue #14026)_ An item of `WITH` that is not `*`, a variable or a map projection of a variable (`WITH n {.name}`) must have an alias, as in Neo4j. `WITH n.id`, `WITH 1`, `WITH $p`, `WITH [n.id]`, `WITH DISTINCT n.id`, `WITH n:Label` and `WITH count(n)` are refused with `Expression in WITH must be aliased (use AS)`; write `WITH n.id AS id`. The rule applies to every `WITH`, including those in `UNION` branches and in `CALL { }` bodies. Before v26.12.1 only the aggregation case was refused, and any other unaliased item was accepted and its column silently dropped.
 
 *Examples:*
 
@@ -1253,7 +1293,17 @@ MATCH (p:Person)
 WITH *
 WHERE p.age > 30
 RETURN p.name
+
+// WITH * with an aggregation: one row per person
+MATCH (p:Person)-[:ACTED_IN]->(:Movie)
+WITH *, count(*) AS movies
+RETURN p.name, movies
 ----
+
+`WITH *` combined with an aggregation groups by every variable in scope, as `RETURN *, count(*)` does. An alias that
+repeats one of those variables (`WITH *, count(*) AS p`) is refused as a column defined twice, and when the variables in
+scope are only known at run time (see <<cypher-return,RETURN>>) the grouping keys must be listed explicitly.
+_(Since v26.12.1: before, such a `WITH` grouped by nothing and answered a single row with those variables `null`, issue #13879.)_
 
 ---
 
@@ -1504,6 +1554,8 @@ The `EXPLAIN` clause shows the query execution plan without actually executing t
 EXPLAIN query
 ----
 
+_(Since v26.12.1)_ Any whitespace or a comment can separate `EXPLAIN` or `PROFILE` from the statement, so either keyword can be written on a line of its own. Before, only a space was recognized, and a new line or a tab after the keyword was a syntax error.
+
 *Examples:*
 
 [source,cypher]
@@ -1583,6 +1635,8 @@ The `EXPLAIN` of a statement that calls a function that is not a built-in one (a
 
 A query that fails fails under `PROFILE` too, with the same error, and a write that fails is rolled back exactly as it is without `PROFILE`. _(Since v26.11.1)_
 
+Over the HTTP API, the response carries the plan when `PROFILE` is the first word of the command, or when the request sets `profileExecution`. A comment or a `CYPHER 5` prefix written before `PROFILE` leaves the plan out of the response unless `profileExecution` is set.
+
 NOTE: Before v26.11.1 a failing query under `PROFILE` answered no rows and no error: the error only appeared as an `Error:` line of the profile text, and the writes the query made before failing were committed. A client that relied on that line to detect a failure now receives the error itself.
 
 *Syntax:*
@@ -1654,6 +1708,8 @@ A `RETURN *` branch answers the variables in scope, so `MATCH (a) RETURN * UNION
 `DifferentColumnsInUnion`, while `MATCH (a) RETURN * UNION MATCH (a) RETURN a` is accepted. The same rule applies to a
 `UNION` inside `CALL { }` and to the branches of a `WHEN ... THEN ... ELSE` conditional query
 (`DifferentColumnsInConditionalQuery`).
+
+The columns are matched by name, so the queries may list them in a different order: the first query decides the column order of the result, and the rows of the others are lined up to it. `RETURN 1 AS x, 2 AS y UNION RETURN 2 AS y, 1 AS x` answers one row, `{x: 1, y: 2}`. Queries with different column names, or a different number of columns, are refused.
 
 *Examples:*
 
@@ -2051,7 +2107,15 @@ CALL {
 } IN TRANSACTIONS OF 500 ROWS
 ----
 
+`ON ERROR`, added after `IN TRANSACTIONS [OF n ROWS]`, says what a failed batch does. `ON ERROR FAIL`, the default, rolls the batch back and
+fails the statement, while the batches committed before it stay. `ON ERROR CONTINUE` rolls the batch back and runs the next ones,
+and `ON ERROR BREAK` rolls it back and runs no more: under both, the statement succeeds. Its write counters (Bolt
+`summary.counters()`, the HTTP `stats` object) then count only the batches that committed, as on Neo4j.
+_(Since v26.12.1, issue #14090; before, they also counted what a rolled-back batch had written before it failed.)_
+
 NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `begin()`): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException`, answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead.
+
+_(Since v26.12.1, issue #13872)_ The refusal is raised when a row reaches the `CALL`, as in Neo4j, and not when the statement is planned. A statement whose `MATCH` or `UNWIND` yields no row starts no batch and is accepted inside a transaction you opened, for example `MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS` on an empty graph. Whatever the statement wrote before the `CALL` is taken back together with the refused statement.
 
 _(Since v26.12.1, issue #13913)_ A Bolt `BEGIN` whose extra map carries `tx_type: "IMPLICIT"` opens the auto-commit transaction of a single statement, not a transaction you manage, so `IN TRANSACTIONS` runs in it. The neo4j JDBC driver 6.x sends this `BEGIN` for every statement of a connection in auto-commit mode. A `BEGIN` without that type is still refused as described above.
 
@@ -2717,7 +2781,7 @@ The keyword after `SHOW` restricts the list to one type of index, matched agains
 |===
 | Column | Description
 | `id` | A sequence number of the row
-| `name` | The index name
+| `name` | The index name. The index that enforces a uniqueness or node key constraint is listed under the constraint's name, as in Neo4j (_since v26.12.1_; before, it was listed under ArcadeDB's own name, for example `B[id]`)
 | `state` | `ONLINE`, `POPULATING` while the index is being built, or `FAILED` when the index lacks the part of one of the buckets it covers (left by an interrupted rebuild of an earlier version): no query uses it until <<sql-rebuild-index,`REBUILD INDEX`>> repairs it. _(`FAILED` since v26.12.1; before, such an index was listed as `POPULATING` or `ONLINE`.)_
 | `populationPercent` | `100.0` when the index is online, otherwise `0.0`
 | `type` | `RANGE` (an `LSM_TREE` index), `HASH`, `FULLTEXT`, `VECTOR`, `SPARSE_VECTOR` or `POINT` (a geospatial index)
@@ -2730,6 +2794,8 @@ The keyword after `SHOW` restricts the list to one type of index, matched agains
 |===
 
 `YIELD *` adds the columns `trackedSince`, `options`, `failureMessage` and `createStatement`.
+
+_(Since v26.12.1)_ For the index of a constraint, `createStatement` is the `CREATE CONSTRAINT` statement, and `DROP INDEX` with the constraint's name (with or without `IF EXISTS`) is refused with `Unable to drop index: Index belongs to constraint`: use `DROP CONSTRAINT`. `SHOW CONSTRAINTS` gives the same name as `ownedIndex`, and its `options` column holds the `indexProvider` and `indexConfig` of that index.
 
 *Examples:*
 
