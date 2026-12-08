@@ -247,10 +247,11 @@ as a type scan does, as if the delete had committed before the query started _(s
 failed with `RecordNotFoundException`, HTTP `404`)_. A record that a filter of the query reads and finds gone still fails the query.
 
 *Counts during concurrent deletes.* An openCypher count that is answered without building the rows (`EXPLAIN` shows
-`COUNT CHAIN PATHS` or `COUNT ANTI-JOIN CHAIN`), such as `MATCH (:Q)-[r:L]->(:Q) RETURN count(r)`, skips a vertex that another
-transaction deleted and committed after the count scanned it, and counts no path through it, as if the delete had committed
-before the statement started _(since v26.12.1, issue #14052; before, such a count failed with `RecordNotFoundException`, HTTP
-`404`, while another transaction ran `DETACH DELETE`)_.
+`COUNT CHAIN PATHS`, `COUNT ANTI-JOIN CHAIN`, `COUNT PAIR JOIN`, `COUNT STAR JOIN` or
+`COUNT TRIANGLES (CSR sorted intersection, country-partitioned)`), such as `MATCH (:Q)-[r:L]->(:Q) RETURN count(r)`, skips a
+vertex that another transaction deleted and committed between the moment the count found it, in a scan or through an edge, and
+the moment it read it, and counts no path through that vertex _(since v26.12.1, issues #14052 and #14615; before, such a count
+failed with `RecordNotFoundException`, HTTP `404`, while another transaction ran `DETACH DELETE`)_.
 
 [[writes-during-index-ddl]]
 *Writes during an index change.* A SQL write (`INSERT`, `UPDATE`, `DELETE`, `CREATE VERTEX`, `CREATE EDGE`, and the writes of a
@@ -263,6 +264,16 @@ errors, such as a key too large for a page, are not retryable and are reported a
 `ALTER TYPE ... BUCKET +` has just added to an indexed type commits normally, even while the request that added it is still
 open _(since v26.12.1, issue #11835; before, such writes could fail with `400` "Cannot update the index ... because the file is
 invalid" or `500` `IndexException`, although a retry succeeded)_.
+
+An openCypher write statement that reads through an index being created, rebuilt or dropped is refused with the same retryable
+`ConcurrentModificationException`, and one run outside a transaction is retried automatically _(since v26.12.1, issue #14062)_.
+
+*openCypher reads during an index change.* An openCypher `MATCH` answered by an index (an equality or `IN` lookup, a range,
+`ORDER BY ... LIMIT`, `min()`/`max()`, an index join or a `TEXT` index search) does not return a partial result while another
+request creates, rebuilds or drops that index. It either answers in full or fails with a `StaleIndexException`: run the query
+again, and discard any rows it returned before failing. Unlike a SQL `SELECT`, it is not always planned again automatically, so
+an application that changes indexes while it serves queries should retry this error _(since v26.12.1, issue #14062; before, such
+a read could silently return too few rows, or a wrong count, `min()` or `max()`)_.
 
 Using `remote` access all the commands are executed on the server, so out of transaction scope.
 Look below for more information.
