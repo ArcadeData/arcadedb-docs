@@ -15,6 +15,18 @@ When a server becomes unreachable, `RemoteServer` and `RemoteDatabase` refresh t
 
 `RemoteDatabase.begin()` fails over the same way when the server it is connected to cannot be reached: since no transaction exists yet, the begin is sent to another server of the cluster, trying every known server before it tries one again, within the same `arcadedb.ha.errorRetries` budget. It is retried only when the request provably never reached a server. The rest of the transaction (commands, commit and rollback) then goes to the server that began it. With the `FIXED` connection strategy the begin keeps to its server, as every other request does. Before, a `begin()` kept failing with "the server could not be reached" until some other request moved the client to a live server. _(Since v26.12.1.)_
 
+[[remote-transaction-server]]
+A `RemoteDatabase` transaction stays on one server with every connection strategy (`setConnectionStrategy()`): its
+commands, queries, commit and rollback all go to the server that received its `begin()`, because the session of the
+transaction exists on that node only. With `ROUND_ROBIN` (the default) and `FIXED` that is the server the client is
+connected to, and when it is a follower it runs the writes itself and commits them through the cluster. With `STICKY`
+it is the leader, at the leader's own address. A request of an open transaction is never moved to another server, and
+the routes outside a transaction are unchanged: with `ROUND_ROBIN`, for example, a command still goes to the leader and
+a query to the server the client is connected to. Behind a load balancer the client cannot tell which node answered
+`begin()`, so use `STICKY` there, which needs the client to reach the leader's own address. Before, with `ROUND_ROBIN`,
+a client connected to a follower sent the commands of a transaction to the leader, which answered
+`Remote transaction '...' not found or expired`. _(Since v26.12.1, issue #13330.)_
+
 _(Since v26.10.2.)_ `acceptDivergedDatabase(databaseName)` and `acceptStaleSnapshot()` are the operator overrides for a
 node of a replicated cluster that has no peer left to resync from. Both are root only and accept the node's local copy
 as the truth without a resync, so the entries that were skipped are not replayed. `acceptDivergedDatabase` lifts the
@@ -50,6 +62,12 @@ database interfaces catches the same failures whether the database is embedded o
 the client cannot rebuild (a class of a newer server, or of a plugin). In 26.10.2 and earlier these failures reached the
 caller as a `RemoteException` that was not an `ArcadeDBException`, with a message of the form
 `Error on executing remote operation ... (cause:<class> detail:<message>)`.
+
+_(Since v26.12.1.)_ A mistake in your own script, run with `command()` in `js` or another scripting language (it does not
+compile, it throws, or it uses a name it does not define), raises a `CommandScriptException` on a `RemoteDatabase` as on
+an embedded database, and the HTTP API answers it with `400` instead of `500`. `CommandScriptException` extends `CommandExecutionException`, so code that
+catches the latter keeps working. A failure of what the script called, such as a duplicated key or a conflict to retry,
+is not reported as a script mistake.
 
 _(Since v26.12.1.)_ An error answer whose body is not JSON comes from a hop in front of the server (an ingress, a load
 balancer, a sidecar), not from the server. The client maps it on its HTTP status, and the message names the status and
@@ -356,3 +374,22 @@ reach the client before it committed. Use `command()` for writes.
 `setMaxResultRows()` is set to _(since v26.12.1, issue #12185; before, they stopped at the server's default cap of
 20,000 rows while `countType()` reported the full count)_. They read the records in one buffered response, so a type or
 bucket larger than `arcadedb.server.httpQueryMaxResultRows` is refused with an exception rather than returned in part.
+
+[[java-api-remote-lock]]
+===== Explicit locks
+
+`database.acquireLock()` on a `RemoteDatabase`, and on the database of the gRPC client, sends a
+<<sql-script-lock,`LOCK TYPE` or `LOCK BUCKET`>> statement. It behaves like the embedded call _(since v26.12.1)_:
+
+* It must be called inside a transaction: with none open it throws `TransactionException` ("Transaction not begun"). Before, the lock was taken and released at once, so the caller believed it held a lock it did not.
+* Type and bucket names are quoted for you, so a name with a space, a hyphen, a leading digit or a SQL keyword (`my type`, `select`) is accepted.
+* A request with no name sends nothing.
+* A request that names both types and buckets throws `UnsupportedOperationException`, because the server's `LOCK` statement takes either types or buckets. Lock the types in one transaction and the buckets in another, or use only one kind.
+
+[source,java]
+----
+database.begin();
+database.acquireLock().type("my type").lock();
+...
+database.commit();
+----
