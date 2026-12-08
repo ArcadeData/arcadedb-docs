@@ -671,6 +671,12 @@ NOTE: _(Since v26.12.1)_ `MERGE` refuses a name already in scope the same way as
 its own, a relationship variable or a path variable. A bound node used only as the endpoint of a relationship, as in
 `MATCH (a:Person) MERGE (a)-[:KNOWS]->(:Person {name: 'Eve'})`, stays valid.
 
+NOTE: _(Since v26.12.1, issue #13996)_ A variable that is not defined is refused with `UndefinedVariable` before anything is
+written, also in the property map of a `MERGE` pattern, in a `$(...)` label of `CREATE` or `MERGE`, and in
+<<cypher-set,`SET n:$(...)`>>, even where the expression would never read it, as in `MERGE (n:A {k: coalesce(1, missing)})`.
+The pattern can read the variables it binds itself: `MERGE (a:A {x: 1})-[:R]->(b:B {y: a.x})` stays valid. Before, such a
+statement ran and wrote.
+
 NOTE: _(Since v26.12.1)_ An `INTEGER` past 2^53 (9007199254740992) is never equal to the `FLOAT` it rounds to, and a
 `BigInteger` is never equal to the integer made of its low 64 bits, in the property map of a `MERGE` or of a relationship
 pattern (a `MATCH`, a pattern predicate or comprehension, `EXISTS {}`, a variable-length hop), as `=` and the property map of a node
@@ -1319,6 +1325,16 @@ UNWIND p.skills AS skill
 RETURN p.name, skill
 ----
 
+The list is evaluated once for each incoming row, so it cannot use an aggregating function: such a statement is refused
+with `InvalidAggregation`, as in Neo4j. Compute the aggregate in a `WITH` first. _(Since v26.12.1, issue #14327: before, the
+aggregate saw one row at a time, so `UNWIND collect(p.name) AS name` answered no row.)_
+
+[source,cypher]
+----
+MATCH (p:Person) UNWIND collect(p.name) AS name RETURN name                 // refused
+MATCH (p:Person) WITH collect(p.name) AS names UNWIND names AS name RETURN name
+----
+
 ---
 
 [[cypher-order-by]]
@@ -1386,6 +1402,21 @@ ORDER BY n:Person DESC, n.name   // sorts on node:Person, node.name
 
 This covers label checks (static and `$(...)`), `IN`, `IS NULL`, `STARTS WITH`, `=~`, `CASE`, list and map expressions, map projections,
 list comprehensions, `any()`/`all()` and `reduce()`. Before v26.12.1 most of these failed with `UndefinedVariable`. _(Since v26.12.1)_
+
+*An aggregating function in the `ORDER BY` of an aggregating `RETURN`/`WITH`* must also be an item of that projection on its own,
+as in Neo4j. The sort key can then be an expression over it and the grouping keys, and the function name can be written in any case:
+
+[source,cypher]
+----
+MATCH (p:Person) RETURN p.city AS city, count(*) AS c ORDER BY count(*) * -1   // sorts on -c
+MATCH (p:Person) RETURN p.city AS city, count(*) AS c ORDER BY COUNT(*) DESC   // sorts on c
+MATCH (p:Person) RETURN p.city AS city, count(*) AS c ORDER BY sum(p.age)      // refused: sum(p.age) is not an item
+----
+
+The refusal is `UndefinedVariable: Aggregation in ORDER BY is not projected`. A key that repeats a whole item, such as
+`count(*) + 1` after `count(*) + 1 AS c`, is also accepted. _(Since v26.12.1, issue #14543: before, a key such as
+`count(*) * -1` did not sort, so a `LIMIT` could keep the wrong row, and an aggregate that was not projected was accepted
+without sorting.)_
 
 ---
 
@@ -1742,6 +1773,11 @@ These procedures only return the types the current user is allowed to read, like
 The procedure arguments and the `WHERE` after `YIELD` can read every variable bound before the `CALL`, as in Neo4j:
 `MATCH (a)-[r:KNOWS]->(b) CALL my.proc(r) YIELD value WHERE value.weight > r.weight RETURN value`. _(Since v26.11.1:
 before, the `WHERE` saw only the yielded fields, and a relationship used only in the `CALL` was `null` there.)_
+
+Neither of them can use an aggregating function: `CALL apoc.text.join(['a'], toString(count(*))) YIELD value RETURN value`
+and `CALL db.labels() YIELD label WHERE count(label) > 0 RETURN label` are refused with `InvalidAggregation`, as in Neo4j.
+Compute the aggregate in a `WITH` before the `CALL`. _(Since v26.12.1, issue #14304: before, the aggregate had no group of rows
+to work on and the call answered rows that looked valid.)_
 
 A name that is neither a procedure nor a function runs the SQL function of that full name (`CALL abs(-5)`,
 `CALL vector.neighbors(...)`), or the one after an explicit `sql.` prefix (`CALL sql.abs(-5)`, `CALL sql.geo.asText(...)`).
