@@ -511,6 +511,11 @@ IMPORTANT: A query has to conclude with a `RETURN`, a `FINISH`, an update clause
 `EXISTS { }` and `COUNT { }` may end with a pattern. _(Since v26.12.1, issue #12354: such a query used to answer the
 variables in scope.)_
 
+Only `ORDER BY`, `SKIP` (or `OFFSET`) and `LIMIT` may follow a `RETURN` in the same query part. Any other clause after
+it, a second `RETURN` or a `WITH` included, is a syntax error (`RETURN can only be used at the end of the query`), as in
+Neo4j. Use `WITH` to project and go on, and `UNION` to combine the results of two queries. _(Since v26.12.1, issue
+#11687: before, `RETURN 1 AS id RETURN 0 AS id` ran and answered only the last `RETURN`.)_
+
 NOTE: _(Since v26.12.1)_ The rows a statement that writes answers are held in memory until the result set is closed, so
 they count against the query memory limits, <<settings-sql,`arcadedb.queryMaxHeapElementsAllowedPerOp`>> and
 `arcadedb.queryMaxHeapRAM`, with the branches of a `UNION` counted together. A statement that needs more fails with an
@@ -827,7 +832,9 @@ not cover yet. _(Since v26.12.1, issues #11818 and #12593; before, two such stat
 
 The node or relationship written can also come from an expression in parentheses, in `SET` and in `REMOVE` alike:
 `SET (head(ns)).v = 10`, `REMOVE (head(ns)).s`, `REMOVE (head(ns))[key]`. A target that is null is skipped, and a value
-that is not a node or a relationship is refused. _(Since v26.12.1)_ A node or relationship held in a list or a map (from
+that is not a node or a relationship is refused. A map is refused too, including a map projection such as
+`SET (n {id: 1}).s = 2`, with a type mismatch error ("expected Node or Relationship but was Map"). _(Since v26.12.1,
+issue #11693: before, such a `SET` was accepted and wrote nothing.)_ _(Since v26.12.1)_ A node or relationship held in a list or a map (from
 `collect()`, a list or a map literal) reads what a later `SET`, `REMOVE` or writing `CALL { ... }` of the same statement
 wrote to it, so `RETURN head(ns).v` after `SET (head(ns)).v = 10` returns `10`. Up to 26.11.1 `REMOVE (expr).prop` was
 silently ignored, and a node held in a list kept the values it had before the write (issue #11754).
@@ -1536,7 +1543,7 @@ all the writes are done.
 *Keyset pagination with an index:* when the `ORDER BY` sorts by the indexed property the `MATCH` reads its range from,
 and the query has a `LIMIT`, the rows are read directly from the index in the requested order: no sort is needed and
 the scan stops as soon as the page is full, however many nodes match the range. This makes keyset (cursor)
-pagination fast on large types:
+pagination fast on large types (for SQL, see <<sql-keyset-pagination,SQL keyset pagination>>):
 
 [source,cypher]
 ----
@@ -2131,6 +2138,26 @@ RETURN *
 _(Since v26.12.1: before, a `RETURN *` subquery overwrote the outer variable with its own value, or with
 `OPTIONAL CALL` kept the outer value on the rows it did not answer, issue #12387.)_
 
+The items of an explicit `RETURN` follow a stricter rule: no column of the subquery may take a name the outer query
+binds, whether the body imported that variable or not. `RETURN r` of an imported `r`, and `RETURN x AS r`, are refused
+with `VariableAlreadyBound` (HTTP `400`). To hand an imported variable back, give it a new name; the outer variable
+stays in scope under its own:
+
+[source,cypher]
+----
+// Refused: r is bound outside, imported or not
+MATCH (r:Person)
+CALL { WITH r MATCH (r)-[:KNOWS]->(x) RETURN r, x }
+RETURN r, x
+
+// Accepted: the column has a new name, and the outer r is still available
+MATCH (r:Person)
+CALL { WITH r MATCH (r)-[:KNOWS]->(x) RETURN r AS r2, x }
+RETURN r, r2, x
+----
+
+_(Since v26.12.1, issue #11689: before, such a query was accepted, as Neo4j, Memgraph and FalkorDB do not.)_
+
 TIP: In a read-only query the subquery hands its rows to the outer query as it finds them, and reads only as many as
 the rest of the query asks for: in `CALL { ... UNION ALL ... } RETURN x LIMIT 3`, a later `UNION` branch does not run
 when the earlier ones already gave 3 rows. A `UNION` inside `CALL { }` removes duplicates exactly as a top-level `UNION`
@@ -2175,7 +2202,7 @@ and `ON ERROR BREAK` rolls it back and runs no more: under both, the statement s
 `summary.counters()`, the HTTP `stats` object) then count only the batches that committed, as on Neo4j.
 _(Since v26.12.1, issue #14090; before, they also counted what a rolled-back batch had written before it failed.)_
 
-NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `begin()`): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException`, answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead.
+NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `database.begin()` or `database.transaction(...)`, and `database.async().command(...)`, whose worker thread runs each command in a transaction of its own): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException` ("A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit transaction, but tried to execute in an explicit transaction"), answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead: a single request to the HTTP, gRPC, MCP or PostgreSQL server runs in the implicit transaction the server opens around it, and an embedded `database.command("opencypher", ...)` called with no transaction open runs the batches with no enclosing transaction. _(Since v26.12.1, issue #11588; before, the batches committed inside your transaction and a later rollback did not undo them.)_
 
 _(Since v26.12.1, issue #13872)_ The refusal is raised when a row reaches the `CALL`, as in Neo4j, and not when the statement is planned. A statement whose `MATCH` or `UNWIND` yields no row starts no batch and is accepted inside a transaction you opened, for example `MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS` on an empty graph. Whatever the statement wrote before the `CALL` is taken back together with the refused statement.
 

@@ -167,6 +167,33 @@ An `ORDER BY` expression over a projected aggregate, such as `-count(*)`, did no
 *Action:* compute the aggregate in a `WITH` before the `UNWIND` or the `CALL`, add the aggregate you sort on as an item of its own, and define or correct the variable. See <<cypher-order-by,ORDER BY>>.
 
 [discrete]
+====== 26.12.1 - openCypher queries Neo4j refuses are now refused instead of answered
+
+Several invalid queries used to run and return a plausible answer. They now fail with a client error (HTTP `400`), as in Neo4j:
+
+* a `CALL { }` subquery whose `RETURN` exports a name the outer query already binds, even an imported one: `MATCH (r) CALL { WITH r MATCH (r)-->(x) RETURN r, x } RETURN r, x` is refused with `VariableAlreadyBound` (issue #11689);
+* a clause after `RETURN` other than its `ORDER BY`, `SKIP`, `OFFSET` and `LIMIT`: `RETURN 1 AS id RETURN 0 AS id` used to answer the last `RETURN` (issue #11687);
+* `left()`, `right()` and `substring()` on a value that is not a STRING: `substring(a.v, 0)` on an integer property used to slice its text (issue #11692);
+* an unbound variable in a map projection, in the projection of a pattern comprehension or as the operand of a list slice, which evaluated to `null` (issues #11686 and #11693);
+* a map as the target of a property write, such as `SET (n {id: 1}).s = 2`, which was accepted and wrote nothing (issue #11693);
+* a WGS-84 `point()` with a latitude outside [-90, 90] (issue #11690).
+
+A WGS-84 longitude outside [-180, 180] is not refused but wrapped into range, as Neo4j does: `181` is stored as `-179`. It used to be stored as given. A pattern comprehension that starts from a node bound to `null` returns an empty list, as in Neo4j, instead of scanning the graph (issue #11685).
+
+*Impact:* a query written in one of these ways now fails instead of answering. The likeliest to be hit is a `CALL { }` subquery that returns an imported variable under its own name, a common shape. A point built from an out-of-range longitude has a different longitude.
+
+*Action:* in a `CALL { }`, return an imported variable under a new name (`RETURN r AS r2, x`); the outer variable stays in scope. Move a clause that followed a `RETURN` before it, or into a `WITH`. Wrap a non-string argument of `left()`, `right()` or `substring()` in `toString()`. Bind or correct the variable of a map projection, a pattern comprehension or a list slice, and check latitudes before building points. See <<cypher-call,CALL>>, <<cypher-return,RETURN>> and <<cypher-invalid-input-refusals,invalid inputs are refused>>.
+
+[discrete]
+====== 26.12.1 - openCypher `CALL { ... } IN TRANSACTIONS` is refused inside a transaction you opened
+
+A `CALL { ... } IN TRANSACTIONS` commits its batches on its own, so the rollback of a transaction you opened could not undo them. It is now refused inside such a transaction with an `ImplicitTransactionRequiredException` ("can only be executed in an implicit transaction"), as in Neo4j: an HTTP `/begin` session, a Bolt `BEGIN`, an embedded `database.begin()` or `database.transaction(...)`, and `database.async().command(...)`. It keeps running in batches as a single HTTP, gRPC, MCP or PostgreSQL request, and from an embedded `database.command(...)` with no transaction open (issue #11588).
+
+*Impact:* code that ran such a statement inside its own transaction now fails, where its batches used to commit regardless of the outcome of the transaction.
+
+*Action:* run the statement as an auto-commit statement, outside any transaction you opened. See <<cypher-call,CALL>>.
+
+[discrete]
 ====== 26.12.1 - openCypher `sum()`, `stdev()` and `stdevp()` refuse a LIST or MAP value
 
 openCypher `sum()`, `stdev()` / `stdev_samp()` and `stdevp()` / `stdev_pop()` added the elements of a LIST, or the values of a MAP, as if they were rows, so `UNWIND [1, [1, 2], 2] AS v RETURN sum(v)` answered 6 (issue #13516). They now raise a type error such as `Type mismatch: sum() expects an INTEGER, a FLOAT or a DURATION argument but got LIST<INTEGER>`, as `avg()` and Neo4j do. Numbers, nulls and durations aggregate as before. SQL `sum()` and the explicit `sql.sum()` still add the elements of a multi-valued field.
