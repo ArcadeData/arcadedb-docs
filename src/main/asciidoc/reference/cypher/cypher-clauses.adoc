@@ -71,6 +71,8 @@ MATCH (b:Person {name: 'Bob'})
 RETURN a, b
 ----
 
+NOTE: A hop bound larger than 2147483647, as in `[*1..9223372036854775807]` or the quantifier `+{1,9223372036854775807}+`, is accepted _(since v26.12.1, issue #14095)_: as an upper bound it means no limit, and as a lower or exact bound (`[*2147483648..]`, `[*2147483648]`) it matches nothing. Before, the statement failed to parse.
+
 NOTE: A relationship variable that an earlier `MATCH` bound and a later pattern names again denotes that same relationship: the later pattern keeps only the rows whose relationship is the bound one, in the direction and with the endpoint labels it declares _(since v26.12.1, issue #14044)_. `MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) RETURN r` answers each relationship that leaves `x` towards a `:A` vertex once, and a `SET r.seen = true` or `DELETE r` after the pair touches that relationship once. Before, the cost-based optimizer planned the second hop as a new expansion that set `r` again: the row came out twice, a relationship pointing the other way was accepted, and the write ran on the wrong relationship. A statement that names the same fixed-length relationship variable in two hops now runs on the step-based plan instead of the cost-based one (`EXPLAIN` does not print `Using Cost-Based Query Optimizer`); with two different relationship variables, or with a variable-length hop (see <<cypher-bound-relationship-list>>), the cost-based plan is kept.
 
 NOTE: In the inline property map of a node or relationship pattern of a read clause (`MATCH`, `OPTIONAL MATCH`, a pattern predicate or a pattern comprehension), every entry is a predicate, so a key written twice is a conjunction _(since v26.12.1, issue #14038)_: `MATCH (b:B {id: 1, id: 2}) RETURN b` matches nothing, as `WHERE b.id = 1 AND b.id = 2` does, and `MATCH (b:B {id: a.id, id: a.ci})` keeps the nodes that satisfy both. Up to 26.11.1 only the last entry counted and the node with `id = 2` was returned. A `CREATE` or `MERGE` keeps the last value of a repeated key, as before.
@@ -683,6 +685,12 @@ NOTE: _(Since v26.12.1)_ `MERGE` refuses a name already in scope the same way as
 its own, a relationship variable or a path variable. A bound node used only as the endpoint of a relationship, as in
 `MATCH (a:Person) MERGE (a)-[:KNOWS]->(:Person {name: 'Eve'})`, stays valid.
 
+NOTE: _(Since v26.12.1, issue #13996)_ A variable that is not defined is refused with `UndefinedVariable` before anything is
+written, also in the property map of a `MERGE` pattern, in a `$(...)` label of `CREATE` or `MERGE`, and in
+<<cypher-set,`SET n:$(...)`>>, even where the expression would never read it, as in `MERGE (n:A {k: coalesce(1, missing)})`.
+The pattern can read the variables it binds itself: `MERGE (a:A {x: 1})-[:R]->(b:B {y: a.x})` stays valid. Before, such a
+statement ran and wrote.
+
 NOTE: _(Since v26.12.1)_ An `INTEGER` past 2^53 (9007199254740992) is never equal to the `FLOAT` it rounds to, and a
 `BigInteger` is never equal to the integer made of its low 64 bits, in the property map of a `MERGE` or of a relationship
 pattern (a `MATCH`, a pattern predicate or comprehension, `EXISTS {}`, a variable-length hop), as `=` and the property map of a node
@@ -854,6 +862,12 @@ just updated again further on in the index and ran out of memory. _(Since v26.11
 A property value must be a scalar, a list of scalars, or a `point()` value. A map value (`SET p.address =
 {city: 'Rome'}`), or a right-hand side of `=` / `+=` that is neither a map nor an entity (`SET p = 5`), is
 rejected with a `TypeError` and no part of the clause is written.
+
+A property name computed at runtime (`SET n[key] = value`, and `REMOVE n[key]`) must be a string. A `null` key changes
+nothing, and any other type, such as an integer, a boolean or a list, is refused with a `TypeError` (`node or relationship
+property key must be given as String`), also in the `ON CREATE SET` / `ON MATCH SET` of a `MERGE`, as in Neo4j.
+_(Since v26.12.1, issue #14510; before, the property was named after the text of the value, so `SET n[3] = 5` created a
+property `3`. Such a property is still there, and `REMOVE n['3']` drops it.)_
 
 A value can be the boolean of a pattern, written as `exists(pattern)`, to store an existence flag:
 `MATCH (u:User) SET u.hasMfa = exists((u)-[:MFA_DEVICE]->(:MfaDevice))` stores `true` or `false` on each node, and
@@ -1367,6 +1381,16 @@ UNWIND p.skills AS skill
 RETURN p.name, skill
 ----
 
+The list is evaluated once for each incoming row, so it cannot use an aggregating function: such a statement is refused
+with `InvalidAggregation`, as in Neo4j. Compute the aggregate in a `WITH` first. _(Since v26.12.1, issue #14327: before, the
+aggregate saw one row at a time, so `UNWIND collect(p.name) AS name` answered no row.)_
+
+[source,cypher]
+----
+MATCH (p:Person) UNWIND collect(p.name) AS name RETURN name                 // refused
+MATCH (p:Person) WITH collect(p.name) AS names UNWIND names AS name RETURN name
+----
+
 ---
 
 [[cypher-order-by]]
@@ -1437,6 +1461,21 @@ ORDER BY n:Person DESC, n.name   // sorts on node:Person, node.name
 
 This covers label checks (static and `$(...)`), `IN`, `IS NULL`, `STARTS WITH`, `=~`, `CASE`, list and map expressions, map projections,
 list comprehensions, `any()`/`all()` and `reduce()`. Before v26.12.1 most of these failed with `UndefinedVariable`. _(Since v26.12.1)_
+
+*An aggregating function in the `ORDER BY` of an aggregating `RETURN`/`WITH`* must also be an item of that projection on its own,
+as in Neo4j. The sort key can then be an expression over it and the grouping keys, and the function name can be written in any case:
+
+[source,cypher]
+----
+MATCH (p:Person) RETURN p.city AS city, count(*) AS c ORDER BY count(*) * -1   // sorts on -c
+MATCH (p:Person) RETURN p.city AS city, count(*) AS c ORDER BY COUNT(*) DESC   // sorts on c
+MATCH (p:Person) RETURN p.city AS city, count(*) AS c ORDER BY sum(p.age)      // refused: sum(p.age) is not an item
+----
+
+The refusal is `UndefinedVariable: Aggregation in ORDER BY is not projected`. A key that repeats a whole item, such as
+`count(*) + 1` after `count(*) + 1 AS c`, is also accepted. _(Since v26.12.1, issue #14543: before, a key such as
+`count(*) * -1` did not sort, so a `LIMIT` could keep the wrong row, and an aggregate that was not projected was accepted
+without sorting.)_
 
 ---
 
@@ -1818,6 +1857,11 @@ before, the `WHERE` saw only the yielded fields, and a relationship used only in
 A field name after `YIELD`, and its alias, can be quoted with backticks like any other name:
 `+CALL db.labels() YIELD `label` AS `my label` RETURN `my label`+`. _(Since v26.12.1, issue #13929: before, the backticks
 could be kept as part of the name, so the query failed or returned `null`.)_
+
+Neither of them can use an aggregating function: `CALL apoc.text.join(['a'], toString(count(*))) YIELD value RETURN value`
+and `CALL db.labels() YIELD label WHERE count(label) > 0 RETURN label` are refused with `InvalidAggregation`, as in Neo4j.
+Compute the aggregate in a `WITH` before the `CALL`. _(Since v26.12.1, issue #14304: before, the aggregate had no group of rows
+to work on and the call answered rows that looked valid.)_
 
 A name that is neither a procedure nor a function runs the SQL function of that full name (`CALL abs(-5)`,
 `CALL vector.neighbors(...)`), or the one after an explicit `sql.` prefix (`CALL sql.abs(-5)`, `CALL sql.geo.asText(...)`).
@@ -2521,6 +2565,8 @@ When the property is already declared with another type, `IS TYPED <type>` (or `
 
 Otherwise the statement is refused with an error naming each attribute that blocks it, and the declaration is left unchanged: remove or change the attribute with `ALTER PROPERTY` first. The stored records are then checked against the new declaration, as <<sql-create-property,`CREATE PROPERTY`>> checks them: if a record holds a value of another type, or breaks a kept `NOT NULL`, `MANDATORY`, `REGEXP`, `MIN` or `MAX`, the constraint is refused and the previous declaration is put back.
 
+NOTE: _(Since v26.12.1, issue #14109)_ A constraint refused because of the property's current declaration is a client error: HTTP `409` with `Object in use` (`com.arcadedb.exception.ObjectInUseException`), and over Bolt `Neo.ClientError.Schema.ConstraintValidationFailed` (`Neo.ClientError.Statement.SemanticError` for a literal `DEFAULT` that does not convert to the new type). The same applies to <<cypher-vector-constraint,`IS :: VECTOR`>> on a property whose `MIN` or `MAX` say another dimension. Before, the `OF`, `REGEXP`, `MIN`, `MAX` and vector dimension refusals answered `500` and `Neo.DatabaseError.General.UnknownError`.
+
 NOTE: `INTEGER` is the 64-bit generic integer type and `INT` is a synonym of it, as in Neo4j: `1 IS :: INT` is true and a property declared `IS TYPED INT` holds 64-bit values. Use `INT32` (or `INTEGER32`) for a 32-bit property. _(Since v26.12.1, issue #14314; up to 26.11.1 `INT` was read as `INT32`, so `x IS :: INT` was false for every integer an expression produces, and a constraint declared with it created a 32-bit property that an earlier release keeps.)_ The coordinate type of a vector is the exception: `VECTOR<INT>(n)` and `vector(list, n, INT)` stay the 32-bit `INT32` vector.
 
 [NOTE]
@@ -2549,7 +2595,7 @@ CREATE CONSTRAINT embedding_vector FOR (d:Doc) REQUIRE d.embedding IS :: VECTOR<
 | `INT8` | `BINARY`
 |===
 
-The dimension is enforced through the property's `MIN` and `MAX`, which count array items. `IS :: VECTOR` matches a number array of the right type and length (a list does not), so a constraint the stored data already breaks is refused and rolled back. `DROP CONSTRAINT` hands the bounds to an equivalent constraint with the same dimension, or clears them. A type constraint can now retype a property to an array type, and dropping one of two equivalent type constraints no longer puts the old declaration back while the other still requires the new type. A fixed-size array declared outside Cypher shows in `SHOW CONSTRAINTS` under its ArcadeDB name.
+The dimension is enforced through the property's `MIN` and `MAX`, which count array items. A `MIN` or `MAX` the property already carries that says another dimension is not replaced: the constraint is refused until `ALTER PROPERTY` changes or removes it (see <<cypher-is-typed-retype,Re-typing a declared property>>). `IS :: VECTOR` matches a number array of the right type and length (a list does not), so a constraint the stored data already breaks is refused and rolled back. `DROP CONSTRAINT` hands the bounds to an equivalent constraint with the same dimension, or clears them. A type constraint can now retype a property to an array type, and dropping one of two equivalent type constraints no longer puts the old declaration back while the other still requires the new type. A fixed-size array declared outside Cypher shows in `SHOW CONSTRAINTS` under its ArcadeDB name.
 
 The Cypher `vector(v, n, T)` function builds the array of its coordinate type: `INT8` gives a `byte[]`, `INT16` a `short[]`, `INT32` an `int[]`, `INTEGER` a `long[]`, `FLOAT32` a `float[]` and `FLOAT` a `double[]`, so `vector([1,2,3], 3, INT8) IS :: VECTOR<INT8>(3)` is true. An integer coordinate must be a whole number inside the range of the type, otherwise the call fails and nothing wraps. A null type still means `FLOAT32`. A `byte[]` that reaches the Cypher vector functions and the `vector.*` SQL functions is read as plain INT8 coordinates, not a quantized vector, except by `vector.dequantizeInt8`.
 
@@ -2733,7 +2779,7 @@ CREATE FULLTEXT INDEX titles FOR (n:Movie) ON EACH [n.title, n.tagline]
 OPTIONS { indexConfig: { `fulltext.analyzer`: 'english', defaultOperator: 'AND' } }
 ----
 
-An undeclared vector property is declared `ARRAY_OF_FLOATS`. The Neo4j settings of `indexConfig` map onto the index settings:
+An undeclared vector property is declared `ARRAY_OF_FLOATS`. That declaration belongs to the index (since v26.12.1): <<cypher-show-constraints,`SHOW CONSTRAINTS`>> does not list it as a type constraint, and `DROP INDEX` takes it back, unless a constraint or another index still needs the property or the declaration carries more than its type. A declaration made with SQL `CREATE PROPERTY` or a Cypher type constraint is not touched. The Neo4j settings of `indexConfig` map onto the index settings:
 
 [%header,cols="2,3"]
 |===

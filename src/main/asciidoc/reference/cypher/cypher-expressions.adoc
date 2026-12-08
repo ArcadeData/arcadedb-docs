@@ -8,14 +8,21 @@ This section describes the expressions and functions available in ArcadeDB's Ope
 [%header,cols="2,3,3"]
 |===
 | Type | Syntax | Example
-| Integer | `123`, `-456` | `RETURN 42`
-| Float | `3.14`, `-2.5` | `RETURN 3.14159`
+| Integer | `123`, `-456`, `1_000`, `0x1F`, `0o17` | `RETURN 42`
+| Float | `3.14`, `-2.5`, `.5`, `1e10`, `Infinity`, `NaN` | `RETURN 3.14159`
 | String | `'text'`, `"text"` | `RETURN 'Hello'`
 | Boolean | `true`, `false` | `RETURN true`
 | Null | `null` | `RETURN null`
 | List | `[1, 2, 3]` | `RETURN [1, 'a', true]`
 | Map | `{key: value}` | `RETURN {name: 'Alice', age: 30}`
 |===
+
+[[cypher-number-literals]]
+*Number literals:* _(Since v26.12.1, issues #13858 and #13885)_
+
+* An underscore can separate the digits of a number: `1_000_000`, `0xFF_FF`, `1.000_5`. A doubled or trailing underscore (`1__0`, `1_`, `0x1F_`) is refused.
+* A malformed number is refused with `InvalidNumberLiteral`, including one that starts with a dot (`.5x`, `.5e`) and a Java-style suffix (`1.5d`, `.5f`). Before, `.5x` evaluated to `null` and `1.5d` was read as `1.5`.
+* `Infinity`, `Inf` and `NaN`, in any case, are float literals (`-Infinity` is negative infinity). As in Neo4j, the literal wins over a variable of the same name: `WITH 1 AS nan RETURN nan` returns `NaN`, so do not use these words as variable or alias names. Property names and map keys such as `n.inf` or `{nan: 1}.nan` are not affected.
 
 ===== Property Access
 
@@ -881,6 +888,8 @@ Converts to integer.
 
 _(Since v26.12.1, issue #12400)_ A text is read as it is written: the whole text must be the number, so a text with surrounding whitespace returns `null`. A fraction is truncated towards zero. An integer text outside the 64-bit range is an error; `toIntegerOrNull()` and `toIntegerList()` return `null` for it instead.
 
+_(Since v26.12.1, issue #14645)_ The same holds for a number: an exact integer outside the 64-bit range, such as a large integer in a JSON parameter, is an `integer, ..., is too large` error, and `toIntegerOrNull()` and `toIntegerList()` return `null` for it. A `FLOAT` past the range still gives the nearest 64-bit limit. Before, such an exact integer kept only its low 64 bits, so 18446744073709551617 became 1.
+
 [source,cypher]
 ----
 RETURN toInteger('42')      // Returns 42
@@ -889,6 +898,7 @@ RETURN toInteger('12.5')    // Returns 12
 RETURN toInteger('1e3')     // Returns 1000
 RETURN toInteger(' 12 ')    // Returns null
 RETURN toInteger('9223372036854775808')  // Error: the integer is too large
+RETURN toInteger(1e19)      // Returns 9223372036854775807
 ----
 
 ====== toFloat()
@@ -1187,6 +1197,18 @@ NOTE: `MATCH (n:Label) RETURN min(n.prop)` (and `max`) reads one end of the inde
 | `IS NULL` | Check for null | `WHERE n.email IS NULL`
 | `IS NOT NULL` | Check for not null | `WHERE n.email IS NOT NULL`
 |===
+
+[[cypher-label-predicates]]
+====== Label Predicates
+
+[%header,cols="2,3,3"]
+|===
+| Operator | Description | Example
+| `:Label` | Node has the label, or relationship has the type | `WHERE n:Person`
+| `IS Label` | Same test, GQL form | `WHERE n IS Person`
+|===
+
+NOTE: _(Since v26.12.1, issue #14208)_ A label predicate applies to a node or a relationship, and `null:Label` is `null`. On a number, a string, a boolean, a list, a map or a path it raises a type error (`TypeError: Type mismatch: expected Node or Relationship but was INTEGER`), as Neo4j refuses it. Before, it answered `false`, which hid typos: `[1 : null, 3]`, written for `[1, null, 3]`, returned `[false, 3]`.
 
 ---
 
