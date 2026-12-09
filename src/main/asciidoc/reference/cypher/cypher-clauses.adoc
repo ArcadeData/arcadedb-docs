@@ -342,6 +342,8 @@ RETURN d.title, score
 * `FOR`, `LIMIT` and the index name (also given as a `$parameter`) are evaluated per input row, so they can read variables of earlier clauses.
 * The binding variable must be a node variable or a relationship variable (_since v26.12.1_) of the `MATCH` pattern; a variable-length relationship is refused. A relationship variable needs a vector index over an edge type, and a vertex index is refused. `OPTIONAL MATCH ... SEARCH` is refused. A binding variable already bound by an earlier clause is restricted to the `k` nearest, not rebound.
 * The widening stops at 100,000 candidates per index, so an inner `WHERE` that keeps fewer than `k` of them returns fewer than `k` rows.
+* _(Since v27.1.1, issue #14793)_ A query vector that evaluates to `null` matches nothing, as in Neo4j: that input row answers no rows and the statement goes on with the others (`UNWIND [[1.0, 0.0], null] AS q MATCH (d:Doc) SEARCH d IN (VECTOR INDEX docEmbeddings FOR q LIMIT 1) ...` keeps the row of the first vector). The index, `LIMIT` and the read permission are still checked first, so a wrong index name or a type the user may not read is refused whatever the vector. Before, a `null` vector failed the whole statement with `Vector parameter is null`. The procedure `db.index.vector.queryNodes()` still refuses a `null` vector.
+* The query vector is read as described for <<cypher-vector-query-vector,`db.index.vector.queryNodes()`>>.
 
 See <<cypher-create-vector-index,CREATE VECTOR INDEX>> to create the index.
 
@@ -1962,6 +1964,9 @@ ArcadeDB provides built-in procedures for performing approximate nearest neighbo
 |===
 
 NOTE: The `indexSpec` parameter uses ArcadeDB's `'Type[property]'` format (e.g., `'Document[embedding]'`). A `null` `indexSpec` of `db.index.vector.queryNodes()` is the caller's error, HTTP 400 with `db.index.vector.queryNodes(): indexName cannot be null`. _(Since v26.12.1, issue #12809; before, it was a `NullPointerException` answered as HTTP 500)_
+
+[[cypher-vector-query-vector]]
+NOTE: The query vector of `db.index.vector.queryNodes()`, `db.index.vector.queryRelationships()` and the <<cypher-search,`SEARCH`>> clause is any list or array of numbers, or a `VECTOR` value of any element type (`FLOAT32`, `FLOAT64`, `INT8`, `INT16`, `INT32`), as the vector functions such as `vector_distance()` read it. A string is the key of the record whose own vector is used as the query vector. _(Since v27.1.1, issue #14792)_ An `INT8`, `INT16` or `INT32` `VECTOR` is accepted (before, it was taken for a record key and failed with `Could not find vertex with key '[B@...'`), and a list holding something that is not a number, or a `null`, is refused with HTTP 400 and `Invalid query vector: Vector elements must be numbers, found: String` (before, HTTP 500 with a `ClassCastException` or a `NullPointerException`). The same holds under `OPTIONAL CALL`.
 
 NOTE: A `WHERE` after the `YIELD` runs on the `k` rows the search already returned. When most of the nearest neighbors fail the condition (the rows of another tenant, for example), fewer than `k` rows come back, or none. To filter during the search, pass the `where` or `filter` option: as the fourth argument of `db.index.vector.queryNodes()`, or in the options map of `vector.neighbors()` (see the examples below). The search then returns `k` matching rows whenever the index holds that many. Before 26.11.1, `db.index.vector.queryNodes()` takes no options and `vector.neighbors()` has `filter` but not `where`.
 
