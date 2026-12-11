@@ -90,6 +90,10 @@ SQL triggers execute SQL statements. They have access to the current record thro
 * `$oldRecord` - The original record (for UPDATE operations), not set otherwise
 * `$rid` - For `BEFORE READ` only: the identity of the record about to be read. `BEFORE READ` fires before the record exists, so `$record` is not set for this timing - see <<sql-triggers-before-read,BEFORE READ triggers>> below
 
+[[sql-triggers-before-create-record]]
+NOTE: In a `BEFORE CREATE` trigger `$record` is not stored yet, so it has no RID. Its properties can be read (`$record.price`), but it cannot be the target of a statement: `UPDATE $record ...`, `SELECT FROM $record` and `DELETE FROM $record` are refused with `Invalid target: a record that is not saved yet ... has no RID`, reported as `SQL trigger '<name>' failed: ...`. To fill in a property of the record being created, use a JavaScript `BEFORE CREATE` trigger and `record.set("name", value)`, see <<sql-triggers-javascript-counter,Auto-increment Counter>>. The same refusal applies to a record built with `newDocument()` or `newVertex()` and not saved yet, bound as a parameter or held in a variable and used as the target of `UPDATE`, `SELECT`, `DELETE` or `TRAVERSE`.
+_(Since v27.1.1, issue #14376: the statement failed with a raw `NullPointerException`, HTTP 500, and a stack trace in the server log. The `UPDATE $record SET ...` of a `BEFORE CREATE` SQL trigger hit it.)_
+
 [[sql-triggers-old-record]]
 NOTE: In a `BEFORE UPDATE` or `AFTER UPDATE` trigger, `$oldRecord` (`oldRecord` in a JavaScript trigger, the third argument of `JavaTrigger.execute()`) is the record as it was read before the update, so an audit trigger can store the previous value, e.g. `$oldRecord.name`. It is null for the other events, and for a record that holds no content to compare with, such as one overwritten through its identity. The update of a transaction is written when the transaction commits, so a record updated more than once in the same transaction gives the content stored before the transaction every time, not the result of the first update.
 _(Since v26.12.1, issue #14378: `$oldRecord` was never set. It was null in a SQL trigger, undefined in a JavaScript trigger and `null` as the argument of a Java trigger.)_
@@ -140,21 +144,6 @@ INSERT INTO User SET name = 'Alice', email = 'alice@example.com';
 -- Check the audit log
 SELECT * FROM AuditLog;
 -- Returns: {action: "user_created", userName: "Alice", timestamp: ...}
-----
-
-====== Example: Auto-increment Counter
-
-Automatically set a sequence number on new documents:
-
-[source,sql]
-----
--- Create a counter type
-CREATE DOCUMENT TYPE Counter;
-INSERT INTO Counter SET name = 'order_sequence', value = 1000;
-
--- Create trigger to auto-increment order numbers
-CREATE TRIGGER order_number BEFORE CREATE ON TYPE Order
-EXECUTE SQL 'UPDATE Counter SET value = value + 1 WHERE name = "order_sequence"; UPDATE $record SET orderNumber = (SELECT value FROM Counter WHERE name = "order_sequence")';
 ----
 
 ====== Example: Cascade Updates
@@ -234,6 +223,24 @@ Automatically set timestamps and computed fields:
 CREATE TRIGGER user_defaults BEFORE CREATE ON TYPE User
 EXECUTE JAVASCRIPT '// Set creation timestamp\nrecord.createdAt = new Date();\n// Generate username from email if not provided\nif (!record.username && record.email) {\nrecord.username = record.email.split("@")[0];\n}\n// Set default role\nif (!record.role) {\nrecord.role = "user";\n}';
 ----
+
+[[sql-triggers-javascript-counter]]
+====== Example: Auto-increment Counter
+
+Automatically set a sequence number on new documents. The script bumps a counter and writes the new value to the record being created, which a SQL trigger cannot do (see the <<sql-triggers-before-create-record,note on `$record` in `BEFORE CREATE`>>):
+
+[source,sql]
+----
+-- Create a counter type
+CREATE DOCUMENT TYPE Counter;
+INSERT INTO Counter SET name = 'order_sequence', value = 1000;
+
+-- Create trigger to auto-increment order numbers
+CREATE TRIGGER order_number BEFORE CREATE ON TYPE Order
+EXECUTE JAVASCRIPT 'database.command("sql", "UPDATE Counter SET value = value + 1 WHERE name = ?", "order_sequence"); var next = database.query("sql", "SELECT value FROM Counter WHERE name = ?", "order_sequence").next().getProperty("value"); record.set("orderNumber", next);';
+----
+
+The first order created gets `orderNumber` 1001, the next 1002.
 
 ====== Example: Complex Business Logic
 
