@@ -1286,6 +1286,19 @@ An opaque map write that can rewrite a lookup key plants the barrier too: `MATCH
 
 A procedure or a function that is handed a node or a relationship can read any of its properties, so it counts as a read of all of them. _(Since v26.12.1)_ A `CALL` of a procedure (in the query or in the body of a `CALL { ... }`) or a function such as `apoc.convert.toJson(r)` that is handed an entity of the row, followed by a `SET`, `REMOVE`, `MERGE` or any other write of a property, plants the eager barrier before the write, so every row has read the entity as it was before the first write. Up to 26.11.1 the rows that came after the first ones could read the values the first rows had written, and adding a `WITH *` changed the answer (issue #15274). Handing the procedure only plain values (a literal, a parameter, an `UNWIND` of a literal list, `id(r)`, `size(...)`) keeps the query streaming. An entity held in a parameter (`CALL proc($node)`) is not seen as a read.
 
+A `SET` right after a `CREATE` or a `MERGE` whose value reads the graph sees what that clause wrote for every row. _(Since v27.1.1)_ A value that holds an `EXISTS { }`, `COUNT { }` or `COLLECT { }` subquery, a pattern predicate or a pattern comprehension (`SET c.b = COUNT { MATCH (x:C) }`, `SET c += {b: ...}`) gets the `EAGER (read/write barrier)` step in front of it, so the `CREATE` or `MERGE` has run for every row before the first `SET` is evaluated, and the rows are held in memory meanwhile:
+
+[source,cypher]
+----
+// 3 rows: b is 3 on every node, as in Neo4j.
+UNWIND [1, 2, 3] AS i
+CREATE (c:C {i: i})
+SET c.b = COUNT { MATCH (x:C) }
+RETURN i, c.b AS b
+----
+
+Up to 26.12.1 the `SET` was written together with the node its row created and evaluated before that node was saved, so the same statement stored 0, 1 and 2 (a `MERGE ... WITH c SET ...` stored a partial count once more than about 200 rows were merged; issue #14943). A `SET` whose value does not read the graph (`SET c.b = i * 2`, `SET c += {b: i}`) keeps being written together with the node and streaming. The barrier is planted for any such value, not only when the subquery looks at the label the `CREATE` or `MERGE` wrote, so `CREATE (c:C) SET c.n = COUNT { MATCH (:Other) }` also holds its rows in memory.
+
 ---
 
 [[cypher-with]]
