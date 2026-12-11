@@ -332,7 +332,7 @@ RETURN [<expression>]
 * a query: `RETURN (SELECT FROM Foo);`
 * an array (HTTP only): `RETURN [ $a, $b ];`
 * a map (HTTP only): `RETURN { 'first': $a, 'second': $b };`
-* nothing -- exits the script with an empty result.
+* nothing -- exits the script with an empty result. A bare `RETURN` answers no row at all, while `RETURN null` answers one row holding `null` _(since v27.1.1, before a bare `RETURN` answered one row holding `null` too)_.
 
 A `RETURN` inside an `IF`, `FOREACH` or `WHILE` block ends the whole script, not only the block, and the statements after the block do not run. A block that finishes without executing its `RETURN` (an `IF` that is not taken, a loop with no iterations, or a loop that ends on `BREAK`) lets the script go on with the next statement _(since v26.12.1, before a `FOREACH` or `WHILE` holding a `RETURN` and followed by another statement failed with `NoSuchElementException`, and an `IF` whose branch ended with an `IF` that was not taken ended the script with an empty result)_.
 
@@ -403,6 +403,24 @@ FOREACH ($i IN [1, 2, 3]) {
 }
 ----
 
+The loop variable is set to each item in turn. When the loop runs out of items, a variable of the same name that the script set before the loop gets its value back, and no such variable is left behind if there was none. A loop that ends on `BREAK` keeps the item it stopped on, so a search loop can read it afterwards _(since v27.1.1, before the loop variable replaced a variable of the same name set before the loop, which was `null` after the loop)_.
+
+[source,sql]
+----
+LET $i = 100;
+FOREACH ($i IN [1, 2, 3]) {
+  LET $z = 1;
+}
+RETURN $i;   -- 100
+
+FOREACH ($x IN [1, 2, 3]) {
+  IF ($x = 2) {
+    BREAK;
+  }
+}
+RETURN $x;   -- 2
+----
+
 [source,sql]
 ----
 -- bulk-create edges from a query result
@@ -436,7 +454,7 @@ WHILE ($i < 10) {
 [[sql-script-break]]
 ===== BREAK -- exit the current loop
 
-`BREAK` exits the innermost `FOREACH` or `WHILE`.
+`BREAK` exits the innermost `FOREACH` or `WHILE`. A `BREAK` that no loop encloses (at the top of the script, in an `IF` or `ELSE` block outside any loop, or in a `COMMIT RETRY ... ELSE` block outside any loop) is refused before the script starts with `Found BREAK statement outside of a FOREACH or WHILE loop`, a parsing error (`400` over HTTP) _(since v27.1.1, before it was accepted and silently ended the script with an empty result)_.
 
 [source,sql]
 ----
