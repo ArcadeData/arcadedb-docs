@@ -1,61 +1,77 @@
 [[azure-marketplace]]
 ==== Installation on Azure (Marketplace VM image)
-:description: Launch ArcadeDB on Azure Virtual Machines from the official Azure Marketplace image: a CIS-hardened Ubuntu 26.04 image with ArcadeDB installed as a systemd service, for x64 and Arm64.
+:description: Launch ArcadeDB on an Azure Virtual Machine from the official Azure Marketplace image: a hardened Ubuntu 26.04 image with ArcadeDB installed as a systemd service, for x64 and Arm64 VMs.
 
 ArcadeDB publishes an official virtual machine image on Azure Marketplace, sold by ArcadeDB.
-It installs the open source (Apache 2.0) ArcadeDB server on Azure Virtual Machines with nothing left to set up:
+It installs the open source (Apache 2.0) ArcadeDB server on an Azure Virtual Machine with nothing left to set up:
 
-* Ubuntu 26.04 LTS hardened against the CIS benchmark, with SSH key login only (root and password login are disabled)
-* ArcadeDB installed as the `arcadedb` systemd service, started on boot, with the JVM heap sized from the VM's memory
+* Ubuntu 26.04 LTS hardened after the CIS Ubuntu benchmark (SSH with keys only, no root or password login, auditd, sudo logging) with OpenJDK 25
+* ArcadeDB installed as the `arcadedb` systemd service, started on boot and restarted on failure
 * A root password generated on each VM's first boot, with no default credentials
-* Built for x64 and Arm64 (Ampere) VM sizes
+* Built for x64 and Arm64 virtual machines
 
-The listing is https://marketplace.microsoft.com/en-us/product/arcadedb.arcadedb[ArcadeDB - Multi-Model Database Server].
+The listing is https://marketplace.microsoft.com/en-us/product/arcadedb.arcadedb[ArcadeDB - Multi-Model Database Server]; pick an x64 or Arm64 VM size when you create the VM.
+The image source is the https://github.com/ArcadeData/arcadedb-azure[arcadedb-azure] repository.
 
-The image carries an hourly software fee, set by the VM's vCPU count, on top of the Azure compute, disk and bandwidth charges.
+The image carries an hourly software fee, set by the VM's vCPU count, on top of the Azure charges for the VM, its disks and data transfer:
+
+[%header,cols="1,1"]
+|===
+| vCPUs | Software fee
+| 1 | $0.02/hour
+| 2 | $0.04/hour
+| 4 | $0.08/hour
+| 6 to 31 | $0.16/hour
+| 32 and more | $0.32/hour
+|===
+
 The first month is a free trial of the software fee, once per Azure subscription.
 The current rates are on the listing's *Plans + Pricing* tab.
-The fee appears on your Azure invoice, so there is no separate contract or vendor to onboard.
-If you prefer to install ArcadeDB yourself on Azure at no software cost, use the <<install-docker,Docker image>> or the <<binaries,binary distribution>>; the database engine is the same.
+The fee appears on your Azure bill, so there is no separate contract or vendor to onboard.
+If you prefer to install ArcadeDB yourself on an Azure VM at no software cost, use the <<install-docker,Docker image>> or the <<binaries,binary distribution>>; the database engine is the same.
 
 The Marketplace image includes community support through https://github.com/ArcadeData/arcadedb/issues[GitHub issues] and this documentation, with no SLA.
 For a support contract, see https://arcadedb.com/pricing.html[ArcadeDB support plans].
 
 [[azure-marketplace-launch]]
-===== Create a VM
+===== Create a virtual machine
 
-. Open the listing and choose *Get it now*, then *Create*.
-. Pick a subscription, resource group and region, and a size.
-`Standard_D2s_v5` (or `Standard_D2ps_v5` on Arm64) is enough to evaluate; use `Standard_D4s_v5` / `Standard_D4ps_v5` or larger for production.
-. Under *Administrator account*, choose *SSH public key*, keep or change the username (`azureuser` by default) and provide your key.
-. In the network security group, allow inbound TCP *22* (SSH) and *2480* (HTTP API and Studio) *only from your own IP range*.
-Check the source of every rule the portal proposes and do not leave it as `Any`.
+. On the ArcadeDB listing in Azure Marketplace, choose *Get It Now*, then *Create*.
+. Pick the subscription, resource group and region.
+. Choose a size.
+`Standard_D2s_v5` (x64) or `Standard_D2ps_v5` (Arm64) is a good starting point for evaluation; use `Standard_D4s_v5` / `Standard_D4ps_v5` or larger for production.
+. Set the authentication type to *SSH public key* and note the administrator user name you choose (the default is `azureuser`).
+. Create the VM, then open its network security group and allow inbound TCP *22* (SSH) and *2480* (HTTP API and Studio) *only from your own IP range*.
+Do not open these ports to `Any` source.
 If you enable more protocols later, such as PostgreSQL (5432) or Bolt (7687), open their ports the same way.
-. Review and create the VM, and wait for the deployment to finish.
+
+The VM is ready two to three minutes after Azure reports the deployment as complete.
 
 [[azure-marketplace-password]]
 ===== Read the root password
 
 Every VM generates its own `root` password on first boot.
-SSH in as the administrator user and read it:
+SSH in as the administrator user you chose and read it:
 
 [source,shell]
 ----
-ssh -i my-key.pem azureuser@<vm-public-ip>
+ssh -i ~/.ssh/my-key <admin-user>@<vm-public-ip>
 cat ~/arcadedb-root-password.txt
 ----
 
 Store the password in your secrets manager, such as Azure Key Vault, then delete the file from the VM.
+The server does not read that copy: it reads `/etc/arcadedb/root-password` through the
+<<arcadedb-settings,`arcadedb.server.rootPasswordPath`>> setting, so deleting the file in your home directory changes nothing for the server.
 
 [[azure-marketplace-connect]]
 ===== Connect
 
-Open Studio at `http://<vm-public-ip>:2480` and log in as `root`.
+Find the public IP address under *Overview* of the VM in the Azure portal, open Studio at `http://<vm-public-ip>:2480` and log in as `root`.
 To keep port 2480 closed to the internet altogether, reach it through an SSH tunnel instead and open `http://localhost:2480`:
 
 [source,shell]
 ----
-ssh -i my-key.pem -L 2480:localhost:2480 azureuser@<vm-public-ip>
+ssh -i ~/.ssh/my-key -L 2480:localhost:2480 <admin-user>@<vm-public-ip>
 ----
 
 Check the server from the command line:
@@ -66,7 +82,7 @@ curl -s -u root:<password> http://<vm-public-ip>:2480/api/v1/server?mode=basic
 ----
 
 Applications connect over the HTTP API on port 2480 with any of the <<languages-drivers,drivers>>.
-The plain HTTP port is meant for private networks: for traffic that crosses the internet, put Azure Application Gateway or another reverse proxy with a TLS certificate in front of the VM, or connect over a VPN, Azure Bastion or an SSH tunnel.
+The server does not serve HTTPS by default, and the plain HTTP port is meant for private networks: for traffic that crosses the internet, put an Azure Application Gateway or another reverse proxy that terminates TLS in front of the VM, or connect over a VPN, Azure Bastion or an SSH tunnel.
 
 [[azure-marketplace-operate]]
 ===== Operate the server
@@ -77,13 +93,52 @@ The plain HTTP port is meant for private networks: for traffic that crosses the 
 | Service status | `sudo systemctl status arcadedb`
 | Restart | `sudo systemctl restart arcadedb`
 | Database files | `/var/lib/arcadedb/databases`
+| Backups | `/var/lib/arcadedb/backups`
+| Server logs | `/var/log/arcadedb` and `sudo journalctl -u arcadedb`
 |===
 
-Keep the databases on the VM's managed disk and back them up with <<backup,ArcadeDB backups>> or disk snapshots.
-The software fee stops while the VM is stopped (deallocated); managed disk storage is still billed.
+The JVM heap is sized from the VM memory, and remote JMX is turned off.
+
+Keep the databases on the VM's managed disk and back them up with <<backup,ArcadeDB backups>> or Azure disk snapshots (or Azure Backup).
+To send the logs to Azure Monitor, install the Azure Monitor Agent extension on the VM and add a data collection rule for syslog or the log files.
+The software fee stops while the VM is deallocated; disk storage is still billed.
+
+[[azure-marketplace-settings]]
+===== Change server settings
+
+The server settings are JVM properties in the `ARCADEDB_SETTINGS` variable of the `arcadedb` systemd unit.
+Override them with a systemd drop-in rather than by editing the unit file:
+
+[source,shell]
+----
+sudo systemctl edit arcadedb
+----
+
+In the editor, set the whole variable again: the drop-in replaces it, so keep the three settings the image ships with and add yours after them.
+For example, to enable the PostgreSQL protocol:
+
+[source,ini]
+----
+[Service]
+Environment="ARCADEDB_SETTINGS=-Darcadedb.server.rootPasswordPath=/etc/arcadedb/root-password -Darcadedb.server.databaseDirectory=/var/lib/arcadedb/databases -Darcadedb.server.backupDirectory=/var/lib/arcadedb/backups -Darcadedb.server.plugins=Postgres:com.arcadedb.postgres.PostgresProtocolPlugin"
+----
+
+Then apply it with `sudo systemctl restart arcadedb`, and open the protocol's port in the network security group from your own IP range only.
+Separate several plugins with commas.
+The plugin values are:
+
+[%header,cols="1,3"]
+|===
+| Protocol | Plugin value
+| PostgreSQL (5432) | `Postgres:com.arcadedb.postgres.PostgresProtocolPlugin`
+| Bolt (7687) | `Bolt:com.arcadedb.bolt.BoltProtocolPlugin`
+| Gremlin (8182) | `GremlinServer:com.arcadedb.server.gremlin.GremlinServerPlugin`
+|===
+
+See <<changing-settings,Changing settings>> and the <<arcadedb-settings,settings reference>> for the other settings.
 
 [[azure-marketplace-upgrade]]
 ===== Upgrade
 
-A new ArcadeDB release is published as a new version of the Marketplace image.
+A new ArcadeDB release is published as a new version of the Marketplace offer.
 To move an existing VM to it, take a <<backup,backup>>, create a new VM from the new version, and restore the backup there, following the <<upgrade,upgrade checklist>> of the release.

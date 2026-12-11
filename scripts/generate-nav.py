@@ -179,6 +179,7 @@ NAV_STRUCTURE: list[dict] = [
                 ("how-to/operations/native-image.adoc", "Native Image"),
                 ("how-to/operations/kubernetes.adoc", "Kubernetes"),
                 ("how-to/operations/aws-marketplace.adoc", "AWS Marketplace (EC2)"),
+                ("how-to/operations/azure-marketplace.adoc", "Azure Marketplace (VM)"),
                 "tutorials/embed-server.adoc",
                 ("how-to/operations/server.adoc", "Server Configuration"),
                 ("how-to/operations/settings.adoc", "Changing Settings"),
