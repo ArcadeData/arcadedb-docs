@@ -476,11 +476,17 @@ Quantizes vector to 8-bit integers using min-max scaling.
 
 *Syntax:* `vector.quantizeint8(<vector>)`
 
-*Returns:* ByteArray - Quantized vector
+*Returns:* Map - `quantized` (the byte codes, from -128 to 127), and the `min` and `max` of the original vector that
+`vector.dequantizeint8()` needs to scale the codes back
+
+The result is a plain map: an HTTP client reads it as JSON, and it can be stored in a property and read back later _(since v27.1.1; before, a client received the text of an internal Java object and a stored result read back as `null`)_.
 
 [source,sql]
 ----
 SELECT vector.quantizeint8([0.1, 0.5, 0.9])
+-- Returns: {"quantized": [-128, 0, 127], "min": 0.1, "max": 0.9}
+
+INSERT INTO Embedding SET q = vector.quantizeint8([0.1, 0.5, 0.9])
 ----
 
 '''
@@ -490,7 +496,9 @@ SELECT vector.quantizeint8([0.1, 0.5, 0.9])
 
 Dequantizes 8-bit integers back to float vector (approximate recovery). Pass the result of
 `vector.quantizeint8()` directly (the `min`/`max` are read from it), or supply the bytes with explicit
-`min`/`max`.
+`min`/`max`. The result can also be a map read back from a stored property or sent by a client
+(`{quantized, min, max}`); a map that cannot be a valid result (a missing or non-finite `min`/`max`, `min` greater
+than `max`, a code outside -128..127) is refused with an error _(since v27.1.1)_.
 
 *Syntax:* `vector.dequantizeint8(<result>)` or `vector.dequantizeint8(<quantized>, <min>, <max>)`
 
@@ -513,11 +521,15 @@ arbitrarily-centered embeddings.
 
 *Syntax:* `vector.quantizebinary(<vector>)`
 
-*Returns:* ByteArray - Binary quantized vector
+*Returns:* Map - `packed` (the bits, 8 per byte), the `median` used as the threshold, and the `originalLength` of
+the vector, which the Hamming distance and `vector.dequantizebinary()` need
+
+The result is a plain map: an HTTP client reads it as JSON, and it can be stored in a property and read back later _(since v27.1.1; before, a client received the text of an internal Java object and a stored result read back as `null`)_. Cypher does not accept a map as a property value, so store it with SQL.
 
 [source,sql]
 ----
 SELECT vector.quantizebinary([0.1, 0.5, 0.9])
+-- Returns: {"packed": [6], "median": 0.5, "originalLength": 3}
 ----
 
 '''
@@ -528,7 +540,9 @@ SELECT vector.quantizebinary([0.1, 0.5, 0.9])
 Reconstructs an approximate float vector from a binary-quantized result. Binary quantization keeps only
 one bit per dimension (the sign relative to the median), so this is lossy: each bit maps to `highValue`
 (default `1.0`) when set or `lowValue` (default `-1.0`) when clear. Accepts the result of
-`vector.quantizebinary()` directly.
+`vector.quantizebinary()` directly, or the same map read back from a stored property or sent by a client
+(`{packed, median, originalLength}`); a map whose `originalLength` does not fit its `packed` bytes is refused with an
+error _(since v27.1.1)_.
 
 *Syntax:* `vector.dequantizebinary(<quantized> [, <lowValue>, <highValue>])`
 
@@ -789,8 +803,10 @@ SELECT vector.l2distance([0.0, 0.0], [3.0, 4.0])
 ====== vector.approxdistance()
 
 Computes approximate distance between quantized vectors without full dequantization. When you pass the
-result objects of `vector.quantizeint8()`/`vector.quantizebinary()`, the mode is inferred and the third
-argument can be omitted; the explicit mode is still required for raw byte arrays.
+results of `vector.quantizeint8()`/`vector.quantizebinary()`, the mode is inferred and the third
+argument can be omitted; the explicit mode is still required for raw byte arrays. A result can be passed as it
+was returned, or as the map read back from a stored property or sent by a client _(since v27.1.1)_. Two binary
+results of different original lengths are refused with an error.
 
 *Syntax:* `vector.approxdistance(<quantized1>, <quantized2> [, <mode>])`
 
@@ -800,7 +816,7 @@ argument can be omitted; the explicit mode is still required for raw byte arrays
   scalar distances rank in the same order, even though their absolute values differ). Accepts a
   `vector.quantizeint8()` result or a raw int8 byte array.
 * `'BINARY'` - Very fast Hamming distance, 8x fewer operations. Requires the `vector.quantizebinary()`
-  result object (raw packed bits are not enough - the Hamming normalization needs the original length).
+  result (raw packed bits are not enough - the Hamming normalization needs the original length).
 
 *Returns:* Double - Approximate distance
 
