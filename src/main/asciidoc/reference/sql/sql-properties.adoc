@@ -68,7 +68,7 @@ IMPORTANT: The `hidden` attribute was *removed* and there is *no plan to reimple
 It is still accepted by the parser and stored in the schema so that existing scripts and databases keep working, but it no longer has any effect on queries: a property flagged as `hidden` is returned by `SELECT * FROM` exactly like any other property.
 Do not use it to conceal data: to keep a property out of a result set, list the properties you want explicitly (`SELECT name, email FROM ...`) instead of using `+*+`; to restrict who can read a property, use the <<security,security>> layer.
 
-NOTE: When you create a property, ArcadeDB reads the records already stored in the type (including its subtypes) and checks them against the declaration: the declared type (a value that cannot be read as that type, such as `'abc'` for an `INTEGER`, is refused), `mandatory`, `notnull`, `min`, `max` and `regexp`.
+NOTE: When you create a property, ArcadeDB reads the records already stored in the type (including its subtypes) and checks them against the declaration: the declared type (a value that cannot be read as that type, such as `'abc'` for an `INTEGER`, is refused, and _(since v27.1.1)_ so is a text that can, such as `'5'`), `mandatory`, `notnull`, `min`, `max` and `regexp`.
 If a record does not satisfy the declaration, the statement fails, names the first offending record, and the property is not created.
 `ALTER PROPERTY ... MANDATORY`, `NOTNULL`, `MIN`, `MAX` and `REGEXP`, and the openCypher `NOT NULL` and `NODE KEY` constraints, make the same check.
 _(Since v26.12.1)_ The refusal is a `ValidationException` whose kind names the constraint (`MANDATORY`, `NOT_NULL`, `MIN`, ...), answered over HTTP with `400` and the kind in `exceptionArgs`. Before, a `MANDATORY` or `NOTNULL` refusal was a `CommandExecutionException` answered with `500`.
@@ -95,6 +95,24 @@ CREATE PROPERTY T.n STRING
 ----
 
 This behavior changed in 26.11.1 (issue #10204). Before, `CREATE PROPERTY T.n STRING` was accepted without converting the stored values, and an index on `n` then compared them as text while a scan compared them natively, so range conditions and `ORDER BY` could disagree depending on whether the index was used. A script that declares a `STRING` property over existing non-string values now fails until the values are converted.
+====
+
+[NOTE]
+====
+_(Since v27.1.1, issue #14795)_ The mirror case is refused too. A property declared `BYTE`, `SHORT`, `INTEGER`, `LONG`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME` (or one of its precision variants) or `BOOLEAN` is refused over records that already hold the property as a text, even one that reads as the declared type (`'5'`, `'50.5'`, `'2024-01-02'`, `'true'`). A `BOOLEAN` property is refused over a stored number such as `1` or `0` as well. The error names the record and suggests converting the values first, for example:
+
+[source,sql]
+----
+UPDATE T SET n = n.convert('INTEGER')
+CREATE PROPERTY T.n INTEGER
+----
+
+The record keeps the text, while an index on the declared property keys the converted value, so a scan and an index disagreed on equality, ranges and `ORDER BY`: with `'5'`, `'50'`, `'100'` and `7` stored under an `INTEGER` property, `WHERE n > 9` answered no row from a scan and the records of `'50'` and `'100'` from an index. Before, such a declaration was accepted.
+
+The same refusal applies to the other statements that check the declared type against the stored records: a property rename onto a name the records already hold as a text, `ALTER TYPE ... SUPERTYPE +` (see <<sql-alter-type,`ALTER TYPE`>>) and the openCypher `REQUIRE n.p IS :: <type>`, including the declaration `DROP CONSTRAINT` puts back (see <<cypher-create-constraint,`CREATE CONSTRAINT`>>).
+A value that a scan and an index read alike is still accepted: an integer under `LONG`, `DOUBLE` or `DECIMAL`, a `DOUBLE` that fits an `INTEGER` (`5.0`), an epoch `LONG` under `DATETIME`, a date under `DATE` and a boolean under `BOOLEAN`.
+`ALTER PROPERTY ... MIN`, `MAX` and `REGEXP` do not check the declared type again, so they are unchanged.
+A script that declares such a property over existing texts now fails until the values are converted.
 ====
 
 NOTE: _(Since v26.11.1)_ `CREATE PROPERTY` and `ALTER PROPERTY` read an attribute value the same way. `null` removes the attribute (`regexp null`, `min null`, `max null`, `compression null`), while a quoted `'null'` is the text. A flag (`mandatory`, `notnull`, `readonly`, `hidden`, `external`) takes `true` or `false`. _(Since v26.12.1)_ In `ALTER PROPERTY` a flag named without a value turns it on, as in `CREATE PROPERTY`: `ALTER PROPERTY Doc.name MANDATORY` is the same as `MANDATORY true`. An attribute that takes a value (`min`, `max`, `regexp`, `compression`, `default`, `name`) named without one is refused with a message naming it (HTTP `400`) and the property is left as it was; before, either form answered a `500` with a `NullPointerException`. A bare word such as `ALTER PROPERTY Doc.name REGEXP abc` is a field reference, not a value, and is refused: quote it (`'abc'`). Earlier versions stored the text `null` as the pattern of `CREATE PROPERTY ... (regexp null)`, which left the property unable to hold any other value, and silently removed the attribute on `ALTER PROPERTY` with a bare word.
@@ -244,7 +262,7 @@ ALTER PROPERTY <type-name>.<property-name> NAME <new-property-name>
     Not allowed on an indexed property, on a column declared directly on a TIME SERIES type, if `<new-property-name>` already exists on the type, or (since v26.12.1) if another type of the same hierarchy declares `<new-property-name>` with another type.
     _(Since v26.12.1, issue #12930)_ The constraints of the property move to the new name while the values stay under the old one, so the rename scans the existing records, like setting `mandatory` or `notnull` does, and is refused with a `ValidationException`, naming the first offending record, if a record would violate them under the new name.
     A `MANDATORY` property of a type with records can therefore not be renamed until the values are copied under the new name (`UPDATE User SET lastName = surname`).
-    A `NOTNULL` property is renamed over records that lack the new name, and refused when a record holds `null` under it. `MIN`, `MAX`, `REGEXP` and the declared type are checked against the values already stored under the new name.
+    A `NOTNULL` property is renamed over records that lack the new name, and refused when a record holds `null` under it. `MIN`, `MAX`, `REGEXP` and the declared type are checked against the values already stored under the new name. _(Since v27.1.1, issue #14795)_ A text stored under the new name is refused under a declared type other than `STRING`, as in `CREATE PROPERTY`.
     A property without constraints, or on a type without records, is renamed as before. Before v26.12.1 the rename was accepted and left every record violating the constraint, so any later update of those records was refused.
  ** `mandatory <true|false>` If true, the property must be present. Default is false.
     Setting it to true scans the existing records and is refused, naming the first offending record, if any of them has no value for the property.
