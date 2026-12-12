@@ -57,6 +57,31 @@ For a *bulk* load of vertices and edges (as opposed to the occasional multi-stat
 The <<http-batch,`/api/v1/batch` HTTP endpoint>> and the <<java-batch-importer,`GraphBatch`>> Java API are purpose-built for this and measure several times faster on large imports.
 ====
 
+[[sql-script-planning]]
+===== A statement sees the schema changes made before it
+
+Each statement of a script is planned when the script reaches it, not before the script starts, so it sees the types, buckets and indexes that the statements before it created, altered or dropped.
+Given a type `T` that holds the row `k = 1`, this script answers `1` and `9`, as the same three statements sent one by one do:
+
+[source,sql]
+----
+CREATE DOCUMENT TYPE TS EXTENDS T;
+INSERT INTO TS SET k = 9;
+SELECT k FROM T ORDER BY k;
+----
+
+The same holds for the statements of a `BEGIN ... COMMIT` block and for the bodies of `IF`, `FOREACH`, `WHILE` and `COMMIT RETRY`.
+
+Two things follow from it:
+
+* A statement that cannot be planned, for example because its type does not exist, fails when the script reaches it, after the statements before it have run.
+  Schema DDL is not rolled back (see the note at the top of this page), so the schema statements that ran before it stay applied.
+* A statement after a `RETURN` is never planned: `SELECT 1; RETURN 2; SELECT FROM NoSuchType;` answers `2`.
+
+The checks that need no plan still refuse the script before anything runs: a `COMMIT` without a `BEGIN`, a `BEGIN` without a `COMMIT` or `ROLLBACK`, and an invalid `COMMIT RETRY` count.
+
+_(Since v27.1.1, issue #14779. Before, every statement was planned before the first one ran, so a statement after a schema change missed it: it read too few rows, failed with `Type ... was not found` or with a stale index error.)_
+
 ===== Differences between `sql` and `sqlscript`
 
 [%header,cols="1,3,3"]
@@ -151,7 +176,7 @@ LET v2 = SELECT FROM Account WHERE id = 1;  -- guaranteed to match v1
 COMMIT;
 ----
 
-A top-level `ROLLBACK` closes the innermost open `BEGIN` block, as a `COMMIT` without `RETRY` does, and the statements after it run normally. A `ROLLBACK` in the middle of a block ends that block, so a later `COMMIT` of the same block is refused with `Found COMMIT statement without a BEGIN`. A `BEGIN` still open at the end of the script is refused before the script runs with `Found BEGIN statement without a COMMIT or ROLLBACK`, a client error (`400` over HTTP) _(since v26.12.1, before the rest of the script was silently skipped)_.
+A top-level `ROLLBACK` closes the innermost open `BEGIN` block, as a `COMMIT` without `RETRY` does, and the statements after it run normally. A `ROLLBACK` in the middle of a block ends that block, so a later `COMMIT` of the same block is refused with `Found COMMIT statement without a BEGIN`. A `ROLLBACK` with no `BEGIN` of its own to close, at the top level or inside an `IF`, `WHILE` or `FOREACH`, is refused the same way with `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP): it never ends the transaction the script runs in (the HTTP request's, or the one the embedding application opened) _(since v27.1.1, issue #14961, before it rolled that transaction back and the statements before it were lost)_. A `BEGIN` still open at the end of the script is refused before the script runs with `Found BEGIN statement without a COMMIT or ROLLBACK`, a client error (`400` over HTTP) _(since v26.12.1, before the rest of the script was silently skipped)_.
 
 Transactions nest up to a limit (3 by default). A `BEGIN` inside a loop that never commits goes past it, and the script fails with `Cannot execute BEGIN: Exceeded number of 3 nested transactions...`, a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_.
 
@@ -164,13 +189,14 @@ COMMIT [RETRY <n> [ELSE { <statements> } [AND] (FAIL | CONTINUE)]]
 ----
 
 * Without arguments, `COMMIT` simply commits the current transaction.
-* `RETRY <n>` makes the server re-run the whole `BEGIN ... COMMIT` block on a retryable failure, up to `n` times. Retryable failures include `NeedRetryException` (concurrent modification, MVCC conflicts) and transient transaction-lock timeouts. A `DuplicatedKeyException` is retried once, as by the Java API's `db.transaction()`: for example an `UPSERT` that lost a race to a concurrent insert of the same key finds the committed record on the second attempt _(since v26.11.1)_. Between attempts the server waits a random delay capped by `arcadedb.txRetryDelay` (default 100 ms).
+* `RETRY <n>` makes the server re-run the whole `BEGIN ... COMMIT` block on a retryable failure, up to `n` times. Retryable failures include `NeedRetryException` (concurrent modification, MVCC conflicts) and transient transaction-lock timeouts. A `DuplicatedKeyException` is retried once per duplicated key _(since v27.1.1, before it was once per block)_, as by the Java API's `db.transaction()`: for example an `UPSERT` that lost a race to a concurrent insert of the same key finds the committed record on the second attempt _(since v26.11.1)_. Between attempts the server waits a random delay capped by `arcadedb.txRetryDelay` (default 100 ms).
 * A refusal that holds on this server until something outside it changes is not retried: an HA follower that refuses leader-only work (a schema change, a security mutation) and names the leader raises its `ServerIsNotTheLeaderException` on the first attempt, without running `ELSE` and without `AND CONTINUE` suppressing it, so the client can send the work to the leader. A refusal raised during an election, which names no leader, is still retried. _(Since v26.10.2)_
-* `ELSE { ... }` is the fallback block executed when retries are exhausted. A duplicated key is retried once only, so the block runs once that retry has failed, whatever `<n>` is _(since v26.12.1, before it ran only with `RETRY 1` and a larger `<n>` raised the duplicated key instead)_. A failed attempt takes back the work of its own `BEGIN ... COMMIT` block only: what the script did before the `BEGIN` is kept, and `ELSE` runs inside the transaction the script was in _(since v26.12.1)_.
+* `ELSE { ... }` is the fallback block executed when retries are exhausted. The same duplicated key is retried once only, so the block runs when that key fails again, even if `<n>` allows more attempts _(since v26.12.1, before it ran only with `RETRY 1` and a larger `<n>` raised the duplicated key instead)_. A failed attempt takes back the work of its own `BEGIN ... COMMIT` block only: what the script did before the `BEGIN` is kept, and `ELSE` runs inside the transaction the script was in _(since v26.12.1)_.
 * `RETRY 0` asks for a retry count no loop can run and fails with `Invalid retry number 0`, a client error (`400` over HTTP) _(since v26.12.1, issue #12809, before it was `500`)_.
 * `AND FAIL` (the default when `ELSE` is omitted) re-throws the original exception after the fallback runs.
 * `AND CONTINUE` swallows the exception and lets the script keep going.
 * A `COMMIT` with no transaction open fails with `Found COMMIT statement without a BEGIN`, a client error (`400` over HTTP). A top-level `COMMIT` is refused before the script runs; one inside an `IF`, `WHILE` or `FOREACH` is refused when it is reached, because only then is it known whether a transaction is open _(since v26.12.1, before the nested form answered `Transaction not begun` with `500`)_.
+* A `COMMIT` can only end a transaction the script began with its own `BEGIN`. The transaction the script runs in (the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`) is not the script's to end, so a `COMMIT` that finds only that one open is refused with the same `Found COMMIT statement without a BEGIN`, also inside an `IF`, `WHILE` or `FOREACH`, and the transaction stays as it was. If a later statement of the script fails, nothing the script wrote is stored _(since v27.1.1, issue #14961, before the nested `COMMIT` committed that transaction and the statements before it stayed stored)_.
 
 This is the building block that makes server-side scripts safe to run from many concurrent clients: each conflict is resolved on the server, and the client only sees the final result.
 
@@ -236,7 +262,7 @@ COMMIT;
 
 A `LOCK` has to come before the first modification of the transaction, and only one is allowed per transaction. A `LOCK` after a modification (or after the script ended its transaction), or a second `LOCK`, fails with `Cannot execute LOCK TYPE ...: Explicit lock must be acquired before any modification` (or `Explicit lock already acquired`), a client error (`400` over HTTP) _(since v26.12.1, before it was `500`)_. A lock that cannot be taken in time is still a retryable conflict.
 
-NOTE: Every type written in the transaction has to be locked. Committing a transaction that modified a type (or bucket) that was not locked fails with `Cannot commit transaction because not all the modified resources were locked`. In the example above `Audit` is written, so it is listed in `LOCK TYPE` together with `Account`. A `LOCK` covers only the types and buckets it names, whatever an earlier transaction on the same thread locked. _(Since v26.12.1: a `LOCK` also took the locks of every type and bucket an earlier `LOCK` on the same thread had named, so a transaction that wrote a type it never locked could commit, and writers of unrelated types waited on each other.)_
+NOTE: Every type written in the transaction has to be locked. Committing a transaction that modified a type (or bucket) that was not locked fails with `Cannot commit transaction because not all the modified resources were locked`, a client error as well: `400` over HTTP (`ExplicitLockViolationException`, a `TransactionException`) and `INVALID_ARGUMENT` over gRPC _(since v27.1.1, issue #14955, before it was `500`)_. In the example above `Audit` is written, so it is listed in `LOCK TYPE` together with `Account`. A `LOCK` covers only the types and buckets it names, whatever an earlier transaction on the same thread locked. _(Since v26.12.1: a `LOCK` also took the locks of every type and bucket an earlier `LOCK` on the same thread had named, so a transaction that wrote a type it never locked could commit, and writers of unrelated types waited on each other.)_
 
 `LOCK TYPE` also locks every subtype, and for a vertex type every file its vertices write: the edge-list buckets and the <<supernodes,super-node>> stripe buckets. _(Since v26.10.2: adding an edge to a vertex of a subtype, or to a super-node, under `LOCK TYPE` failed the commit with the error above.)_
 
@@ -284,7 +310,7 @@ LET a = SELECT k, i * 10 AS z FROM T;
 SELECT k, z FROM $a;
 ----
 
-*Dynamic typing.* Type names in `SELECT`, `INSERT`, `CREATE`, etc. can come from a variable -- but only when the statement is itself the right-hand side of a `LET`:
+*Dynamic typing.* Type names in `SELECT`, `INSERT`, `CREATE`, etc. can come from a variable -- but only when the statement is itself the right-hand side of a `LET` (the target of a `SELECT`, `UPDATE` or `DELETE` is the exception, see below):
 
 [source,sql]
 ----
@@ -299,6 +325,18 @@ LET myedge = 'Lives';
 LET r = CREATE EDGE $myedge FROM #1:0 TO #1:1;
 RETURN $r;
 ----
+
+The target of a `SELECT`, `UPDATE` or `DELETE` also reads a variable that holds a String when the statement stands on its own in the script, not only as the right-hand side of a `LET`. It gives the same answer as inside an `IF` or `FOREACH` body: a type name reads the records of that type and its subtypes, with the same permission checks as `FROM <type>`; a `'#bucket:position'` String (alone or as an item of a list) reads that record; an unknown type name fails with a `Type with name '...' was not found` error. This applies to a variable used as it is (`$var`), not to one with a modifier such as `$var[0]`.
+
+[source,sql]
+----
+LET mytype = 'vec';
+SELECT count(*) AS c FROM $mytype;
+UPDATE $mytype SET seen = true;
+DELETE FROM $mytype WHERE num < 0;
+----
+
+NOTE: A statement of a script that stands on its own is planned before the script runs, so the type behind `$var` is only known when it runs: `FROM $var WHERE ...` scans the type and then filters, without using an index of the type. Inside an `IF` or `FOREACH` body the statement is planned with the variable already set and can use an index.
 
 [[sql-script-set-global]]
 ===== SET GLOBAL -- database-scoped variables
@@ -332,7 +370,7 @@ RETURN [<expression>]
 * a query: `RETURN (SELECT FROM Foo);`
 * an array (HTTP only): `RETURN [ $a, $b ];`
 * a map (HTTP only): `RETURN { 'first': $a, 'second': $b };`
-* nothing -- exits the script with an empty result.
+* nothing -- exits the script with an empty result. A bare `RETURN` answers no row at all, while `RETURN null` answers one row holding `null` _(since v27.1.1, before a bare `RETURN` answered one row holding `null` too)_.
 
 A `RETURN` inside an `IF`, `FOREACH` or `WHILE` block ends the whole script, not only the block, and the statements after the block do not run. A block that finishes without executing its `RETURN` (an `IF` that is not taken, a loop with no iterations, or a loop that ends on `BREAK`) lets the script go on with the next statement _(since v26.12.1, before a `FOREACH` or `WHILE` holding a `RETURN` and followed by another statement failed with `NoSuchElementException`, and an `IF` whose branch ended with an `IF` that was not taken ended the script with an empty result)_.
 
@@ -403,12 +441,41 @@ FOREACH ($i IN [1, 2, 3]) {
 }
 ----
 
+The loop variable is set to each item in turn. When the loop runs out of items, a variable of the same name that the script set before the loop gets its value back, and no such variable is left behind if there was none. A loop that ends on `BREAK` keeps the item it stopped on, so a search loop can read it afterwards _(since v27.1.1, before the loop variable replaced a variable of the same name set before the loop, which was `null` after the loop)_.
+
+[source,sql]
+----
+LET $i = 100;
+FOREACH ($i IN [1, 2, 3]) {
+  LET $z = 1;
+}
+RETURN $i;   -- 100
+
+FOREACH ($x IN [1, 2, 3]) {
+  IF ($x = 2) {
+    BREAK;
+  }
+}
+RETURN $x;   -- 2
+----
+
 [source,sql]
 ----
 -- bulk-create edges from a query result
 LET people = SELECT FROM Person WHERE city = 'London';
 FOREACH ($p IN $people) {
   CREATE EDGE LivesIn FROM $p TO (SELECT FROM City WHERE name = 'London');
+}
+----
+
+A loop variable that holds one record can be the target of `UPDATE`, `DELETE FROM` and `SELECT FROM` inside the loop body, and so can a `LET` variable that holds one record inside an `IF` body, exactly as at the top level of the script _(since v27.1.1, before these statements failed with `Type with name '$p' was not found`)_. The rules of a variable target are the same inside a block: a variable that holds projection rows without `@rid` is refused, and a variable that holds a map or a list with no records matches nothing.
+
+[source,sql]
+----
+-- update every row of a query result, one at a time
+LET people = SELECT FROM Person WHERE city = 'London';
+FOREACH ($p IN $people) {
+  UPDATE $p SET visited = true;
 }
 ----
 
@@ -436,7 +503,7 @@ WHILE ($i < 10) {
 [[sql-script-break]]
 ===== BREAK -- exit the current loop
 
-`BREAK` exits the innermost `FOREACH` or `WHILE`.
+`BREAK` exits the innermost `FOREACH` or `WHILE`. A `BREAK` that no loop encloses (at the top of the script, in an `IF` or `ELSE` block outside any loop, or in a `COMMIT RETRY ... ELSE` block outside any loop) is refused before the script starts with `Found BREAK statement outside of a FOREACH or WHILE loop`, a parsing error (`400` over HTTP) _(since v27.1.1, before it was accepted and silently ended the script with an empty result)_.
 
 [source,sql]
 ----

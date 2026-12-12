@@ -49,12 +49,46 @@ SELECT first(out('friends').name, NULL) AS firstFriend FROM Profiles
 
 In the above example, the `first()` function doesn't aggregate everything in only one record, but rather returns one record per `Profile`, where the `firstFriend` is the first item of the collection received as the parameter.
 
+===== Aggregate outside an aggregation
+
+An aggregate function used where no aggregation takes place, such as the value of `INSERT ... SET` or `UPDATE ... SET`, a `LET` or a `WHERE` condition, is computed over its own arguments, as `SELECT` without `FROM` does:
+
+[source,sql]
+----
+INSERT INTO D SET v = median([1, 2, 3])
+----
+
+This stores `2.0`. _(Since v27.1.1: before, `median()`, `percentile()`, `variance()`, `stddev()` and `concat()` stored `null` in these positions, issue #15024.)_
+
 ===== Argument count
 
 Every function accepts a fixed range of arguments. A call outside that range is refused when the statement is parsed,
 with a `CommandSemanticException` such as `Function 'duration' expects 1-2 arguments but got 3`. Extra arguments are never
 silently ignored. _(Since v26.12.1: before, about 46 geo, graph, math, time, time series and vector functions checked
 the count only when they ran, each with its own exception, and some ignored extra arguments, issue #11944.)_
+
+[[sql-functions-java-math]]
+===== Java Math functions
+
+Every public static method of `java.lang.Math` is available as a SQL function with the `math_` prefix, for example
+`math_round()`, `math_ulp()`, `math_nextUp()`, `math_copySign()` or `math_floorDiv()`.
+
+When a method comes in several forms, the one that fits the arguments is used:
+
+* an INTEGER or a LONG argument is computed in double precision when the method has a `double` form, so `math_round()` of an
+INTEGER or a LONG answers a LONG, and `math_signum()`, `math_ulp()`, `math_nextUp()` and the like answer a DOUBLE
+* a FLOAT argument keeps the `float` form
+* `math_abs()`, `math_max()`, `math_min()`, `math_floorDiv()` and the `+*Exact+` functions have exact `int` and `long` forms, and
+answer an INTEGER or a LONG
+
+[source,sql]
+----
+SELECT math_round(123456789) AS id, math_round(1700000000000) AS epochMs
+----
+
+This returns `123456789` and `1700000000000`. _(Since v27.1.1: before, an INTEGER or a LONG was computed in single precision,
+which keeps 24 bits, so the statement above answered `123456792` and `2147483647`, and `math_ulp(5)` answered
+`4.7683716E-7` instead of `8.881784197001252E-16`, issue #14586.)_
 
 ===== Function Reference
 
@@ -148,6 +182,8 @@ See also: <<algo-astar,Graph Algorithms: A*>> for the Cypher procedure variant w
 ====== avg() pass:[<span class="fn-badge fn-badge-math">math</span>]
 
 Returns the https://en.wikipedia.org/wiki/Arithmetic_mean[arithmetic mean]. The mean of integer values is a `DOUBLE`, even when their sum is too large for a `LONG`; the mean of `DECIMAL` values is a `DECIMAL`. The mean of `DOUBLE` or `FLOAT` values is computed from their exact sum (see <<sum,sum()>>), so it is the same on every run _(since v26.12.1)_.
+
+The mean of `DECIMAL` values is `sum() / count()` as the `/` operator divides it (see <<sql-mathematical-operations,Mathematical Operations>>): the exact quotient when it terminates, otherwise rounded to 34 significant digits, and never with fewer decimals than the sum has. The mean of one value is that value, so the mean of a single `DECIMAL` `1E-12` is `1E-12`, and the mean of the `DECIMAL` values `1.50` and `2.50` is `2.00`. _(Since v27.1.1; before, the mean was rounded to 10 decimals, so the mean of a single `1E-12` was `0E-10`.)_ A sum whose scale is more than 4000 apart from the count's is refused with an `ArithmeticErrorException`, as `sum() / count()` is.
 
 Syntax: `avg(&lt;field|value&gt; [,&lt;field|value&gt;]*)`
 
@@ -533,7 +569,7 @@ Syntax: `duration(&lt;field|integer&gt;, &#39;&lt;string&gt;&#39;)` | `duration(
 
 The two-argument form takes an amount and a time unit. The one-argument forms are the ones openCypher's `duration()` accepts, read by the same parser: an ISO-8601 duration text (`'PT1H30M'`, `'P2DT3H'`, `'P1W'`, `'PT0.5S'`, `'-PT2M'`) or a map of components (`{hours: 1, minutes: 30}`, with keys `weeks`, `days`, `hours`, `minutes`, `seconds`, `milliseconds`, `microseconds`, `nanoseconds`).
 
-NOTE: The admissible second argument values are given <<time-units,here>>. A duration is an exact amount of time, so the units with no fixed length, years and months, are refused in every form (`duration(1, 'month')`, `duration('P1M')`, `duration({years: 1})`): use days, hours, minutes, seconds or smaller.
+NOTE: The admissible second argument values are given <<time-units,here>>. A duration is an exact amount of time, so the units with no fixed length, years and months, are refused in every form (`duration(1, 'month')`, `duration('P1M')`, `duration({years: 1})`): use days, hours, minutes, seconds or smaller. An amount too large for a duration, such as `duration(9223372036854775807, 'day')`, is refused with an error in every unit _(since v27.1.1, issue #14882; before, only `week` was, and the other units answered an internal error, HTTP 500)_.
 
 *Examples*
 
@@ -900,6 +936,8 @@ Values are ordered as `ORDER BY`, the indexes and the comparison operators order
 
 NOTE: _(since v26.11.1)_ Before, `max()` and `min()` failed with "cannot compare a value of type byte[] with a value of type byte[]" (and likewise for maps and mixed temporal types) as soon as two rows reached them, and an `ARRAY_OF_*` value was compared as a whole instead of by its elements.
 
+NOTE: _(since v27.1.1, issue #14871)_ One parameter aggregates whatever it mentions, `$current` included: `SELECT max($current.salary) FROM Account` answers one row, like `SELECT max(salary) FROM Account`. Before, a single parameter whose text contained `$current` was not aggregated, and `max()` and `min()` answered one row per record. In a `LET` or a `WHERE` the function still answers the value of the current record.
+
 Syntax: `max(&lt;field&gt; [,&lt;field-n&gt;]*)`
 
 *Examples*
@@ -945,6 +983,7 @@ Returns the minimum value.
 If invoked with more than one parameter, the function doesn't aggregate but returns the minimum value between all the arguments.
 A collection argument (a `LIST`, or an `ARRAY_OF_*` value) is read as its elements, so `min()` answers its smallest element.
 Values are ordered as described for <<max,max()>>, the order of `ORDER BY` _(since v26.11.1)_.
+One parameter aggregates whatever it mentions, `$current` included, as described for <<max,max()>> _(since v27.1.1)_.
 
 Syntax: `min(&lt;field&gt; [, &lt;field-n&gt;]*)`
 
@@ -972,6 +1011,8 @@ SELECT min(salary1, salary2, salary3) FROM Account
 Returns the values that occur with the greatest frequency.
 Nulls are ignored in the calculation.
 
+Values are counted as `DISTINCT` and `GROUP BY` compare them: `1`, `1L` and `1.0` are one value, and so are the `DECIMAL` values `19.9` and `19.90`. Each value is returned once, in the form in which it was first read. _(Since v27.1.1; before, `mode()` counted values by their Java type, so a field that mixed them could return the wrong result)_
+
 Syntax: `mode(&lt;field&gt;)`
 
 *Examples*
@@ -993,6 +1034,11 @@ Syntax: `out([&lt;label-1&gt;] [,&lt;label-n&gt;]*)`
 A `null` label names no edge type and is skipped, so `out('Eats', null)` is `out('Eats')`, and labels that are all `null` follow every edge
 type, as `out()` does. The same holds for `in()`, `both()`, `outE()`, `inE()` and `bothE()` _(since v26.12.1; before, a `null` next to
 another label failed with a `NullPointerException`, a parameter bound to `null` among several labels included)_.
+
+Applied to a list, the function moves along the edges of every record in the list and skips every element that is not a record, such as a
+number, so `[3].out()` is an empty list. A list inside the list is read the same way, so `[[3]].out()` is an empty list too. The same holds
+for `in()`, `both()`, `outE()`, `inE()`, `bothE()`, `outV()` and `inV()` _(since v27.1.1; before, a list inside a list failed with a
+`ClassCastException`, reported to the client as an internal error, as soon as one of its elements was not a record)_.
 
 *Examples*
 
@@ -1065,6 +1111,10 @@ The quantiles have to be in the range 0--1
 The values are sorted by their exact numeric value, so two `LONG` values that read as the same double (above 2^53^) keep their order, and `percentile(v, 0)` and `percentile(v, 1)` answer `min(v)` and `max(v)` _(since v26.12.1)_.
 A percentile that falls between two different values is interpolated and answered as a double.
 One that lands exactly on a value answers it as a double when the double holds it exactly, otherwise as the original value (a `LONG` above 2^53^, a `DECIMAL`), never as a rounded number no record holds _(since v26.12.1)_.
+A percentile that falls between an infinite value and a finite one answers that infinity (`percentile(d, 0.5)` of `-Infinity` and `-2.0` is `-Infinity`), and between `-Infinity` and `Infinity` it answers `NaN`.
+Two finite values so far apart that their distance does not fit a double (`-1.7976931348623157E308` and `1.7976931348623157E308`) are still interpolated to a finite value.
+_(Since v27.1.1, issue #14931; before, `-Infinity` next to a finite value answered `NaN`, and the two far-apart finite values answered `Infinity`.)_
+`median()` follows the same rule.
 
 Syntax: `percentile(&lt;field&gt; [, &lt;quantile-n&gt;]*)`
 
@@ -1224,6 +1274,8 @@ Where:
   Currently allowed parameters are
 - 'maxDepth': integer, maximum depth for paths (ignore path longer that 'maxDepth'). It limits the number of edges on the path, so `maxDepth: 1` finds a direct edge _(since v26.11.1; before, it counted vertices, so a path of exactly `maxDepth` edges was not found)_. It must be a non-negative whole number, and `null` means no bound _(since v26.11.1; before, `null` was read as 0)_
 - 'edge': boolean, include the edges in the result. A boolean or the strings `'true'` and `'false'`; any other value is rejected with an error _(since v26.11.1; before, it was read as `false`)_
+
+When the edge types asked for (all of them when none is named) include a `UNIDIRECTIONAL` one, the function walks the edges the vertices store from the source only, with or without a Graph Analytical View: a path over the stored edges is found, and one that needs an edge walked against its direction is not _(since v27.1.1; before, `OUT` over such a type could answer an empty path)_. See <<algo-shortest-path-sql,Graph Algorithms: shortestPath()>>.
 
 *Examples*
 
@@ -1573,7 +1625,8 @@ SELECT vectorAdd([1.0, 2.0, 3.0], 4.0)
 ====== vectorApproxDistance() pass:[<span class="fn-badge fn-badge-vector">vector</span>]
 
 Computes approximate distance between quantized vectors without intermediate full dequantization.
-When the arguments are the result objects of `vectorQuantizeInt8()`/`vectorQuantizeBinary()` the mode is
+When the arguments are the results of `vectorQuantizeInt8()`/`vectorQuantizeBinary()` (maps, as returned or as read
+back from a stored property or sent by a client _(since v27.1.1)_) the mode is
 inferred and the third argument can be omitted; raw byte arrays still need the explicit mode.
 Two modes are supported:
 
@@ -1652,11 +1705,14 @@ converts a dense to a sparse vector representation, whereas a sparse element is 
 
 Syntax: `vectorDenseToSparse(&lt;vector|field&gt;)`
 
+_(Since v27.1.1)_ The result is a map `{indices, values, dimensions}` (`indices` ascending) that an HTTP client reads as JSON and that can be stored in a property and read back. Before, a client received the text of an internal Java object and a stored result read back as `null`. Cypher does not accept a map as a property value, so store it with SQL. Embedded Java code receives a `Map` instead of a `SparseVector`: `SparseVector.of(result)` converts it back.
+
 *Examples*
 
 [source,sql]
 ----
 SELECT vectorDenseToSparse([0.5, 0.0, 0.1], 0.2)
+-- Returns: {"indices": [0], "values": [0.5], "dimensions": 3}
 ----
 
 '''
@@ -2124,11 +2180,14 @@ Syntax: `vectorSparseCreate(&lt;vector|field&gt;, &lt;vector|field&gt; [, &lt;in
 
 _(Since v26.11.1)_ The dimension, when given, must be a whole positive number in the int range. Every index must be a whole number, not negative and below the dimension. A fractional, out-of-range, zero or negative dimension, a bad index, and a null index element are refused with an error that names the function, instead of being cast or raising a raw `IndexOutOfBoundsException` or `NullPointerException`. The indices of `vector.sparseNeighbors` are checked the same way.
 
+_(Since v27.1.1)_ The result is a map `{indices, values, dimensions}` (`indices` ascending) that an HTTP client reads as JSON and that can be stored in a property and read back. Before, a client received the text of an internal Java object and a stored result read back as `null`. Cypher does not accept a map as a property value, so store it with SQL. Embedded Java code receives a `Map` instead of a `SparseVector`: `SparseVector.of(result)` converts it back.
+
 *Examples*
 
 [source,sql]
 ----
 SELECT vectorSparseCreate([0, 2, 5], [0.5, 0.3, 0.8], 7)
+-- Returns: {"indices": [0, 2, 5], "values": [0.5, 0.3, 0.8], "dimensions": 7}
 ----
 
 '''
@@ -2139,6 +2198,8 @@ SELECT vectorSparseCreate([0, 2, 5], [0.5, 0.3, 0.8], 7)
 Computes https://en.wikipedia.org/wiki/Dot_product[dot product (inner product)] between two sparse vectors.
 
 Syntax: `vectorSparseDot(&lt;sparsevector&gt;, &lt;sparsevector&gt;)`
+
+_(Since v27.1.1)_ A sparse vector is the map `{indices, values, dimensions}` that `vectorSparseCreate()` returns, or the same map read back from a stored property or sent by a client (`dimensions` may be left out). A map that cannot be a valid sparse vector, such as `indices` and `values` of different lengths or an index outside the dimensions, is refused with an error.
 
 *Examples*
 
@@ -2155,6 +2216,8 @@ SELECT vectorSparseDot(vectorDenseToSparse([1.0, 2.0, 3.0]), vectorDenseToSparse
 Converts a sparse vector to dense vector representation.
 
 Syntax: `vectorSparseToDense(&lt;sparsevector&gt;)`
+
+_(Since v27.1.1)_ The argument is the map `{indices, values, dimensions}` that `vectorSparseCreate()` returns, or the same map read back from a stored property or sent by a client (`dimensions` may be left out). A map that cannot be a valid sparse vector is refused with an error.
 
 *Examples*
 
@@ -2390,7 +2453,7 @@ fulltext.searchIndexMore(indexName, sourceRIDs, { <option>: <value>, ... })
 
 Alias: `search_index_more`.
 
-The optional trailing argument is a map of tuning options. Accepted keys: `minTermFreq`, `minDocFreq`, `maxDocFreqPercent`, `maxQueryTerms`, `minWordLen`, `maxWordLen`, `boostByScore`, `excludeSource`, `maxSourceDocs`. Unknown keys are rejected with a descriptive error.
+The optional trailing argument is a map of tuning options. Accepted keys: `minTermFreq`, `minDocFreq`, `maxDocFreqPercent`, `maxQueryTerms`, `minWordLen`, `maxWordLen`, `boostByScore`, `excludeSource`, `maxSourceDocs`. Unknown keys are rejected with a descriptive error, and so is a value outside the valid range of its option. `maxDocFreqPercent` is a fraction of the documents (`0.5` = 50%). See <<full-text-index-mlt-config>> for the valid ranges.
 
 *Examples*
 

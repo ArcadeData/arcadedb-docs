@@ -31,6 +31,7 @@ Default is *false*
 Default is *false*
 ** `readonly &lt;true|false&gt;` If true, the property cannot be changed after the creation of the record.
 Default is *false*
+_(Since v27.1.1, issue #14768)_ The same holds for an embedded document that is already stored, whether it is held in an `EMBEDDED`, a `LIST OF` or a `MAP OF` property or is nested in another embedded document: with a `readonly` property `code` on the type `Addr`, `UPDATE P SET a.code = 'c2'` and `UPDATE P REMOVE a.code` are refused with `The property 'Addr.code' is immutable and cannot be altered`. Changing another property of the embedded document, writing the same value again, and replacing the whole embedded document (`UPDATE P SET a = {"@type": "Addr", "code": "c9"}`, a new document whose values are its first ones) stay allowed. The check compares with the content read back from storage, so an embedded document object created in memory by Java code is not checked when it is changed before it is read from the database again (for example within the transaction that created it). Before, only a record was checked.
 ** `hidden &lt;true|false&gt;` *Deprecated, accepted but ignored.* See the note below.
 Default is *false*
 ** `min &lt;number|string&gt;` Defines the minimum value for this property.
@@ -53,6 +54,10 @@ The value is an *SQL expression*, evaluated once per new record, not a literal: 
 The expression is compiled and validated when the property is declared, so a malformed one is rejected right there rather than silently producing garbage on every record.
 A default written with literals only (a string, a number, a boolean, `null`, or arithmetic over them) is also converted to the property's type at that moment, and refused when the conversion fails, e.g. `INTEGER (default 'dflt')` or `DATE (default 'notadate')`; the property keeps the default it had. A default that calls a function, such as `sysdate()`, is still evaluated per record. _(Since v26.12.1: earlier versions accepted such a default and then refused every new record of the type.)_ A database that already holds one still opens with a warning in the server log, and `ALTER PROPERTY ... DEFAULT` repairs it.
 A default that evaluates to `null` fills in nothing, which makes it equivalent to declaring no default at all - see the note below.
+_(Since v27.1.1, issue #14767)_ The default applies to an embedded document of the type too.
+An embedded document created by a write (an `INSERT` or `UPDATE` that gives a whole embedded value such as `a = {"@type": "Addr"}`, a batch or gRPC write, `newEmbeddedDocument()` in the Java API) takes the default of every property it does not carry when its owner is saved, as a record does, so a `mandatory` property with a default no longer refuses an embedded document that leaves it out. A property set to `NULL` on purpose stays `NULL`.
+This holds for embedded documents held by a property declared as `EMBEDDED`, `LIST` or `MAP`, the ones the other constraints are checked on.
+An embedded document that is already stored is never filled in, even for a default declared later, and changing one field of it (`UPDATE ... SET a.n = 2`) does not fill in the others.
 ** `external &lt;true|false&gt;` If true, the property's value is stored in a paired *external bucket* instead of inline in the primary record.
 The main record carries only a pointer (`[bucketId][position]`) to the external record.
 This keeps the primary bucket pages dense for graph traversal and pushes heavy payloads (vector embeddings, long strings, embedded JSON, full-text payloads) to a separate file that traversal-only queries do not touch.
@@ -68,7 +73,7 @@ IMPORTANT: The `hidden` attribute was *removed* and there is *no plan to reimple
 It is still accepted by the parser and stored in the schema so that existing scripts and databases keep working, but it no longer has any effect on queries: a property flagged as `hidden` is returned by `SELECT * FROM` exactly like any other property.
 Do not use it to conceal data: to keep a property out of a result set, list the properties you want explicitly (`SELECT name, email FROM ...`) instead of using `+*+`; to restrict who can read a property, use the <<security,security>> layer.
 
-NOTE: When you create a property, ArcadeDB reads the records already stored in the type (including its subtypes) and checks them against the declaration: the declared type (a value that cannot be read as that type, such as `'abc'` for an `INTEGER`, is refused), `mandatory`, `notnull`, `min`, `max` and `regexp`.
+NOTE: When you create a property, ArcadeDB reads the records already stored in the type (including its subtypes) and checks them against the declaration: the declared type (a value that cannot be read as that type, such as `'abc'` for an `INTEGER`, is refused, and _(since v27.1.1)_ so is a text that can, such as `'5'`), `mandatory`, `notnull`, `min`, `max` and `regexp`.
 If a record does not satisfy the declaration, the statement fails, names the first offending record, and the property is not created.
 `ALTER PROPERTY ... MANDATORY`, `NOTNULL`, `MIN`, `MAX` and `REGEXP`, and the openCypher `NOT NULL` and `NODE KEY` constraints, make the same check.
 _(Since v26.12.1)_ The refusal is a `ValidationException` whose kind names the constraint (`MANDATORY`, `NOT_NULL`, `MIN`, ...), answered over HTTP with `400` and the kind in `exceptionArgs`. Before, a `MANDATORY` or `NOTNULL` refusal was a `CommandExecutionException` answered with `500`.
@@ -78,9 +83,16 @@ A whole number stored before the declaration is accepted by a numeric `LIST OF` 
 A plain `LINK` over a stored scalar, and `BINARY` and `ARRAY_OF_*` over a value of another shape, are still accepted, because a save accepts them.
 Before, such a declaration was accepted and every later save of the record failed, even an `UPDATE` of another property, with a server error for `LINK OF` over a non-link. `CHECK DATABASE` does not report a record whose stored value its declared type refuses.
 _(Since v26.12.1, issue #14469)_ A `DECIMAL` property with a `min` or `max` over a value stored as a `DOUBLE`, a `FLOAT` or an integer (a decimal such as `1.25` written to an undeclared property is a `DOUBLE`) compares the value as a decimal, so the record keeps saving. Before, every later save of such a record, even an `UPDATE` of another property, failed with a `ClassCastException` until the property was dropped. A stored `NaN` or infinity under such a bound is refused as a value of the wrong type, a `ValidationException` of kind `TYPE`.
+_(Since v26.12.1, issue #14251)_ A `FLOAT` or `DOUBLE` property with a `min` or a `max` refuses `NaN`, as it refuses the infinities: `NaN` is within no range. A save of `NaN` fails with a `ValidationException` of kind `MIN` or `MAX` (`value NaN is not less than or equal to 10`), and so does a `NaN` already stored when `min` or `max` is added. Before, `NaN` was accepted. A property without a `min` or `max` still takes `NaN`.
 
 NOTE: _(Since v26.12.1, issue #12809)_ A value an attribute cannot take is the caller's error: it is answered over HTTP with `400`, and before it was `500`. That covers a flag (`mandatory`, `notnull`, `readonly`, `hidden`) set to anything but `true` or `false`, `null` included (`+MANDATORY takes true or false, not `x`+`), a `min` or `max` the type of the property cannot read (`MIN 1.5` on an `INTEGER`, a negative `MAX` on a `STRING`), a `regexp` that is not a valid pattern or that no value of the type can match, a bare word as a value (`MAX nine`: quote it as a text, or write `null` to remove the attribute), an attribute name the statement does not know (`Invalid attribute definition: 'custom'`, a `CommandSQLParsingException` as for `ALTER PROPERTY ... BOGUS`) and a `default` with no value. `CREATE PROPERTY` reports such a refusal once: before, the message of the attribute was repeated after the text of the statement.
 A value that reads a record attribute (`CREATE PROPERTY ... (max @rid)`, `CUSTOM x = @rid`) is refused too, with `The record attribute '@rid' cannot be resolved because there is no current record: the value must be a constant, not read from a record` (a `CommandSemanticException`, `400`). There is no record to read it from, so the statement would have cleared the attribute (`max`, `min`, `regexp`, `compression`) or stored `null` (`CUSTOM`) and answered success. The literal `null` is still how an attribute is taken back. `CREATE PROPERTY ... CUSTOM` computes its values before the property is created, so a refused value leaves no property behind. The same refusals apply to <<sql-alter-property,`ALTER PROPERTY`>>, `ALTER TYPE ... CUSTOM`, `CREATE ... TYPE ... CUSTOM` and <<sql-alter-database,`ALTER DATABASE`>>.
+
+NOTE: _(Since v27.1.1, issue #14316)_ A `CREATE PROPERTY` statement saves the schema once, as `CREATE TYPE` does: the property, its attributes (`mandatory`, `readonly`, `min`, `max`, `regexp`, ...), the check of the stored records and the `CUSTOM` values are published together.
+A process that dies in the middle of the statement leaves the database with the schema as it was, or with the property and everything the statement set, never with the property missing the attributes it asked for.
+A refusal at any step (a `CUSTOM` value that cannot be computed or that the property refuses, an attribute value it cannot take, a stored record that breaks the declaration) leaves no property behind, in memory or after a restart, so the statement can be run again once the cause is fixed.
+The values of the attributes are computed before the schema is locked for writing, as the `CUSTOM` values are, so a function in `max myFunction()` cannot block the statement by waiting for work that needs the lock.
+Before, each step saved the schema on its own: a process that died between them reopened with the property but without its constraints, and running the statement again was refused with "already exists", and a `CUSTOM` value that could not be computed (`CUSTOM a = 1 / 0`) failed the statement but left the property created.
 
 NOTE: One property name can be declared more than once in a type hierarchy only with the same type. `CREATE PROPERTY` is refused, with an `AlreadyExistsException`, when a super type of the type already declares the name, and also when another declaration of the name in the same hierarchy (a sub type of the type, or another super type of one of its sub types) has another type or another `OF` type: `CREATE PROPERTY A.p FLOAT` is refused while the sub type `B` declares `p DATETIME`, and accepted while `B` declares `p FLOAT`. `ALTER PROPERTY ... NAME` onto such a name, the Java `Property.setOfType()` and `ALTER TYPE ... SUPERTYPE +` (see <<sql-alter-type,`ALTER TYPE`>>) are refused the same way, and the schema is left as it was. An index on the super type's declaration is keyed by its type, so the records of a sub type that declares the name with another type were written into it under keys of the other type: a lookup or a range missed them, and a `BINARY` against a number left an index file that could not be read. _(Since v26.12.1, issue #12732. Before, only the super type direction was refused.)_ A database that already holds such an overlap still opens.
 
@@ -95,6 +107,24 @@ CREATE PROPERTY T.n STRING
 ----
 
 This behavior changed in 26.11.1 (issue #10204). Before, `CREATE PROPERTY T.n STRING` was accepted without converting the stored values, and an index on `n` then compared them as text while a scan compared them natively, so range conditions and `ORDER BY` could disagree depending on whether the index was used. A script that declares a `STRING` property over existing non-string values now fails until the values are converted.
+====
+
+[NOTE]
+====
+_(Since v27.1.1, issue #14795)_ The mirror case is refused too. A property declared `BYTE`, `SHORT`, `INTEGER`, `LONG`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME` (or one of its precision variants) or `BOOLEAN` is refused over records that already hold the property as a text, even one that reads as the declared type (`'5'`, `'50.5'`, `'2024-01-02'`, `'true'`). A `BOOLEAN` property is refused over a stored number such as `1` or `0` as well. The error names the record and suggests converting the values first, for example:
+
+[source,sql]
+----
+UPDATE T SET n = n.convert('INTEGER')
+CREATE PROPERTY T.n INTEGER
+----
+
+The record keeps the text, while an index on the declared property keys the converted value, so a scan and an index disagreed on equality, ranges and `ORDER BY`: with `'5'`, `'50'`, `'100'` and `7` stored under an `INTEGER` property, `WHERE n > 9` answered no row from a scan and the records of `'50'` and `'100'` from an index. Before, such a declaration was accepted.
+
+The same refusal applies to the other statements that check the declared type against the stored records: a property rename onto a name the records already hold as a text, `ALTER TYPE ... SUPERTYPE +` (see <<sql-alter-type,`ALTER TYPE`>>) and the openCypher `REQUIRE n.p IS :: <type>`, including the declaration `DROP CONSTRAINT` puts back (see <<cypher-create-constraint,`CREATE CONSTRAINT`>>).
+A value that a scan and an index read alike is still accepted: an integer under `LONG`, `DOUBLE` or `DECIMAL`, a `DOUBLE` that fits an `INTEGER` (`5.0`), an epoch `LONG` under `DATETIME`, a date under `DATE` and a boolean under `BOOLEAN`.
+`ALTER PROPERTY ... MIN`, `MAX` and `REGEXP` do not check the declared type again, so they are unchanged.
+A script that declares such a property over existing texts now fails until the values are converted.
 ====
 
 NOTE: _(Since v26.11.1)_ `CREATE PROPERTY` and `ALTER PROPERTY` read an attribute value the same way. `null` removes the attribute (`regexp null`, `min null`, `max null`, `compression null`), while a quoted `'null'` is the text. A flag (`mandatory`, `notnull`, `readonly`, `hidden`, `external`) takes `true` or `false`. _(Since v26.12.1)_ In `ALTER PROPERTY` a flag named without a value turns it on, as in `CREATE PROPERTY`: `ALTER PROPERTY Doc.name MANDATORY` is the same as `MANDATORY true`. An attribute that takes a value (`min`, `max`, `regexp`, `compression`, `default`, `name`) named without one is refused with a message naming it (HTTP `400`) and the property is left as it was; before, either form answered a `500` with a `NullPointerException`. A bare word such as `ALTER PROPERTY Doc.name REGEXP abc` is a field reference, not a value, and is refused: quote it (`'abc'`). Earlier versions stored the text `null` as the pattern of `CREATE PROPERTY ... (regexp null)`, which left the property unable to hold any other value, and silently removed the attribute on `ALTER PROPERTY` with a bare word.
@@ -244,23 +274,27 @@ ALTER PROPERTY <type-name>.<property-name> NAME <new-property-name>
     Not allowed on an indexed property, on a column declared directly on a TIME SERIES type, if `<new-property-name>` already exists on the type, or (since v26.12.1) if another type of the same hierarchy declares `<new-property-name>` with another type.
     _(Since v26.12.1, issue #12930)_ The constraints of the property move to the new name while the values stay under the old one, so the rename scans the existing records, like setting `mandatory` or `notnull` does, and is refused with a `ValidationException`, naming the first offending record, if a record would violate them under the new name.
     A `MANDATORY` property of a type with records can therefore not be renamed until the values are copied under the new name (`UPDATE User SET lastName = surname`).
-    A `NOTNULL` property is renamed over records that lack the new name, and refused when a record holds `null` under it. `MIN`, `MAX`, `REGEXP` and the declared type are checked against the values already stored under the new name.
+    A `NOTNULL` property is renamed over records that lack the new name, and refused when a record holds `null` under it. `MIN`, `MAX`, `REGEXP` and the declared type are checked against the values already stored under the new name. _(Since v27.1.1, issue #14795)_ A text stored under the new name is refused under a declared type other than `STRING`, as in `CREATE PROPERTY`.
     A property without constraints, or on a type without records, is renamed as before. Before v26.12.1 the rename was accepted and left every record violating the constraint, so any later update of those records was refused.
+    _(Since v27.1.1, issue #13177)_ When the property shadows a property of the same name of a super type, the values left under the old name are held to the super type's declaration from then on, so the rename is also refused, naming the first offending record, if a record of the type or of its sub types violates it. See <<sql-drop-property,`DROP PROPERTY`>>.
  ** `mandatory <true|false>` If true, the property must be present. Default is false.
     Setting it to true scans the existing records and is refused, naming the first offending record, if any of them has no value for the property.
  ** `notnull <true|false>` If true, the property, if present, cannot be null. Default is false.
     Setting it to true is refused, naming the first offending record, if an existing record holds a null for the property.
  ** `readonly <true|false>` If true, the property cannot be changed after the creation of the record. Default is false
+    _(Since v27.1.1, issue #14768)_ An embedded document that is already stored is covered too: a `readonly` property of its type cannot be changed or removed with `UPDATE ... SET a.code = ...` or `UPDATE ... REMOVE a.code`, while replacing the whole embedded document stays allowed. See <<sql-create-property,`CREATE PROPERTY`>>.
  ** `hidden <true|false>` *Deprecated, accepted but ignored.* See the note below.
  ** `min <number|string>` Defines the minimum value for this property.
     For number types it is the minimum number as a value.
     For strings, it represents the minimum number of characters.
     For dates is the minimum date (uses the database date format).
+    The minimum is read the same way as a value written to the property, whatever the database time zone _(since v27.1.1)_.
     For collections (lists, sets, maps) this attribute determines the minimally required number of elements.
  ** `max <number|string>` Defines the maximum value for this property.
     For number types it is the maximum number as a value.
     For strings, it represents the maximum number of characters.
     For dates is the maximum date (uses the database date format).
+    The maximum is read the same way as a value written to the property, whatever the database time zone _(since v27.1.1)_.
     For collections (lists, sets, maps) this attribute determines the maximally allowed number of elements.
  ** `regexp <string>` Defines the mask to validate the input as a Regular Expression.
     Refused when no value of the property's type could pass it, including a number or temporal type (`'[A-Z]+'` on a `LONG` or a `DATE`), as for <<sql-create-property,`CREATE PROPERTY`>>. A pattern the check cannot settle is accepted with a WARNING.
@@ -344,6 +378,8 @@ Removes a property from the schema.
 Does not remove the property values in the records, it just changes the schema information.
 Records continue to have the property values, if any.
 Anything declared on the property, such as a `DEFAULT` value or a constraint, stops applying at once: new records are created without it.
+
+NOTE: A property that a super type declares with the same name is shadowed by the declaration of the type: its records are not held to the constraints (`MIN`, `MAX`, `REGEXP`, `MANDATORY`, `NOTNULL`) of the super type's declaration. Dropping the property lets that declaration apply to the records of the type and of its sub types, so the statement reads those records first and is refused with a `ValidationException`, naming the first violating record, the property of the super type and the reason, when one of them violates it. Nothing is changed, and `FORCE` does not drop any index in that case. Fix or delete the non-conforming records, then drop the property. A property that shadows nothing is dropped without reading any record. _(Since v27.1.1, issue #13177. Before, the drop was accepted and every later write to such a record failed, even an update that did not touch the property.)_
 
 *Syntax*
 

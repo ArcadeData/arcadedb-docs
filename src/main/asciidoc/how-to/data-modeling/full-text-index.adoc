@@ -225,6 +225,21 @@ _(since v26.10.2)_: the search is restricted to the given fields. When the index
 
 When several full-text indexes cover the fields, the one over the fewest properties is used. A TEXT index (the trigram index of the openCypher `CREATE TEXT INDEX`) is never chosen, so it cannot take the search away from a word index on the same property _(since v26.12.1, issue #13934)_. A `SEARCH_FIELDS` condition in `WHERE` is answered by the index, like `SEARCH_INDEX`, with the same lazy loading and pushdowns (see <<full-text-index-limit>>), rather than by a scan of the type.
 
+[[search-query-from-record]]
+====== A query read from the record
+
+The `query` of `SEARCH_INDEX` and `SEARCH_FIELDS` can be a literal, a parameter (`:q`) or a value of the record being tested, such as a property (`term`) or an expression built from one (`ifnull(term, 'c')`). A literal or a parameter is known before any record is read, so the search is answered by the index. A value read from the record is a different search for each record, so the condition is evaluated record by record and does not use the index to find the candidates (`EXPLAIN` shows no `FETCH FROM INDEXED FUNCTION` step):
+
+[source,sql]
+----
+-- the articles whose own term is a word of their own title
+SELECT FROM Article WHERE SEARCH_INDEX('Article[title]', term) = true
+----
+
+The same holds for the field list of `SEARCH_FIELDS` and for the index name of `SEARCH_INDEX`. In a sub-query, a value of the enclosing row (`$parent.$current.term`) is known when the sub-query runs, so it keeps using the index. A null parameter is no text to search and answers no rows.
+
+_(since v27.1.1, issue #13423)_: a `query` read from the record is evaluated per record. Before, the index was searched with no value for it and the condition answered no rows.
+
 [[full-text-index-cypher]]
 ====== Cypher: db.index.fulltext.queryNodes()
 
@@ -375,6 +390,22 @@ CREATE INDEX ON Article (content) FULL_TEXT METADATA { "fuzzyMaxExpansions": 100
 ----
 
 From Java, use `TypeFullTextIndexBuilder.withFuzzyMaxExpansions(100)`. `EXPLAIN` lists only the expansions kept. The limit can be at most 1024, Lucene's default max clause count: a higher value is refused when the index is defined, and an index stored with a higher value opens with it clamped to 1024. On a logical index over several types the limit applies to each type separately.
+
+[[full-text-index-regexp]]
+====== Regexp Queries
+
+Wrap a Java regular expression in slashes to match it against the whole of each indexed word:
+
+[source,sql]
+----
+SELECT * FROM Article WHERE SEARCH_INDEX('Article[content]', '/data(base|set)s?/')
+-- matches database, databases, dataset, datasets
+----
+
+The literal text of the pattern is normalized by the analyzer as the indexed words are, so `/ALP.A/` matches `alpha` with the default `StandardAnalyzer`. The syntax of the pattern keeps its case: `++\D++`, `++\S++`, `++\W++`, `++\p{L}++`, the name of a group and the inline flags are read as written. The text between `++\Q++` and `++\E++` and the content of a character class are literal, and are normalized.
+
+A malformed pattern (`/[a/`, `/al(pha/`, `++/a{99999999999}/++`) refuses the query with an `Invalid search query` error that names the pattern (HTTP 400 over HTTP), on every search surface (`SEARCH_INDEX`, `SEARCH_FIELDS`, `db.index.fulltext.queryNodes()`), wherever the clause stands in the query: `alpha -/[a/` and `pass:c[+alpha +/[a/]` are refused too
+_(since v27.1.1, issue #14673; before, a malformed pattern matched nothing and no error was raised, so `alpha -/[a/` returned every `alpha` record and `pass:c[+alpha +/[a/]` none. The analyzer also lower-cased the syntax, so `++\D++` was read as `++\d++`, its opposite, and `++\p{L}++` as `++\p{l}++`, which does not compile. A pattern made of literals, character classes and quantifiers matches as before, see <<upgrade-fulltext-malformed-regexp,the upgrade notes>>)_.
 
 ====== Field-Qualified Queries (Multi-Property Indexes)
 
@@ -557,6 +588,9 @@ With BM25, documents matching rarer, more discriminative terms (and shorter docu
 ====
 `$score` is always a floating-point number, including for `CLASSIC` indexes (where it is the match count widened to a float, e.g. `3.0`). Application code that previously read `$score` as an integer must read it as a `Number`/float.
 ====
+
+`$score` also works in a SQL `MATCH`: `RETURN d.title, $score` after a node with `where: (SEARCH_INDEX('Article[content]', 'java') = true)` gives each row the score of its own record, as `SELECT` does. See the `$score` variable in <<match-context-variables,MATCH context variables>>.
+_(since v27.1.1, issue #14935; before, a MATCH could answer another row's score, or `null`, depending on the plan)_.
 
 _(since v27.1.1)_: a negated search only excludes records and gives no score: `NOT SEARCH_INDEX(...) = true` (also `SEARCH_FIELDS`, and `SEARCH_INDEX_MORE` for `$similarity`) leaves `$score` as the other conditions of the `WHERE` set it, as `SEARCH_INDEX(...) = false` and `-term` in the query text do. `SEARCH_INDEX('Doc[t]', 'java') = true AND NOT SEARCH_INDEX('Doc[t]', 'python') = true` therefore ranks by the `java` score, whichever order the two conditions are written in. Before v27.1.1 every row of such a query answered `$score` 0 (and `$similarity` 0). A record that matches only through the `NOT` (`... OR NOT SEARCH_INDEX(...) = true`) still gets 0.
 
@@ -743,7 +777,7 @@ LIMIT 5
 [[full-text-index-mlt-config]]
 ====== More Like This Configuration
 
-Pass an optional map of tuning options. Unknown keys are rejected with a descriptive error to catch typos; keys are case sensitive.
+Pass an optional map of tuning options. Unknown keys are rejected with a descriptive error to catch typos; keys are case sensitive. A value outside the valid range of its option is refused with an error that names the option and its range (for example `maxQueryTerms` must be 1 or greater), instead of silently returning no rows.
 
 [source,sql]
 ----
@@ -764,32 +798,32 @@ WHERE `fulltext.searchFieldsMore`(['title', 'content'], [#10:3], {
 | `minTermFreq`
 | int
 | `2`
-| Minimum times a term must appear in the source document(s) to be considered
+| Minimum times a term must appear in the source document(s) to be considered. Must be 0 or greater
 
 | `minDocFreq`
 | int
 | `5`
-| Minimum number of index documents that must contain a term for it to be used
+| Minimum number of index documents that must contain a term for it to be used. Must be 0 or greater
 
 | `maxDocFreqPercent`
 | float
 | `null`
-| Exclude terms appearing in more than this fraction of all documents (e.g. `0.5` = 50%)
+| Exclude terms appearing in more than this fraction of all documents (e.g. `0.5` = 50%, not `50`). Must be greater than `0.0` and at most `1.0`; `null` means no limit. A term found in exactly this fraction of the documents is kept
 
 | `maxQueryTerms`
 | int
 | `25`
-| Maximum number of terms to use in the similarity query
+| Maximum number of terms to use in the similarity query. Must be 1 or greater
 
 | `minWordLen`
 | int
 | `0`
-| Ignore terms shorter than this length (0 = no minimum)
+| Ignore terms shorter than this length (0 = no minimum). Must be 0 or greater, and not greater than `maxWordLen` when `maxWordLen` is set
 
 | `maxWordLen`
 | int
 | `0`
-| Ignore terms longer than this length (0 = no maximum)
+| Ignore terms longer than this length (0 = no maximum). Must be 0 or greater
 
 | `boostByScore`
 | boolean
@@ -804,7 +838,7 @@ WHERE `fulltext.searchFieldsMore`(['title', 'content'], [#10:3], {
 | `maxSourceDocs`
 | int
 | `25`
-| Maximum number of source RIDs allowed
+| Maximum number of source RIDs allowed. Must be 1 or greater
 |===
 
 [[full-text-index-examples]]
