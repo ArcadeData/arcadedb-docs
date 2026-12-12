@@ -443,9 +443,11 @@ RETURN ltrim('xxhixx', 'x')          // Returns 'hixx'
 RETURN btrim('  hello  ', '')        // Returns '  hello  '
 ----
 
-Without `characters`, whitespace is removed. With them, each side is stripped of any character found in `characters`.
+Without `characters`, whitespace is removed. In `btrim()`, `ltrim()` and `rtrim()`, `characters` is a set: each side is stripped of any character found in it (`btrim('abxba', 'ab')` is `'x'`). In the `FROM` form it is exactly one character, a Unicode code point (a precomposed `é`, an emoji or a space is one, `e` followed by a combining accent is two).
 
-_(Since v26.12.1, issue #13949)_ An empty `characters` removes nothing in `btrim()`, `ltrim()` and `rtrim()`, and is a client error in the `FROM` form (`trim(BOTH '' FROM string)`), as in Neo4j. Before, both removed whitespace. Unlike Neo4j, the `FROM` form also accepts more than one character.
+_(Since v26.12.1, issue #13949)_ An empty `characters` removes nothing in `btrim()`, `ltrim()` and `rtrim()`, and is a client error in the `FROM` form (`trim(BOTH '' FROM string)`), as in Neo4j. Before, both removed whitespace.
+
+_(Since v27.1.1, issue #14491)_ In the `FROM` form, a `characters` of more than one code point (`trim(BOTH 'ab' FROM 'abxba')`) is a client error too, as in Neo4j, with the message "The argument `trimCharacterString` in the `trim()` function must be of length 1", which an empty `characters` now gets as well. Before, it was read as a set of characters. A `null` character or a `null` string still returns `null`. To strip several characters, use `btrim(string, 'ab')`, `ltrim()` or `rtrim()`.
 
 [[cypher-substring]]
 ====== substring()
@@ -1055,6 +1057,8 @@ so two points 1,000 m apart vertically are 1,000 m apart. `point.withinBBox(p, l
 geographic point with a Cartesian one. Two WGS-84 points on opposite sides of the earth are half the earth apart, about
 20,037,508 m. _(Since v26.12.1; before, some of those pairs answered `null`)_
 
+Both functions also return `null` when an argument is a value that is no point, such as a number, a string, a boolean, a list, a node, or a map with no `x`/`y` or `longitude`/`latitude`, as Neo4j does for a value that reaches the function at run time (through `WITH`, a parameter or a property): `WITH 5 AS x RETURN point.distance(x, point({x: 1, y: 2}))` is `null`. A number, string, boolean or list written as a literal in the call (`point.distance(1, 2)`) is still refused before the query runs, as Neo4j does. _(Since v27.1.1, issue #13988; before, a value of the wrong kind at run time was refused with an error.)_
+
 [NOTE]
 ====
 Since v26.12.1. Before, both functions ignored the `height` of WGS-84-3D points and `point.withinBBox()` ignored `z` too, a
@@ -1214,6 +1218,8 @@ NOTE: `MATCH (n:Label) RETURN min(n.prop)` (and `max`) reads one end of the inde
 | `IN` | Element in list | `WHERE n.name IN ['Alice', 'Bob']`
 | `+` | List concatenation | `RETURN [1,2] + [3,4]` (returns [1,2,3,4])
 |===
+
+NOTE: The right side of `IN` has to be a list. When it is a stored value whose type is only known at run time (`n.p`, a variable bound to it by `WITH` or `UNWIND`, or `coalesce`, `head`, `last`, `CASE` and `+` over one), a scalar stored there is compared as a one-element list, as Neo4j does: `5 IN n.p` is true for a stored `5`. A literal, a parameter or a variable bound to either that is no list is refused with `IN requires a list on the right side`. See <<index-lookup-foreign-values,Looking up a value the property cannot hold>> for the cases and the version each one shipped in.
 
 ====== Null Operators
 

@@ -614,6 +614,8 @@ consistent with `asString()` / `asVector()`.
 
 Syntax: `&lt;value&gt;.asSparse([&lt;threshold&gt;])`
 
+_(Since v27.1.1)_ The result is the map `{indices, values, dimensions}` that `vector.denseToSparse()` returns, which an HTTP client reads as JSON and which can be stored in a property and read back.
+
 Applies to the following types:
 
 - array / list of numbers
@@ -623,7 +625,7 @@ Applies to the following types:
 [source,sql]
 ----
 SELECT [0.5, 0.0, 0.3].asSparse()
--- sparse vector with indices [0, 2] and values [0.5, 0.3]
+-- {"indices": [0, 2], "values": [0.5, 0.3], "dimensions": 3}
 
 SELECT embedding.asSparse(0.01) FROM docs
 -- drops values with |value| <= 0.01
@@ -688,9 +690,11 @@ Convert a value to another type.
 
 Syntax: `&lt;value&gt;.convert(&lt;type&gt;)`
 
-The type is the name of one of the database types (for example `date` or `integer`) or the fully qualified name of a Java class a value of the database can be converted to: the value classes of the database types (for example `java.lang.Integer`, `java.math.BigDecimal` or `java.time.LocalDate`), a collection class (for example `java.util.Set`) or a class the value already is an instance of. A name that is none of these, such as an unknown class or a class that is not a conversion target, is refused with a parsing error. _(Since v26.12.1)_
+The type is the name of one of the database types (for example `date` or `integer`) or the fully qualified name of a Java class a value of the database can be converted to: the value classes of the database types (for example `java.lang.Integer`, `java.math.BigDecimal` or `java.time.LocalDate`), a collection class (for example `java.util.Set`) or a class the value already is an instance of. A name that is none of these, such as an unknown class or a class that is not a conversion target, is refused with a parsing error. _(Since v26.12.1)_ `java.time.Duration` and `java.time.Period` are not conversion targets: they are accepted only for a value that already is one. _(Since v27.1.1, issue #13935)_
 
 NOTE: A value that cannot be expressed in the target type returns `null` for that row. This holds for `INTEGER`, `SHORT`, `BYTE` and `LONG`: a number beyond the 64-bit range (a `DECIMAL` or a double such as `1E30`) converted to `LONG` returns `null` instead of a wrapped or clamped number. A decimal fraction is discarded, so `9223372036854775807.5` is still `9223372036854775807`. _(Since v26.12.1, issue #13029; before, `LONG` answered the low 64 bits of a big integer or decimal, and the nearest limit for a double.)_
+
+NOTE: `convert('date')` answers a `DATE`: the day, without the time of day, in the class a `DATE` property holds (`java.time.LocalDate` by default, see `arcadedb.dateImplementation` in <<managing-dates,Managing Dates>>). A number, or a text of digits, is read as a `DATE` property reads it, so `18263` (a count of days since 1970-01-01) and `1577923200000` (the milliseconds of that day's UTC midnight) both give `2020-01-02`, and `'2020-01-02 10:30:00'` gives `2020-01-02`. A value that is no date, or a day the configured class cannot hold, returns `null`. The result is therefore equal to a `DATE` property written the same value. `convert('datetime')` still answers a `java.util.Date`. _(Since v27.1.1, issue #14884; before, `convert('date')` answered a `DATETIME` that kept the time of day and read a number as epoch milliseconds, so it never equalled a `DATE` property.)_
 
 Applies to the following types:
 
@@ -1202,11 +1206,15 @@ Applies to the following types:
 - datetime
 - date
 
+The value is truncated to the start of the unit. For `week`, `month` and `year` that is the Monday of the ISO week (the week `date.field(t, 'week')` counts), the 1st of the month and January 1st, all at midnight. A date holds no time, so it is returned as it is for a unit of a day or less and truncated for `week`, `month` and `year`. A `null` value answers `null` (the unit is still checked). A `java.util.Date` or `Calendar` value, and an `Instant` truncated to a unit longer than a day, are read in UTC, and a datetime with a time zone keeps its zone. _(Since v27.1.1, issue #14882; before, `week`, `month` and `year` failed with an internal error (HTTP 500), and a date or a `null` value was refused.)_
+
 *Examples*
 
 [source,sql]
 ----
 SELECT sysdate().precision('millisecond')
+
+SELECT created.precision('week') FROM Order
 ----
 
 '''
@@ -1489,6 +1497,8 @@ Applies to the following types:
 - collection
 
 NOTE: The argument methods cannot take arguments themselves.
+
+NOTE: _(Since v27.1.1, issue #14646)_ A method that needs at least one argument, such as `left()`, `subString()`, `split()` or `append()`, is refused with the same error a direct call gives: `['abc'].transform('left')` answers `Method 'left' expects 1 argument but got 0` (HTTP 400), as `'abc'.left()` does. Before, `left()`, `subString()`, `split()` and the others that read their argument failed with an internal error (HTTP 500), and `append()`, `include()`, `exclude()`, `ifempty()`, `ifnull()`, `remove()` and `removeAll()` quietly answered a meaningless value. The methods are checked before the value is looked at, so the mistake is reported even when the value is null or the collection is empty.
 
 *Examples*
 

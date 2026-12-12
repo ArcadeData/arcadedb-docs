@@ -857,6 +857,8 @@ equal, so a list of new records answered `indexOf()`, `contains()` and `remove()
 threw a `NullPointerException`. The hash code of a record changes when `save()` gives it a RID, so do not keep a new
 record in a `HashSet` or as a map key across `save()`.
 
+NOTE: A record that was not saved yet cannot be the target of a SQL statement: `database.command("sql", "UPDATE :d SET y = 1", Map.of("d", newRecord))`, and the same with `SELECT`, `DELETE` and `TRAVERSE`, or a new record held in a script variable, fail with an `InvalidArgumentException`, `Invalid target: a record that is not saved yet ... has no RID`, a client error that the server answers with HTTP 400. Call `save()` first. Since v27.1.1 (issue #14376); earlier versions failed with a `NullPointerException`.
+
 NOTE: When an index refuses a `save()` (a vector of the wrong dimension, or with a NaN or an Infinity, a duplicate of a
 UNIQUE key, the change of the primary key of a partitioned type) the exception can be handled and the transaction goes
 on. Since v26.12.1, if the record was already saved earlier in the same transaction, the refused `save()` puts its
@@ -872,7 +874,9 @@ v26.10.2 the positional setters (`set(name, value)`, `set(n1, v1, n2, v2)`, `set
 return. Another name starting with `@` (for example `@special`) is an ordinary property. The map-based setters
 (`set(Map)`, `fromMap()`, `fromJSON()`, `merge()`) skip every key starting with `@` as metadata, so the output of
 `toMap(true)` can be fed back. On an edge, `@in` and `@out` re-point the edge through every one of these setters
-(earlier versions did it only through `set(name, value)` and `merge()`).
+(earlier versions did it only through `set(name, value)` and `merge()`). Saving the edge after re-pointing it works on an edge
+type that has an index too, and the index entries follow the edge (since v27.1.1, issue #14983: earlier versions failed on
+`save()` with `Cannot read original buffer for record`).
 
 '''
 
@@ -1171,9 +1175,16 @@ Before calling the callback in `TransactionScope`, the transaction is begun and 
 In case of any exceptions, the transaction is rolled back.
 In case a `NeedRetryException` exceptions is thrown (a `ConcurrentModificationException`, a `LockTimeoutException` from
 the commit's file locks, and the rest of that family), the transaction is repeated up to `retries` times. A
-`DuplicatedKeyException` is retried once: a genuine duplicate fails the same way on every attempt, and only a concurrent
+`DuplicatedKeyException` is retried once per duplicated key (index and value): a genuine duplicate fails the same way on every attempt, and only a concurrent
 insert that committed between two attempts, as in an upsert that lost the race, can turn it into a success. The same
 rules apply to <<async-transaction,`async().transaction()`>> and to SQL <<sql-script-commit,`COMMIT RETRY`>> _(since v26.11.1)_.
+
+_(Since v27.1.1, issue #14189.)_ A block that writes several keys, such as `UNWIND ... MERGE` or several
+`UPDATE ... UPSERT`, can lose a different key to a concurrent writer on each attempt, so every new key gets a retry of
+its own while attempts remain. Before, the second duplicated key ended the loop, whichever key it was. Real duplicates that
+report a different key on each attempt use up all the attempts. A server in production mode
+<<production-mode-errors,conceals key values>> from clients, so a client-side loop such as `RemoteDatabase.transaction()`
+against it still retries once per index.
 
 NOTE: _(Since v26.10.2)_ A `NeedRetryException` whose `isRetryableOnThisNode()` returns `false` is rethrown on the first
 attempt. That is a refusal that would repeat on every attempt against this node: a `ServerIsNotTheLeaderException`
