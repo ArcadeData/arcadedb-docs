@@ -9,6 +9,120 @@ The migration is transparent and happens lazily on first open, so the only opera
 
 This section lists behavior changes that may require action when upgrading.
 
+[[upgrade-hash-index-untyped-keys]]
+[discrete]
+====== 27.1.1 - A HASH index on an untyped list item or map value keys `2` and `2.0` as one value
+
+A `HASH` index (`NOTUNIQUE_HASH` or `UNIQUE_HASH`) `BY ITEM` on a `LIST` with no declared item type, `BY VALUE` on a `MAP` with no declared value type, or on a property the schema does not declare (through the Java API), keyed a floating point number by the text Java gives it: `2` under `"2"` and `2.0` under `"2.0"`. The `LSM_TREE` index and a scan treat them as one value. Such an index now keys a number the way the `LSM_TREE` index does (issue #14794), so `l CONTAINS 2` finds a stored `[2.0]` and a `UNIQUE_HASH` index refuses `[2.0]` once `[2]` is stored. An index created or rebuilt by 27.1.1 does so from then on.
+
+*Impact:* an index created before 27.1.1 keeps the old keys, so its answers do not change and an entry an older version wrote is still found by the text it was written with (`CONTAINS 2.0` finds it, `CONTAINS 2` does not). The first time such an index meets a key that would be spelled differently, the server logs one warning per type index that recommends `REBUILD INDEX`. A hash index on a declared numeric or text type, and a hash index that holds only integers or text, are not affected.
+
+*Action:* run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading when such an index holds floating point numbers or lists. It writes every entry under its current key. See <<sql-rebuild-index,`REBUILD INDEX`>> and <<sql-create-index,`CREATE INDEX`>>.
+
+[discrete]
+====== 27.1.1 - `convert.toSet()`, `convert.toMap()`, `point.distance()` and `point.withinBBox()` answer a value of the wrong kind as APOC and Neo4j do
+
+These four openCypher functions refused a value of the wrong kind that reaches them at run time with a type or argument error, where Neo4j 5 and APOC 5.26 answer it (issue #13988; see <<ext-fns-convert-create,Convert & Create Functions>> and <<cypher-expressions,Expressions and Functions>>):
+
+* `apoc.convert.toSet(x)` of a value that is not a list answers the list with that one element (`5` gives `[5]`).
+* `apoc.convert.toMap(x)` of a value that is neither a map nor a record answers `null`.
+* `point.distance(x, p)` and `point.withinBBox(x, p1, p2)` answer `null` when an argument is not a point, including a map whose Cartesian `x` or `y` is not a number.
+
+*Impact:* a query that relied on the error for such a value, or an application that caught it, now gets the one-element list or `null`. A number, string, boolean or list written as a literal argument of `point.distance()` or `point.withinBBox()` is still refused before the query runs.
+
+*Action:* none for a query that did not rely on the error. Test the result for `null` where a wrong value used to be caught as an exception.
+
+[discrete]
+====== 27.1.1 - A property declared with a type other than `STRING` is refused over stored texts
+
+`CREATE PROPERTY T.n INTEGER` (or `LONG`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `BOOLEAN`, ...) now fails when records of `T` or its subtypes already hold `n` as a text, even one that reads as the type (`'5'`, `'50.5'`, `'2024-01-02'`, `'true'`), and `BOOLEAN` also fails over a stored number such as `1` (issue #14795). It is the mirror of the `STRING` refusal of 26.11.1. Before, the declaration was accepted, the record kept the text, and an index on `n` keyed the converted value while a scan compared the text, so equality, ranges and `ORDER BY` disagreed. The same refusal applies to a property rename, to `ALTER TYPE ... SUPERTYPE +` and to the openCypher `REQUIRE n.p IS :: <type>`, including the declaration `DROP CONSTRAINT` puts back.
+
+*Impact:* a schema script that declares such a property over existing texts fails, naming the first offending record. A type constraint `IS :: STRING` placed over a numeric property can be dropped, restoring the numeric declaration, only once the texts written under it are converted or removed. An integer under `LONG`, `DOUBLE` or `DECIMAL`, a `DOUBLE` that fits an `INTEGER`, an epoch `LONG` under `DATETIME` and `ALTER PROPERTY ... MIN`, `MAX` and `REGEXP` are unchanged.
+
+*Action:* convert the values first, for example `UPDATE T SET n = n.convert('INTEGER')`, then declare the property. See <<sql-create-property,`CREATE PROPERTY`>>.
+
+[discrete]
+====== 27.1.1 - `MIN` and `MAX` of a date property are no longer shifted by the database time zone
+
+On a database whose time zone is not UTC, the `MIN` and `MAX` of a `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` property, and of a `DATETIME` or `DATE` property held as `java.time.LocalDateTime` or `java.time.LocalDate` (the defaults), were checked with a shift equal to the zone offset. A value equal to its bound could be refused, and a value past it could be accepted. The bound is now read the same way as a value written to the property.
+
+*Impact:* none on a UTC database. Elsewhere, a record stored outside its bounds stays as it is, and is refused the next time it is saved.
+
+*Action:* correct the values that lie outside the bounds of their property.
+
+[[upgrade-fulltext-malformed-regexp]]
+[discrete]
+====== 27.1.1 - A malformed full-text `/regexp/` clause is refused, and the syntax of a pattern keeps its case
+
+A full-text query with a `/pattern/` clause whose pattern is not a valid Java regular expression (`/[a/`, `/al(pha/`, `++/a{99999999999}/++`) now fails with an `Invalid search query` error (`FullTextQueryParseException`, HTTP 400), as any other query that does not parse (issue #14673). Before, the clause matched nothing and no error was raised, which also changed the answer around it: `alpha -/[a/` returned every `alpha` record and `pass:c[+alpha +/[a/]` none. The analyzer also lower-cased the letters of the pattern's syntax: `\D`, `\S`, `\W` and `\B` were read as their opposites and `++\p{L}++` as `++\p{l}++`, which does not compile. The syntax now keeps its case and only the literal text is normalized. See <<full-text-index-regexp,Regexp Queries>>.
+
+*Impact:* an application that sent a malformed pattern now gets an error where it got an empty answer. A pattern that uses `\D`, `\S`, `\W` or `\B` now matches what it says, so its answer can change. A pattern made of literals, character classes and quantifiers matches as before.
+
+*Action:* fix the malformed patterns, and check the queries whose pattern holds an upper-case escape.
+
+[discrete]
+====== 27.1.1 - The character of an openCypher `trim(BOTH | LEADING | TRAILING c FROM s)` is exactly one character
+
+In the `FROM` form of `trim()`, a character `c` of more than one code point, such as `trim(BOTH 'ab' FROM 'abxba')`, was read as a set of characters and stripped each of them. As in Neo4j, it is now a client error, and so is an empty `c`, with the message "The argument `trimCharacterString` in the `trim()` function must be of length 1" (issue #14491).
+
+*Impact:* a query that passed several characters to the `FROM` form, from a literal, a parameter or a property, now fails with an argument error naming `trimCharacterString` (HTTP `400`). `btrim(s, chars)`, `ltrim(s, chars)` and `rtrim(s, chars)` still take a set of characters, and `trim(BOTH FROM s)` with no character still removes whitespace.
+
+*Action:* to strip several characters, use `btrim(s, 'ab')`, `ltrim(s, 'ab')` or `rtrim(s, 'ab')`. See <<cypher-trim,trim()>>.
+
+[discrete]
+====== 27.1.1 - A SQL simple `CASE` matches a null operand against nothing
+
+`CASE <expression> WHEN <value> THEN ...` compared a null operand with a null `WHEN` value as equal, so `CASE s WHEN null THEN 'none' ELSE 'some' END` answered `none` for a record with no `s` (issue #14588). It now compares as the SQL `=` does, as `CASE WHEN s = null` already did: a null operand matches no `WHEN`, `WHEN null` included. See <<case-expression,CASE Expression>>.
+
+*Impact:* a record whose operand is null no longer takes the `WHEN null` branch of a simple `CASE`; it falls to the next matching `WHEN` or to the `ELSE`, or answers `null` when there is no `ELSE`.
+
+*Action:* none, unless a query relied on `WHEN null` matching. Test the missing value explicitly: `CASE WHEN s IS NULL THEN ...`.
+
+[discrete]
+====== 27.1.1 - A `READONLY` property of a stored embedded document can no longer be changed
+
+`READONLY` was enforced on a record, never on an embedded document: `UPDATE P SET a.code = 'c2'` and `UPDATE P REMOVE a.code` changed or removed a `READONLY` property `code` of the embedded document `a` already stored, while `MAX` and the other constraints of its type were enforced (issue #14768). Both statements are now refused with `The property 'Addr.code' is immutable and cannot be altered`, for an embedded document held in an `EMBEDDED`, `LIST OF` or `MAP OF` property and for one nested in another embedded document. See <<sql-create-property,`CREATE PROPERTY`>>.
+
+*Impact:* an `UPDATE`, or a Java `save()`, that changed or removed a `READONLY` property of a stored embedded document, and used to succeed, now fails with a `ValidationException` of kind `READONLY`. Changing another property of the embedded document, writing the same value again and replacing the whole embedded document (`SET a = {...}`) are unchanged.
+
+*Action:* none, unless a statement relied on the old behavior: replace the whole embedded document instead, or drop the attribute with `ALTER PROPERTY Addr.code READONLY false`.
+
+[discrete]
+====== 27.1.1 - A SQL sub-query that answers one row is compared as its value
+
+A sub-query written directly as an operand of a SQL comparison (`=`, `==`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `LIKE`, `ILIKE`) or as a bound of `BETWEEN` was compared as the list of its rows, so `WHERE n = (SELECT max(n) FROM D)` matched nothing while `WHERE n = (SELECT max(n) FROM D) + 0` matched the row. When it answers one row, it is now compared as that row's value: the value of its one column, or the record it selects (issue #14903). A sub-query that answers no row, several rows or several columns is still compared as the list of rows. See <<filtering-operators,Operators>>.
+
+*Impact:* a statement that compared a number or a link with such a sub-query and answered nothing now answers the records that match, and `UPDATE` and `DELETE` with such a `WHERE` now change records instead of reporting `count: 0`. A `<>` or `!=` against one now excludes the matching records, where it kept every record. `n BETWEEN (SELECT ...) AND (SELECT ...)` is answered by a scan, also when `n` is indexed.
+
+*Action:* none for a query written to compare with the value. A workaround such as `+ 0`, `[0].m` or `.m[0]` keeps working. Check a `<>` or `!=` against a one-row sub-query whose answer was relied on to keep every record.
+
+[discrete]
+====== 27.1.1 - A commit that wrote a resource the explicit lock did not name answers `400`, not `500`
+
+A transaction that took an explicit lock (`LOCK TYPE`, `LOCK BUCKET`, or `acquireLock()` from Java) and then modified a type or bucket the lock did not name was refused at commit with a plain `TransactionException`, which HTTP answered `500` "Error on transaction commit" and gRPC reported as a server error. It is the caller's mistake, like the other refusals of an explicit lock that answer `400` since 26.12.1, so the refusal is now an `ExplicitLockViolationException` (issue #14955; see <<sql-script-lock,`LOCK TYPE`>>).
+
+*Impact:* HTTP answers `400` "Cannot commit transaction" for a `sqlscript` that ends with `COMMIT` and for the `/commit` of a transaction session, and gRPC answers `INVALID_ARGUMENT`. The message and the point where the refusal happens (the commit) are unchanged. `ExplicitLockViolationException` extends `TransactionException`, so Java code that catches `TransactionException` or checks the message is not affected. Other commit failures keep their types and statuses.
+
+*Action:* none, unless a client treats a `500` on commit as retryable: this one is not, name every written type in the lock.
+
+[discrete]
+====== 27.1.1 - A SQL script cannot `COMMIT` or `ROLLBACK` the transaction it runs in
+
+A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end is now refused with `Found COMMIT statement without a BEGIN` or `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP), when the script reaches it (issue #14961). Before, one inside an `IF`, `WHILE` or `FOREACH` ended the transaction the script runs in: the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`. A later failure of the script then left the statements before it stored. A top-level `ROLLBACK` that found only that transaction rolled it back; it is refused too. See <<sql-script-commit,`COMMIT`>>.
+
+*Impact:* a script, or a `sqlscript` SQL function, that relied on a `COMMIT` or `ROLLBACK` without a `BEGIN` of its own to end the caller's transaction now fails, and the caller's transaction is left open. A script that opens its transaction with its own `BEGIN` and ends it with `COMMIT`, `COMMIT RETRY` or `ROLLBACK`, also inside an `IF`, `WHILE` or `FOREACH`, is not affected. A plain `sql` `COMMIT` or `ROLLBACK`, outside a script, still ends the open transaction.
+
+*Action:* add a `BEGIN` before the `COMMIT` or `ROLLBACK`, or remove the statement and let the caller end its transaction.
+
+[discrete]
+====== 27.1.1 - `ts.lag()`, `ts.lead()` and `facet.searchValues()` refuse a fractional offset or limit
+
+`ts.lag(value, offset, ts)` and `ts.lead(value, offset, ts)` read a fractional offset as a different one, so `2.5` was answered as an offset of 2 and `-0.5` as an offset of 0, which also passed the non-negative check and answered the current row. `facet.searchValues(type, property, prefix, limit)` read its limit the same way (`1.5` as 1, `-0.5` and NaN as 0). Each of them now refuses a fraction, NaN and an infinity (and, for `ts.lag()` and `ts.lead()`, a text that is not a whole number) with an error such as `ts.lag() requires a whole number <offset>, but received 2.5` (issue #13596; see <<sql-facets-search-values,`facet.searchValues()`>>).
+
+*Impact:* a query whose offset or limit came out fractional (a parameter, or a ratio) now fails instead of using the truncated value. `2.0` is a whole number and is unchanged, and so are `'2'` and `'2.0'` for `ts.lag()` and `ts.lead()`, as is a value past the int range, which still saturates.
+
+*Action:* pass a whole number.
+
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
 

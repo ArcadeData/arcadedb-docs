@@ -198,6 +198,17 @@ Before that version the comma-separated form parsed and answered `"result": "OK"
 last change was actually applied.
 ====
 
+NOTE: The names a statement refers to are checked before its first change is applied. A `SUPERTYPE` change that names a type that
+does not exist, a `BUCKET -` change that names a bucket the type does not own, and a `NAME` change onto the name of an existing type
+or onto a name one of the type's buckets cannot take are refused with nothing changed, so `ALTER TYPE Employee NAME Staff,
+SUPERTYPE +Missing` leaves the type named `Employee`. The names are looked up as the changes in front of each one leave them:
+`NAME Staff, BUCKET -Staff_1` is accepted (the rename moved `Employee_1` to `Staff_1`) while `NAME Staff, BUCKET -Employee_1` is
+refused, and `BUCKET +extra, BUCKET -extra` is accepted. A refusal that depends on the rest of the schema or on the stored records (a
+super type that would close a cycle or is of another kind, a bucket another type owns, an index or a view the rename conflicts with)
+still comes from the change itself, after the changes written in front of it have been applied (issue #15441). _(Since v27.1.1,
+issue #14335. Before, `ALTER TYPE T NAME Z, SUPERTYPE +Missing` renamed the type and then failed, and a `CUSTOM` value or a super type
+link written in front of a mistyped name stayed in the schema although the statement answered an error.)_
+
 *Examples*
 
 * Add `Person` to the super types:
@@ -252,7 +263,9 @@ it would inherit, The property 'T.p' value 5 is less than 10. Fix or delete the 
 the type already declares itself with the same type is governed by that declaration and not checked again. The check reads
 the records of the type and its sub types, so on a large type the statement takes as long as that scan. _(Since v26.12.1,
 issue #12030. Before, the statement was accepted, and every later write to such a record failed, even one that did not
-touch the inherited property.)_
+touch the inherited property.)_ _(Since v27.1.1, issue #14795)_ A text stored under an inherited property of a type other than
+`STRING`, even one that reads as that type such as `'5'` under an `INTEGER`, is a value of another type here too, as in
+<<sql-create-property,`CREATE PROPERTY`>>: convert the values first, for example `UPDATE T SET n = n.convert('INTEGER')`.
 
 NOTE: Assigning a super-type is refused, before anything changes, when it declares a property with another type (or another
 `OF` type) than a declaration of the same name that the type, or a type below it, already sees: for example `P.x FLOAT` against
@@ -329,6 +342,8 @@ NOTE: An index with the default name follows the rename: `Account[id]` becomes `
 
 NOTE: A rename is refused, before any file is moved, when a bucket of the type would take the name of a bucket that already exists, for example a bucket `Client_0` created with `CREATE BUCKET`, or left behind by `ALTER TYPE ... BUCKET -` or `DROP TYPE`. For a vertex type this covers its edge buckets too (`Client_0_out_edges`, `Client_0_in_edges`). The refusal is an "already exists" conflict naming the bucket, HTTP `409`; drop or rename the free bucket first. A bucket attached under a name of its own keeps it and is not checked. _(Since v26.12.1, issue #12715. Before, the rename answered OK, two buckets shared one name, and the database failed to open after a restart.)_
 
+NOTE: The new name follows the rules `CREATE TYPE` applies to a name, and a rename that breaks one is refused, before any file is moved, with the error `CREATE TYPE` gives: an empty name (`Missing type`), a name with a comma (`Type name '<name>' contains non valid characters`), and a name that a bucket of the type could not be named after, such as one with a `*` (`Invalid bucket name '<name>_0': it cannot contain '*'`, a character that is not legal in a file name on Windows). The type, its buckets and its records are left as they were. A bucket attached under a name of its own is not judged, since it does not follow the rename. A <<timeseries,TIMESERIES>> type is renamed under the rules it is created under, so a comma is accepted for it and a slash is not. _(Since v27.1.1, issue #14465. Before, the rename accepted all of them: a rename to `a,b` or to the empty name left a type that `CREATE TYPE` refuses to create, and a rename to `a*b` moved the files of the type to names that are not legal on Windows.)_
+
 NOTE: A type can be renamed while other connections query it. A `SELECT`, `UPDATE` or `DELETE` on the type that runs during the rename either works on its records as usual or fails with an error: `Type with name '<type>' was not found` once the old name is gone, or a retryable `NeedRetryException` for a write that meets the files being renamed. _(Since v26.12.1, issue #12758. Before, such a statement on the old name could silently match nothing, mostly when an index served it: a `SELECT` returned no rows for records that exist, and an `UPDATE` or `DELETE` reported `count: 0` and changed nothing.)_ For statements that run while an index is created, rebuilt or dropped, see <<writes-during-index-ddl,Writes during an index change>>.
 
 * Add the former type name 'Account' as alias for 'Client':
@@ -402,6 +417,8 @@ document type under a vertex type under another vertex type: dropping the middle
 A hierarchy that follows the rule can be dropped from the middle as before. _(Since v26.12.1, issue #12029.)_
 
 NOTE: `DROP TYPE` is refused, even with `UNSAFE`, while an index of one of its sub types (at any depth) stands on a property that sub type would no longer inherit after the drop, the same rule `DROP PROPERTY` applies. For example, with `C EXTENDS P`, `P.k` declared only on `P` and an index `C[k]`, `DROP TYPE P` answers `Cannot drop the type 'P' because the property 'k' that type 'C' would no longer inherit is used by index 'C[k]'` and changes nothing: drop the index first, or declare the property on the sub type. A property the sub type keeps does not count: one it declares itself, one it inherits through another super type, or one declared by a super type of the dropped type. The dropped type's own indexes are dropped with it, as before. _(Since v26.12.1, issue #12318. Before, the drop went through and left the index keyed on a property no type declared, so values were stored with one type and indexed with another.)_
+
+NOTE: `DROP TYPE` of an intermediate type is refused, even with `UNSAFE`, when a stored record of one of its sub types (at any depth) violates a property of a super type of the dropped type that the dropped type shadowed for it: the sub type is linked directly to that super type, so its records would be held to the declaration (`MIN`, `MAX`, `REGEXP`, `MANDATORY`, `NOTNULL`) the dropped type's own declaration of the same name used to hide. With `T EXTENDS M`, `M.p` declared without a `MIN` and `S.p` declared with `MIN 10` on the super type `S` of `M`, a record of `T` with `p = 5` refuses `DROP TYPE M`. The message names the first violating record and the reason, and nothing is changed: fix or delete the non-conforming records first. The records of the dropped type itself go with it and are not read. _(Since v27.1.1, issue #13177. Before, the drop went through, and every later write to such a record failed, even an update that did not touch the property. The refusal also read `Cannot make type ... a sub type of ...` instead of naming the `DROP TYPE`.)_
 
 NOTE: A database written by a version affected by issue #8169 can still contain a type that was dropped but came back after a restart with no buckets: inserting into it fails with `Cannot retrieve a bucket for type ... because there are no buckets associated`. The database logs a warning at open naming every type that has no buckets and no subtypes, and `DROP TYPE <name>` removes such a type permanently.
 
