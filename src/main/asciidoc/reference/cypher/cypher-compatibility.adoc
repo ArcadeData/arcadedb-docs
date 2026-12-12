@@ -375,7 +375,12 @@ MATCH (n:Node) WHERE n.tags RETURN n     // a LIST property: the nodes with at l
 MATCH (n:Node) WHERE n.v RETURN n        // an INTEGER property: type error
 MATCH (n:Node) WHERE n.v <> 0 RETURN n   // what the previous line usually means
 MATCH (n:Node) WHERE [1, 2] RETURN n     // a LIST literal: refused before the query runs
+MATCH (n:Node) WHERE coalesce(null, NOT [10]) RETURN n   // a NOT of a LIST literal, at any depth: refused too
 ----
+
+The check reaches every expression of the query, at any depth: a `NOT`, `AND`, `OR` or `XOR` with a list literal operand is refused when it is nested in a function argument, a list or map value, a `CASE` result, an `ORDER BY`, an `UNWIND`, a `SET` (or `MERGE ... ON CREATE SET` / `ON MATCH SET`) value or the body of a subquery, as it is in a `RETURN` item or a direct `WHERE`. The `WHERE` of a `WITH` is checked as written, so `WITH n WHERE true OR (1 AND false)` is refused, as it is after a `MATCH`.
+
+NOTE: Before 27.1.1 a `NOT`, `AND`, `OR` or `XOR` with a list literal operand was refused only in a `RETURN` or `WITH` item and as a direct operand of a `WHERE`. Nested elsewhere (`WHERE coalesce(null, NOT [10])`, `ORDER BY coalesce(null, NOT [10])`, `UNWIND [NOT [10]] AS x`, `SET n.f = NOT [10]`), it ran as list truthiness (`NOT [10]` was `false`, `NOT []` was `true`) and the query returned rows, or wrote values, that Neo4j refuses. A query relying on that now fails with `InvalidArgumentType: Expected Boolean but got List`; compare explicitly instead (`size(list) > 0`).
 
 NOTE: Before 26.12.1 a non-`BOOLEAN` value was not refused, and its truth value depended on where it was written: any non-null value was `true` under `AND` / `OR` / `NOT` / `XOR` and in `CASE WHEN`, while `WHERE` read every non-`BOOLEAN` value, a non-empty list included, as `false`. A query relying on either reading now fails with the type error above; compare the value explicitly instead (`n.v <> 0`, `size(n.name) > 0`). A list literal used as a predicate (`WHERE [1, 2]`) is refused in every position, where it was taken as `true` in some and refused in others. The same release fixes `COUNT { ... } > 0` written as an operand of `AND` / `OR` without parentheses, which was read as the bare count, so a count of zero passed as `true`.
 
