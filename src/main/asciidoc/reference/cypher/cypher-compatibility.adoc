@@ -721,6 +721,22 @@ The predicate is applied to the top-level `AND` conjuncts that read the path var
 before the pattern. When such a predicate is present, the search can grow exponentially with the path length, so the
 command timeout applies. Without a predicate on the path, the faster plain search is used.
 
+A conjunct that reads the graph restricts the search too _(since v27.1.1, issue #14827)_: an `EXISTS { }` or `COUNT { }`
+subquery, a pattern predicate such as `(q)-[:B]->(a)`, or a pattern comprehension. Before, such a conjunct was applied to
+the one path found first, so the query below answered no row where Neo4j answers the shortest path through node 1.
+
+[source,cypher]
+----
+MATCH (a:SpN {id:0}), (b:SpN {id:3})
+MATCH p = shortestPath((a)-[*]-(b))
+WHERE EXISTS { MATCH (q:SpN {id:1}) WHERE q IN nodes(p) }
+RETURN length(p)    // the length of the shortest path through node 1
+----
+
+This holds when the statement writes nothing, because then the graph cannot change between the search and the final
+filter. In a statement that writes (`CREATE`, `SET`, `MERGE`, `DELETE`), a conjunct that reads the graph is still applied to
+the path found, and so is a conjunct that calls `rand()` or another non-deterministic function, also inside a subquery.
+
 ===== shortestPath() and the Relationship Variable
 
 When the relationship of a `shortestPath()` or `allShortestPaths()` pattern is variable-length and has a variable, the
