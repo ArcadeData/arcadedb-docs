@@ -391,6 +391,22 @@ CREATE INDEX ON Article (content) FULL_TEXT METADATA { "fuzzyMaxExpansions": 100
 
 From Java, use `TypeFullTextIndexBuilder.withFuzzyMaxExpansions(100)`. `EXPLAIN` lists only the expansions kept. The limit can be at most 1024, Lucene's default max clause count: a higher value is refused when the index is defined, and an index stored with a higher value opens with it clamped to 1024. On a logical index over several types the limit applies to each type separately.
 
+[[full-text-index-regexp]]
+====== Regexp Queries
+
+Wrap a Java regular expression in slashes to match it against the whole of each indexed word:
+
+[source,sql]
+----
+SELECT * FROM Article WHERE SEARCH_INDEX('Article[content]', '/data(base|set)s?/')
+-- matches database, databases, dataset, datasets
+----
+
+The literal text of the pattern is normalized by the analyzer as the indexed words are, so `/ALP.A/` matches `alpha` with the default `StandardAnalyzer`. The syntax of the pattern keeps its case: `++\D++`, `++\S++`, `++\W++`, `++\p{L}++`, the name of a group and the inline flags are read as written. The text between `++\Q++` and `++\E++` and the content of a character class are literal, and are normalized.
+
+A malformed pattern (`/[a/`, `/al(pha/`, `++/a{99999999999}/++`) refuses the query with an `Invalid search query` error that names the pattern (HTTP 400 over HTTP), on every search surface (`SEARCH_INDEX`, `SEARCH_FIELDS`, `db.index.fulltext.queryNodes()`), wherever the clause stands in the query: `alpha -/[a/` and `pass:c[+alpha +/[a/]` are refused too
+_(since v27.1.1, issue #14673; before, a malformed pattern matched nothing and no error was raised, so `alpha -/[a/` returned every `alpha` record and `pass:c[+alpha +/[a/]` none. The analyzer also lower-cased the syntax, so `++\D++` was read as `++\d++`, its opposite, and `++\p{L}++` as `++\p{l}++`, which does not compile. A pattern made of literals, character classes and quantifiers matches as before, see <<upgrade-fulltext-malformed-regexp,the upgrade notes>>)_.
+
 ====== Field-Qualified Queries (Multi-Property Indexes)
 
 For indexes over multiple fields, restrict a term to a specific field:
