@@ -57,6 +57,31 @@ For a *bulk* load of vertices and edges (as opposed to the occasional multi-stat
 The <<http-batch,`/api/v1/batch` HTTP endpoint>> and the <<java-batch-importer,`GraphBatch`>> Java API are purpose-built for this and measure several times faster on large imports.
 ====
 
+[[sql-script-planning]]
+===== A statement sees the schema changes made before it
+
+Each statement of a script is planned when the script reaches it, not before the script starts, so it sees the types, buckets and indexes that the statements before it created, altered or dropped.
+Given a type `T` that holds the row `k = 1`, this script answers `1` and `9`, as the same three statements sent one by one do:
+
+[source,sql]
+----
+CREATE DOCUMENT TYPE TS EXTENDS T;
+INSERT INTO TS SET k = 9;
+SELECT k FROM T ORDER BY k;
+----
+
+The same holds for the statements of a `BEGIN ... COMMIT` block and for the bodies of `IF`, `FOREACH`, `WHILE` and `COMMIT RETRY`.
+
+Two things follow from it:
+
+* A statement that cannot be planned, for example because its type does not exist, fails when the script reaches it, after the statements before it have run.
+  Schema DDL is not rolled back (see the note at the top of this page), so the schema statements that ran before it stay applied.
+* A statement after a `RETURN` is never planned: `SELECT 1; RETURN 2; SELECT FROM NoSuchType;` answers `2`.
+
+The checks that need no plan still refuse the script before anything runs: a `COMMIT` without a `BEGIN`, a `BEGIN` without a `COMMIT` or `ROLLBACK`, and an invalid `COMMIT RETRY` count.
+
+_(Since v27.1.1, issue #14779. Before, every statement was planned before the first one ran, so a statement after a schema change missed it: it read too few rows, failed with `Type ... was not found` or with a stale index error.)_
+
 ===== Differences between `sql` and `sqlscript`
 
 [%header,cols="1,3,3"]
