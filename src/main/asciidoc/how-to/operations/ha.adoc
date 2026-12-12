@@ -1695,6 +1695,23 @@ The same refusal applies when the nodes disagree about a peer's id, which is der
 
 _(Since v26.10.2.)_ Earlier versions answered such a request in the name of the peer it was meant for. A leader that received its own heartbeat stepped down, and a candidate that received its own vote request failed every election with `java.lang.IllegalStateException` at `RaftConfigurationImpl.hasMajority`. The cluster then had no leader until the surviving nodes were restarted.
 
+[[ha-troubleshooting-stale-commit-infos]]
+====== A leader logs that the commit infos of its Ratis cache are ahead of its log
+
+_(Since v27.1.1.)_ The leader logs this WARNING when the commit index that Ratis reports for it is larger than what its Raft log has committed. It is repeated at most every five minutes while it lasts:
+
+----
+Leader arcade1_2434 reports commit index 496020 in the commit infos of its Ratis cache, but its log has committed only 185778:
+the cache never decreases and the peers hand its figures to each other, so it holds a figure of an older history. The figure
+of the log is used, for the replication lag and for ReadIndex. Restarting every node at the same time clears the cache (issue #15393)
+----
+
+Ratis keeps the highest commit index it has ever seen for each peer and the nodes pass these figures to each other, so a figure left over from a longer history survives the restart or the rebuild of any single node: the node gets it back on its first append. The cluster is not damaged. The replication lag and the `linearizable` read consistency use the commit index of the leader's own log, so the figure is ignored and the cluster keeps working. The WARNING is there so that the numbers of the Ratis metrics, which still show the old figure, are not mistaken for the ones in `GET /api/v1/cluster`.
+
+An INFO line `The commit infos of leader ... agree with its log again` is logged when the two agree. Nothing needs to be done. The only way to clear the old figure is to restart every node of the cluster at the same time; restarting nodes one by one does not remove it.
+
+Before v27.1.1 the stale figure was taken as the leader's commit index. Every follower then measured a lag that never went away and downloaded a full snapshot again and again (see `arcadedb.ha.staleFollowerLagThreshold`), and every `linearizable` read waited for entries that never existed and ended in a `503`. Running the fixed version stops both, and a cluster already in this state needs no simultaneous restart of all nodes to recover.
+
 ====== Verbose HA logging
 
 Enable detailed HA logging for diagnostics via `arcadedb.ha.logVerbose`:
