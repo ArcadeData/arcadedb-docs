@@ -94,6 +94,24 @@ A refusal at any step (a `CUSTOM` value that cannot be computed or that the prop
 The values of the attributes are computed before the schema is locked for writing, as the `CUSTOM` values are, so a function in `max myFunction()` cannot block the statement by waiting for work that needs the lock.
 Before, each step saved the schema on its own: a process that died between them reopened with the property but without its constraints, and running the statement again was refused with "already exists", and a `CUSTOM` value that could not be computed (`CUSTOM a = 1 / 0`) failed the statement but left the property created.
 
+[NOTE]
+====
+_(Since v27.1.1, issue #14467)_ A property cannot be named after the record metadata. `@rid`, `@type`, `@cat`, `@in`, `@out`, `@props` and `@this` are not properties: no record can hold a value under them, and every write of one is refused. Declaring a property under one of them is refused too, with a `SchemaException`, and so is an empty name (and a `null` one from the Java API):
+
+[source,sql]
+----
+CREATE PROPERTY V.`@rid` STRING
+-- Cannot create the property '@rid' in type 'V' because '@rid' is a name of the record metadata: no record can hold a property under it
+
+ALTER PROPERTY V.p NAME `@type`
+-- Cannot rename the property 'p' in type 'V' to '@type' because '@type' is a name of the record metadata: no record can hold a property under it
+----
+
+The Java `createProperty()` and `renameProperty()` follow the same rule. Any other name, also one that starts with `@` such as `@special`, is an ordinary property. On an edge type, `@in` and `@out` can still be declared, since they are the endpoints of an edge.
+
+A database written by an earlier version that already declares such a property still opens. The property can be renamed to another name or dropped, and `Schema.copyType()` leaves it behind. A JSONL restore skips it with a warning. Earlier versions accepted the declaration and then refused every value written under it.
+====
+
 NOTE: One property name can be declared more than once in a type hierarchy only with the same type. `CREATE PROPERTY` is refused, with an `AlreadyExistsException`, when a super type of the type already declares the name, and also when another declaration of the name in the same hierarchy (a sub type of the type, or another super type of one of its sub types) has another type or another `OF` type: `CREATE PROPERTY A.p FLOAT` is refused while the sub type `B` declares `p DATETIME`, and accepted while `B` declares `p FLOAT`. `ALTER PROPERTY ... NAME` onto such a name, the Java `Property.setOfType()` and `ALTER TYPE ... SUPERTYPE +` (see <<sql-alter-type,`ALTER TYPE`>>) are refused the same way, and the schema is left as it was. An index on the super type's declaration is keyed by its type, so the records of a sub type that declares the name with another type were written into it under keys of the other type: a lookup or a range missed them, and a `BINARY` against a number left an index file that could not be read. _(Since v26.12.1, issue #12732. Before, only the super type direction was refused.)_ A database that already holds such an overlap still opens.
 
 [NOTE]
@@ -272,6 +290,7 @@ ALTER PROPERTY <type-name>.<property-name> NAME <new-property-name>
  ** `name <new-property-name>` Renames the property. This is a schema-metadata-only rename: it does not touch existing records.
     Records keep answering under the old name until they are next written, at which point they pick up the new name.
     Not allowed on an indexed property, on a column declared directly on a TIME SERIES type, if `<new-property-name>` already exists on the type, or (since v26.12.1) if another type of the same hierarchy declares `<new-property-name>` with another type.
+    _(Since v27.1.1, issue #14467)_ The new name cannot be a name of the record metadata (`@rid`, `@type`, `@cat`, `@in`, `@out`, `@props`, `@this`; `@in` and `@out` stay allowed on an edge type) or empty: see the note on <<sql-create-property,`CREATE PROPERTY`>>. A property that an earlier version declared under such a name can still be renamed away.
     _(Since v26.12.1, issue #12930)_ The constraints of the property move to the new name while the values stay under the old one, so the rename scans the existing records, like setting `mandatory` or `notnull` does, and is refused with a `ValidationException`, naming the first offending record, if a record would violate them under the new name.
     A `MANDATORY` property of a type with records can therefore not be renamed until the values are copied under the new name (`UPDATE User SET lastName = surname`).
     A `NOTNULL` property is renamed over records that lack the new name, and refused when a record holds `null` under it. `MIN`, `MAX`, `REGEXP` and the declared type are checked against the values already stored under the new name. _(Since v27.1.1, issue #14795)_ A text stored under the new name is refused under a declared type other than `STRING`, as in `CREATE PROPERTY`.
