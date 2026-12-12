@@ -573,6 +573,13 @@ ALTER TYPE Doc BUCKET +newBucket WITH repartition = true
 
 This runs the bucket addition and the rebuild as one logical operation; the flag never goes true to subsequent queries. The trailing `WITH` settings are checked before the schema change is applied, so a statement refused for its settings (an unknown setting, a repartition of a vertex or edge type) leaves the type as it was. A rebuild that fails later on the stored records (for example past `rebuild.repartition.maxBufferedRids`) still leaves the bucket or strategy change applied, because schema changes are not transactional: fix the cause and run `REBUILD TYPE ... WITH repartition = true` again.
 
+[NOTE]
+====
+*Run the repartition outside a transaction.* _(Since v27.1.1, issue #14703.)_ The `needsRepartition` flag is part of the schema and is saved at once, while the record moves of a rebuild belong to the transaction they run in. A rollback would put the records back in their old buckets and leave the flag cleared, and partition-pruned lookups would then miss them. So `REBUILD TYPE ... WITH repartition = true` (and the chained `ALTER TYPE ... WITH repartition = true`) clears the flag only when it runs without a transaction of the caller, as a plain `POST /api/v1/command` or the embedded API does. Inside a transaction of your own (a session, `BEGIN ... COMMIT`, `database.transaction(...)`, or a wire protocol that wraps every command in a transaction) the flag stays set, pruning stays off, queries stay correct, and the result carries a `warning`. After the commit, run `REBUILD TYPE ... WITH repartition = true` once more outside a transaction: there is nothing left to move, and it clears the flag.
+
+Over HTTP, a sessionless `REBUILD TYPE ... WITH repartition = true` now commits in batches of `batchSize` records, as the embedded API does, instead of in one transaction at the end.
+====
+
 [CAUTION]
 ====
 *Vertex and edge types*: a repartition rebuild deletes each misplaced record from its old bucket and re-inserts it, which gives it a new RID. For graph types this breaks integrity in two ways:
