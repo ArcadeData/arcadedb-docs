@@ -588,6 +588,14 @@ are those of `MATCH`, of `WITH *`, of the result of a `CALL { }` subquery, of a 
 relationship or path variable, by a subquery result, by a `YIELD` or by a scope clause was not caught, and the statement wrote a
 new node, relationship or path under the old name. A `FOREACH` body is not held to this rule.
 
+NOTE: _(Since v27.1.1, issue #14824)_ A node variable written twice in one `CREATE` path is one node: a bare repeat closes a loop,
+as in `CREATE (n:A {v: 1})-[:T]->(n)`, which creates one node with a relationship to itself. A repeat written with labels, a
+`$(...)` label, properties or an empty map `{}` would define the node a second time, so it is refused with `VariableAlreadyBound`
+(`Variable 'n' already defined, cannot rebind in CREATE`), as on Neo4j: `CREATE (n:A {v: 1})-[:T]->(n:B {w: 2})`,
+`CREATE (n)-[:T]->(n {v: 1})` and `CREATE (n:A)-[:T1]->(m)-[:T2]->(n:B)`. Before, the second labels and properties were dropped
+without an error. The same check applies in a `CALL { }` body and in a `FOREACH` body, and a node bound by an earlier clause is
+refused when it is written again with a `$(...)` label as well.
+
 ---
 
 [[cypher-merge]]
@@ -693,6 +701,14 @@ NOTE: _(Since v26.12.1)_ `MERGE` refuses a name already in scope the same way as
 `VariableAlreadyBound` (`Variable 'a' already defined, cannot rebind in MERGE`): a node written with labels or properties or on
 its own, a relationship variable or a path variable. A bound node used only as the endpoint of a relationship, as in
 `MATCH (a:Person) MERGE (a)-[:KNOWS]->(:Person {name: 'Eve'})`, stays valid.
+
+NOTE: _(Since v27.1.1, issue #14824)_ `MERGE` holds one path to the same rule as <<cypher-create,`CREATE`>>: a node variable
+written twice in the path may be repeated bare, as in `MERGE (n:C {v: 2})-[:T]->(n)` (a self-loop, found again by the next run),
+but a repeat with labels, a `$(...)` label, properties or an empty map `{}` is refused with `VariableAlreadyBound`
+(`Variable 'a' already defined, cannot rebind in MERGE`): `MERGE (a:X)-[:R]->(a:Y)`, `MERGE (n)-[:T]->(n {v: 1})`. Before, the
+second labels and properties were dropped, and a repeat with properties never matched the node it had created, so every run
+added one more node. A node bound by an earlier clause is also refused when it is written again with a `$(...)` label or an
+empty map.
 
 NOTE: _(Since v26.12.1, issue #13996)_ A variable that is not defined is refused with `UndefinedVariable` before anything is
 written, also in the property map of a `MERGE` pattern, in a `$(...)` label of `CREATE` or `MERGE`, and in
