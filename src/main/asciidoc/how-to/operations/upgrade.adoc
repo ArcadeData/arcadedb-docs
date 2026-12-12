@@ -115,6 +115,15 @@ A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end 
 *Action:* add a `BEGIN` before the `COMMIT` or `ROLLBACK`, or remove the statement and let the caller end its transaction.
 
 [discrete]
+====== 27.1.1 - `ts.lag()`, `ts.lead()` and `facet.searchValues()` refuse a fractional offset or limit
+
+`ts.lag(value, offset, ts)` and `ts.lead(value, offset, ts)` read a fractional offset as a different one, so `2.5` was answered as an offset of 2 and `-0.5` as an offset of 0, which also passed the non-negative check and answered the current row. `facet.searchValues(type, property, prefix, limit)` read its limit the same way (`1.5` as 1, `-0.5` and NaN as 0). Each of them now refuses a fraction, NaN and an infinity (and, for `ts.lag()` and `ts.lead()`, a text that is not a whole number) with an error such as `ts.lag() requires a whole number <offset>, but received 2.5` (issue #13596; see <<sql-facets-search-values,`facet.searchValues()`>>).
+
+*Impact:* a query whose offset or limit came out fractional (a parameter, or a ratio) now fails instead of using the truncated value. `2.0` is a whole number and is unchanged, and so are `'2'` and `'2.0'` for `ts.lag()` and `ts.lead()`, as is a value past the int range, which still saturates.
+
+*Action:* pass a whole number.
+
+[discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
 
 *Impact:* none for existing queries and databases. `FACETS`, `TERMS`, `TOP`, `RANGES`, `HISTOGRAM`, `HIERARCHY`, `DISTINCT`, `STATS` and the other keywords of the clause are also valid identifiers, so existing schemas and statements keep parsing; an alias named `unwind` or `timeout` is the only case that needs back-ticks. A database gets a `columnar/` directory next to its files only when you create a `COLUMNAR` index, and only the types that have one pay the write overhead (about 6% for inserts and 10% for updates). Eligible `GROUP BY` queries on a property with a `COLUMNAR` index are answered from the index from then on, with the same result.
