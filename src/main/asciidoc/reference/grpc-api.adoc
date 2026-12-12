@@ -709,11 +709,14 @@ stored: `inserted` and `updated` count every row committed before the failure, i
 failing chunk, and the rows lost with the failed transaction, or never reached in the failing chunk, are counted in
 `failed`, so `received = inserted + updated + ignored + failed`. The acknowledgement of a failing `InsertBidirectional`
 chunk reports its rows committed before the failure as inserted, and the session goes on with the next chunk in a new
-transaction. _(Since v26.12.1.)_ Before, `PER_BATCH` never committed a batch spanning chunks, so a stream sent in
-chunks smaller than `server_batch_size` ran as one transaction and a failure rolled back every row of it, and rows
-committed inside a failing chunk were stored but not counted as inserted, so a client retrying the rows reported as not
-inserted could duplicate them (issue #12130). A client that replays a failed `InsertBidirectional` chunk whole can
-still duplicate the rows the acknowledgement reported as inserted: replay only the rest (issue #12576).
+transaction. Under `PER_BATCH` the `failed` of such a chunk can exceed the number of rows of the chunk, because it also counts
+the rows of the lost batch that earlier chunks had acknowledged as inserted. _(Since v26.12.1.)_ Before, `PER_BATCH` never
+committed a batch spanning chunks, so a stream sent in chunks smaller than `server_batch_size` ran as one transaction and a
+failure rolled back every row of it, and rows committed inside a failing chunk were stored but not counted as inserted, so a
+client retrying the rows reported as not inserted could duplicate them (issue #12130). Resend the rows the acknowledgement
+lists as failed under a new `chunk_seq`, never the failed chunk itself: its replay is refused with `CHUNK_ALREADY_FAILED`,
+see below _(since v27.1.1, issue #12576; before, the replay applied the rows the acknowledgement had reported as inserted a
+second time)_.
 _(Since v26.12.1.)_ The rows of the chunks an `InsertStream` skips after a transaction-level failure are counted too, as
 `received` and `failed`, and so are all the rows of a first chunk refused for an unknown transaction id or a context that
 cannot be opened, so `received` is the number of rows the client sent. Before, the skipped chunks were counted nowhere and
@@ -744,9 +747,18 @@ a chunk already applied: its rows were dropped, and the stream answered `receive
 (issue #14529). `InsertStream` does not check `chunk_seq`. _(Since v26.12.1.)_ A chunk whose `chunk_seq` skips ahead of the
 next one due, which is the one after the last chunk the stream answered (applied or failed), is refused the same way, with
 `INVALID_ARGUMENT`, the session is rolled back and the call ends: chunk 3 sent before chunk 2 is an error, so the session never
-commits OK with a chunk missing. A chunk replayed at or below a sequence already applied is still acknowledged without being
-applied again. Before, chunk 3 was applied and moved the replay mark to 3, and chunk 2 sent next was taken for a replay of it:
-its rows were dropped while the stream answered OK (issue #15236). A stream that is half-closed without a `Commit` commits nothing,
+commits OK with a chunk missing. A chunk replayed at or below a sequence already answered is never applied again, and the
+replay of a chunk whose rows were all stored is still acknowledged with zero tallies. Before, chunk 3 was applied and moved the
+replay mark to 3, and chunk 2 sent next was taken for a replay of it: its rows were dropped while the stream answered OK
+(issue #15236). _(Since v27.1.1.)_ A chunk answered as failed, whole or in part (its commit failed, or some of its rows were
+counted in `failed`), spends its sequence like an applied one: the session goes on with the chunk after it, and the client
+resends the rows its acknowledgement lists as failed under a new `chunk_seq`. The replay of such a chunk applies nothing and is
+acknowledged with `failed` set to the number of rows of the replay and one `InsertError` with code `CHUNK_ALREADY_FAILED`,
+which is not added to the totals of the `Committed` summary. A client that treats every acknowledgement of a replay as a
+success must handle this code. Before, a failed chunk was left below the replay mark: once the next chunk moved the mark past
+it, its replay was acknowledged with every count at 0 and no error, so its rows were dropped while the `Commit` answered OK
+(issue #15386), and the replay of a chunk that had failed part way stored the rows it had already committed a second time
+(issue #12576). A stream that is half-closed without a `Commit` commits nothing,
 and its call now ends: with `FAILED_PRECONDITION` when a session was open (what the stream had not committed yet is rolled
 back), and with OK when none was. A stream that wrote into a client transaction (`Start.transaction`) neither commits nor
 rolls it back on a half-close, its owner ends it, and the status text says so. Before, the rollback happened but the call
@@ -784,6 +796,7 @@ flag, the session commits. Before, the flags were ignored and every `Commit` com
 | `INVALID_KEY_COLUMN` | `key_columns` contains an empty name
 | `MISSING_ENDPOINTS` | An edge row has no `out` or no `in`
 | `MISSING_KEY` | _Since 26.12.1._ Under `CONFLICT_UPDATE` or `CONFLICT_IGNORE`, a row has no value, or a null one, for a key column; `field` names the column. The row is refused and the rest of the chunk is still written. A dry run (`validate_only`) reports it too
+| `CHUNK_ALREADY_FAILED` | _Since 27.1.1._ An `InsertBidirectional` chunk was replayed under a `chunk_seq` that had already been answered as failed. Nothing was applied, `row_index` is `-1`; resend the rows the original acknowledgement listed as failed under a new `chunk_seq`
 |===
 
 The key columns of `CONFLICT_UPDATE` and `CONFLICT_IGNORE` are compared as the columns store them. A `DATETIME` key keeps
