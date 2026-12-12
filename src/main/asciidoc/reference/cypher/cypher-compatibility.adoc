@@ -375,7 +375,12 @@ MATCH (n:Node) WHERE n.tags RETURN n     // a LIST property: the nodes with at l
 MATCH (n:Node) WHERE n.v RETURN n        // an INTEGER property: type error
 MATCH (n:Node) WHERE n.v <> 0 RETURN n   // what the previous line usually means
 MATCH (n:Node) WHERE [1, 2] RETURN n     // a LIST literal: refused before the query runs
+MATCH (n:Node) WHERE coalesce(null, NOT [10]) RETURN n   // a NOT of a LIST literal, at any depth: refused too
 ----
+
+The check reaches every expression of the query, at any depth: a `NOT`, `AND`, `OR` or `XOR` with a list literal operand is refused when it is nested in a function argument, a list or map value, a `CASE` result, an `ORDER BY`, an `UNWIND`, a `SET` (or `MERGE ... ON CREATE SET` / `ON MATCH SET`) value or the body of a subquery, as it is in a `RETURN` item or a direct `WHERE`. The `WHERE` of a `WITH` is checked as written, so `WITH n WHERE true OR (1 AND false)` is refused, as it is after a `MATCH`.
+
+NOTE: Before 27.1.1 a `NOT`, `AND`, `OR` or `XOR` with a list literal operand was refused only in a `RETURN` or `WITH` item and as a direct operand of a `WHERE`. Nested elsewhere (`WHERE coalesce(null, NOT [10])`, `ORDER BY coalesce(null, NOT [10])`, `UNWIND [NOT [10]] AS x`, `SET n.f = NOT [10]`), it ran as list truthiness (`NOT [10]` was `false`, `NOT []` was `true`) and the query returned rows, or wrote values, that Neo4j refuses. A query relying on that now fails with `InvalidArgumentType: Expected Boolean but got List`; compare explicitly instead (`size(list) > 0`).
 
 NOTE: Before 26.12.1 a non-`BOOLEAN` value was not refused, and its truth value depended on where it was written: any non-null value was `true` under `AND` / `OR` / `NOT` / `XOR` and in `CASE WHEN`, while `WHERE` read every non-`BOOLEAN` value, a non-empty list included, as `false`. A query relying on either reading now fails with the type error above; compare the value explicitly instead (`n.v <> 0`, `size(n.name) > 0`). A list literal used as a predicate (`WHERE [1, 2]`) is refused in every position, where it was taken as `true` in some and refused in others. The same release fixes `COUNT { ... } > 0` written as an operand of `AND` / `OR` without parentheses, which was read as the bare count, so a count of zero passed as `true`.
 
@@ -648,9 +653,18 @@ RETURN valueType([])                                   // 'LIST<NOTHING> NOT NUL
 RETURN valueType([[1]])                                // 'LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL'
 ----
 
-One difference from Neo4j remains: for nested lists that differ only in whether their elements can be `null`, such as `[[1], [1, null]]`, Neo4j merges the two into one member type, while ArcadeDB lists both.
+When the elements are lists, the union is simplified as Neo4j simplifies it: a member type that another member covers is dropped, and the members that stay are ordered with a list of one element type before a list of several. An empty list, a list of `NOT NULL` elements and a list holding fewer of the element types are all covered by the list that has more:
 
-NOTE: Before v26.12.1, `valueType()` answered `'LIST<ANY> NOT NULL'` for every list.
+[source,cypher]
+----
+RETURN valueType([[1, 2], []])                         // 'LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL'
+RETURN valueType([[1], [1, null]])                     // 'LIST<LIST<INTEGER> NOT NULL> NOT NULL'
+RETURN valueType([[1, 'a'], [1]])                      // 'LIST<LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL'
+RETURN valueType([[1], [null]])                        // 'LIST<LIST<NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL'
+RETURN valueType([[1, 'a'], [1.5, null]])              // 'LIST<LIST<FLOAT> NOT NULL | LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL> NOT NULL'
+----
+
+NOTE: Before v26.12.1, `valueType()` answered `'LIST<ANY> NOT NULL'` for every list. Before v27.1.1, a list of lists kept every distinct element type side by side, so `valueType([[1, 2], []])` answered `'LIST<LIST<NOTHING> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL'`.
 
 ===== Relationship Types and Sub-types
 
@@ -706,6 +720,22 @@ RETURN p    // the path through M1, even when another path of the same length ex
 The predicate is applied to the top-level `AND` conjuncts that read the path variable and otherwise only variables bound
 before the pattern. When such a predicate is present, the search can grow exponentially with the path length, so the
 command timeout applies. Without a predicate on the path, the faster plain search is used.
+
+A conjunct that reads the graph restricts the search too _(since v27.1.1, issue #14827)_: an `EXISTS { }` or `COUNT { }`
+subquery, a pattern predicate such as `(q)-[:B]->(a)`, or a pattern comprehension. Before, such a conjunct was applied to
+the one path found first, so the query below answered no row where Neo4j answers the shortest path through node 1.
+
+[source,cypher]
+----
+MATCH (a:SpN {id:0}), (b:SpN {id:3})
+MATCH p = shortestPath((a)-[*]-(b))
+WHERE EXISTS { MATCH (q:SpN {id:1}) WHERE q IN nodes(p) }
+RETURN length(p)    // the length of the shortest path through node 1
+----
+
+This holds when the statement writes nothing, because then the graph cannot change between the search and the final
+filter. In a statement that writes (`CREATE`, `SET`, `MERGE`, `DELETE`), a conjunct that reads the graph is still applied to
+the path found, and so is a conjunct that calls `rand()` or another non-deterministic function, also inside a subquery.
 
 ===== shortestPath() and the Relationship Variable
 
