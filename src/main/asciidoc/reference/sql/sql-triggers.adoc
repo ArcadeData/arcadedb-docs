@@ -435,7 +435,7 @@ public class StockCheckTrigger implements JavaTrigger {
 
 1. *Classpath*: Trigger classes must be in the ArcadeDB classpath at runtime. The class is loaded when `CREATE TRIGGER` runs: a class that cannot be loaded refuses the statement and no trigger is created (_since v27.1.1_)
 2. *Deployment*: Requires redeployment when trigger logic changes
-3. *Error Handling*: Exceptions abort the operation and rollback the transaction
+3. *Error Handling*: Exceptions abort the operation and rollback the transaction. Over HTTP the exception is answered as it would be if thrown directly: an `IllegalArgumentException` is a `400`, an unexpected one such as a `NullPointerException` is a `500` and is logged at `SEVERE`, see <<sql-triggers-handle-errors,Handle Errors Gracefully>> _(since v27.1.1)_
 4. *Thread Safety*: Trigger instances may be reused across threads; ensure thread-safety
 5. *No State*: Avoid instance variables; triggers should be stateless
 
@@ -595,6 +595,7 @@ CREATE TRIGGER validate_email BEFORE CREATE ON TYPE User ...
 CREATE TRIGGER trigger1 AFTER CREATE ON TYPE User ...
 ----
 
+[[sql-triggers-handle-errors]]
 ====== 3. Handle Errors Gracefully
 
 In JavaScript triggers, throw descriptive errors:
@@ -604,6 +605,25 @@ In JavaScript triggers, throw descriptive errors:
 CREATE TRIGGER validate_age BEFORE CREATE ON TYPE User
 EXECUTE JAVASCRIPT 'if (!record.age || record.age < 18) {\nthrow new Error("User must be at least 18 years old");\n}';
 ----
+
+A failure inside a trigger body is answered with the status the same failure gets when it is run directly, not with a generic `500`. The statement is refused, the transaction rolls back and the answer carries the message of the failure:
+
+[%header,cols="45,10,45"]
+|===
+| What the trigger body hits | HTTP | Answer
+| A JavaScript `throw new Error("...")`, or any other error the script raises (a `TypeError`, a `ReferenceError`) | 400 | `Validation error`, with the message and the trigger name. gRPC answers `INVALID_ARGUMENT`
+| A statement of the body that fails, for example a `SELECT` on a type that does not exist, or a value that does not convert to the property type (SQL body, or `database.command()` in a JavaScript body) | 400 | The answer of that statement, such as `Schema error`
+| A unique key clash | 409 | `Found duplicate key in index`
+| A trigger fired by the body (a trigger inside a trigger, at any depth) | as above | The answer of the failure that trigger hit
+| A Java trigger class that throws an `IllegalArgumentException` | 400 | The answer of that exception
+| A fault of the server: a Java trigger class that throws a `NullPointerException`, a JavaScript trigger whose script does not parse, an internal error of the script engine | 500 | `Internal error`
+|===
+
+Failures of the caller's own data or script are logged at `FINE` by the trigger and, over HTTP, once by the HTTP layer like any other `400`; only a server fault is logged at `SEVERE` with its stack trace. For a SQL body the `detail` of the answer is the message of the failing statement, without the `SQL trigger '<name>' failed:` prefix that the exception raised in embedded mode keeps.
+
+The engine cannot tell a deliberate `throw` from a mistake in the script: both refuse the write with a `Validation error` and the script's message.
+
+_(Since v27.1.1, issue #14980: a failure inside a trigger body, including the documented JavaScript `throw`, was answered `500 Internal error` and logged at `SEVERE` with a stack trace up to three times for one request, while the same statement run directly was answered `400`.)_
 
 ====== 4. Avoid Infinite Loops
 
