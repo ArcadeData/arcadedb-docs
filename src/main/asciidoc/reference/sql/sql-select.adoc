@@ -76,6 +76,8 @@ The `schema:*` targets support `WHERE`, `ORDER BY`, `SKIP` and `LIMIT` like any 
 * *<<sql-let,`LET`>>* Binds context variables to use in projections, conditions or sub-queries.
 * *<<sql-facets,`FACETS`>>* Returns, next to the rows, the counts per value, range, interval or tree node of the properties it names (Real-time Aggregated Facets, see <<raf,RAF>>). It goes before `SKIP` and `LIMIT` and counts every match, not only the page returned.
 * *`GROUP BY`* Designates field on which to group the result-set. A whole number is the position of a column of the select list, starting at 1, so `SELECT a, count(*) FROM T GROUP BY 1` groups by `a`, as in SQL-92 _(since v26.12.1, issue #14590; before, the number was a constant key and every record fell in one group)_. A position that names an aggregate function is refused.
+ A projected item that is not a `GROUP BY` key answers a value taken from one record of the group, with or without an aggregate beside it: `SELECT g, v AS x FROM T GROUP BY g` returns, for each `g`, the `v` of one of its records _(since v27.1.1, issue #14843; before, without an aggregate the item answered `null` for every group)_. Which record supplies the value is not defined, so use an aggregate such as `max(v)` or `min(v)` when it matters. The same holds when `GROUP BY` names the alias of a projected item, as in `SELECT g.toUpperCase() AS k FROM T GROUP BY k`, which used to answer one row with `k = null`.
+ An aggregate function as the key (`GROUP BY sum(v)`), or an aggregate mixed with a record value in one projection item (`sum(v) + v`, `[sum(v), v]`), is refused with a `CommandSemanticException` (HTTP `400`) _(since v27.1.1, issue #14844; before, a `CommandExecutionException`, HTTP `500`)_.
 * *`ORDER BY`* Designates the field with which to order the result-set. Use the optional `ASC` and `DESC` operators, or `true` (= `ASC`) and `false` (= `DESC`), to define the
  direction of the order. The default is ascending. Additionally, if you are using a <<sql-projections,projection>>, you
  need to include the `ORDER BY` field in the projection. An aggregate function can be used in `ORDER BY` together with `GROUP BY`, for example `SELECT k, sum(v) FROM T GROUP BY k ORDER BY sum(v) DESC`, and the groups are sorted by the aggregate.
@@ -309,6 +311,26 @@ ArcadeDB> SELECT FROM Document LET $temp = ( SELECT @rid, $depth FROM (TRAVERSE
           V.OUT, E.IN FROM $parent.$current ) WHERE @type = 'Concept' AND
           ( id = 'first concept' OR id = 'second concept' )) WHERE $temp.SIZE() > 0
 ----
+
+**Evaluation Order**
+
+Each item of the `LET` block is evaluated once for every record, in the order it is written, so an item sees the value that the
+items before it assigned for the same record. A sub-query that reads `$parent`, or a variable assigned by another item of the
+`LET` block, is evaluated for every record, right after the items it reads. A sub-query that reads neither is evaluated only once,
+before the first record (it shows as `LET (once)` in the <<sql-explain,`EXPLAIN`>> output).
+
+[source,sql]
+----
+ArcadeDB> SELECT k, $q FROM P LET $a = v, $q = ( SELECT k FROM P WHERE v < $a )
+----
+
+A variable that an item reads before a later item assigns it is `null` on every record, not the value the previous record left
+behind. In `LET $b = $a, $a = k`, `$b` is `null` for every record. List the items in the order they depend on each other.
+
+_(Since v27.1.1, issues #14722, #14723 and #14724. Before, a sub-query reading a variable of the `LET` block was evaluated only once
+and saw `null`. A statement with a per-record sub-query evaluated every `LET` expression twice per record, so a non-deterministic
+expression such as `randomInt()` gave the sub-query one value and the rest of the record another. A variable read before its
+assignment could return the value of the previous record.)_
 
 **`LET` Block in Projection **
 
