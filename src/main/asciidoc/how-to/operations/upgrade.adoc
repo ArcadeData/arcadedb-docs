@@ -9,6 +9,16 @@ The migration is transparent and happens lazily on first open, so the only opera
 
 This section lists behavior changes that may require action when upgrading.
 
+[[upgrade-cypher-undeclared-local-datetime]]
+[discrete]
+====== 27.1.1 - In openCypher a local datetime in an undeclared property no longer matches a `datetime()`
+
+A property the schema does not declare that holds a local datetime (written by `localdatetime()`, or as a `LocalDateTime` from the Java API) was read as an instant in UTC, so it equalled a `datetime()` with the same wall clock. openCypher now keeps the two types apart, as Neo4j does (issue #13816). A property declared as `DATETIME`, `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` still compares by instant.
+
+*Impact:* a filter such as `WHERE n.ts > datetime(...)` on such a property returns no row for those values, and `=` against a `datetime()` or a stored zoned value is `false`. `DISTINCT` and grouping in openCypher no longer merge them with zoned values of the same instant.
+
+*Action:* compare with `localdatetime()`, or declare the property as `DATETIME`. See <<cypher-temporal-comparison,Temporal comparison>>.
+
 [[upgrade-hash-index-untyped-keys]]
 [discrete]
 ====== 27.1.1 - A HASH index on an untyped list item or map value keys `2` and `2.0` as one value
@@ -124,6 +134,14 @@ A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end 
 *Action:* pass a whole number.
 
 [discrete]
+====== 27.1.1 - An openCypher shortest path takes part in no relationship uniqueness with the other patterns of its `MATCH`
+
+A hop written after a named `shortestPath()` or `allShortestPaths()` pattern in the same `MATCH` could not bind any relationship of the path found, so `MATCH p = shortestPath((x)-[*]->(y)), (x)-[r]->(y)` answered no row, and a row of nulls under `OPTIONAL MATCH`, while the same clause with the path unnamed, or with the shortest path written second, answered the row (issue #14996). A shortest path now takes part in no relationship uniqueness with the other patterns of its clause, as in Neo4j, so the answer no longer depends on the name of the path or on the order of the patterns. See <<cypher-shortest-path-uniqueness,shortestPath() and Relationship Uniqueness>>.
+
+*Impact:* such a query returns the rows it used to lose: the named form now answers what the unnamed form always did, and `allShortestPaths()` over parallel relationships combines every path with every relationship. An ordinary named path keeps relationship uniqueness.
+
+*Action:* none, unless a query relied on the old answer.
+
 ====== 27.1.1 - SQL string methods, `+`, `concat()` and `format()` read a `BINARY` or `ARRAY_OF_*` value as `asString()` does
 
 A string method (`toUpperCase()`, `toLowerCase()`, `trim()`, `length()`, `charAt()`, `left()`, `right()`, `substring()`, `indexOf()`, `lastIndexOf()`, `append()`, `prefix()`, `replace()`, `split()`, `capitalize()`, `normalize()`, `trimPrefix()` and `trimSuffix()`), `format()`, `hash()`, the `+` of a string and `concat()` read a `BINARY` (`byte[]`) or `ARRAY_OF_*` value with the text Java gives an array, such as `[B@2c23e407` (issue #14950). That text is not the data and changes with every statement: `b.length()` was `11` for 3 bytes, `b.toUpperCase()` answered `'[B@2C23E407'`, `WHERE b.toUpperCase() LIKE '[B@%'` matched, and `b.hash()` answered a different digest on every run. They now read the value as <<asstring,`asString()`>> does: the bytes of a `BINARY` as UTF-8, an array as the list of its elements (`[1.5, 2.5]`). `hash()` of a `BINARY` digests its bytes, so two binaries that are not valid UTF-8 no longer share a digest, and for valid UTF-8 the digest equals `b.asString().hash()`. `asString()` itself, a `String`, and `%d` and `%f` of `format()` are unchanged. See <<sql-methods,SQL Methods>> and <<concat,`concat()`>>.
