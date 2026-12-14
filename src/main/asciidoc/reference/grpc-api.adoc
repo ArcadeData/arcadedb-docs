@@ -758,7 +758,12 @@ which is not added to the totals of the `Committed` summary. A client that treat
 success must handle this code. Before, a failed chunk was left below the replay mark: once the next chunk moved the mark past
 it, its replay was acknowledged with every count at 0 and no error, so its rows were dropped while the `Commit` answered OK
 (issue #15386), and the replay of a chunk that had failed part way stored the rows it had already committed a second time
-(issue #12576). A stream that is half-closed without a `Commit` commits nothing,
+(issue #12576). _(Since v27.1.1.)_ The same holds for an earlier chunk whose rows a later chunk's failed commit took with it:
+under `PER_BATCH` a batch can span chunks, so a commit that fails also loses the rows the earlier chunks of that batch wrote,
+which their own acknowledgements had reported as inserted (they are counted in the `failed` of the chunk that failed). The
+replay of such a chunk is answered with `CHUNK_ALREADY_FAILED` too, while a chunk that lost nothing (committed with an earlier
+batch, or one that wrote no row) keeps its zero-count replay. Before, its replay was acknowledged with every count at 0 and no
+error, its rows gone (issue #15520). A stream that is half-closed without a `Commit` commits nothing,
 and its call now ends: with `FAILED_PRECONDITION` when a session was open (what the stream had not committed yet is rolled
 back), and with OK when none was. A stream that wrote into a client transaction (`Start.transaction`) neither commits nor
 rolls it back on a half-close, its owner ends it, and the status text says so. Before, the rollback happened but the call
@@ -796,7 +801,7 @@ flag, the session commits. Before, the flags were ignored and every `Commit` com
 | `INVALID_KEY_COLUMN` | `key_columns` contains an empty name
 | `MISSING_ENDPOINTS` | An edge row has no `out` or no `in`
 | `MISSING_KEY` | _Since 26.12.1._ Under `CONFLICT_UPDATE` or `CONFLICT_IGNORE`, a row has no value, or a null one, for a key column; `field` names the column. The row is refused and the rest of the chunk is still written. A dry run (`validate_only`) reports it too
-| `CHUNK_ALREADY_FAILED` | _Since 27.1.1._ An `InsertBidirectional` chunk was replayed under a `chunk_seq` that had already been answered as failed. Nothing was applied, `row_index` is `-1`; resend the rows the original acknowledgement listed as failed under a new `chunk_seq`
+| `CHUNK_ALREADY_FAILED` | _Since 27.1.1._ An `InsertBidirectional` chunk was replayed under a `chunk_seq` that had already been answered as failed, or whose rows a later chunk's failed commit rolled back with its batch. Nothing was applied, `row_index` is `-1`; resend the rows that were not stored under a new `chunk_seq`
 |===
 
 The key columns of `CONFLICT_UPDATE` and `CONFLICT_IGNORE` are compared as the columns store them. A `DATETIME` key keeps
