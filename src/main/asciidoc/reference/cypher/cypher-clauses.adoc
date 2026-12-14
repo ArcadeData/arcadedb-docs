@@ -879,6 +879,12 @@ new labels. `DISTINCT` and `UNION` count a node before and after its label chang
 held the deleted originals: the HTTP API answered RIDs of records that no longer existed, and a path returned over Bolt
 failed with `Record #... not found` (issue #10614).
 
+_(Since v27.1.1, issue #15421)_ The transaction keeps what a label change rewrote, so each one takes memory until the
+statement ends, also when the same node is relabelled again and again, and that memory counts against the query heap budget
+<<settings-sql,`arcadedb.queryMaxHeapRAM`>>. A statement that changes more labels than the budget allows is refused with an
+error that names the setting, before the change that does not fit is written. Split such a statement into smaller ones, or
+raise the setting when the heap allows.
+
 A label change deletes the original node and creates its copy, and a <<sql-triggers,trigger>> (or a record listener) can refuse
 either step: a `BEFORE DELETE` trigger of the old type, a `BEFORE CREATE` trigger of the new one. A refused step fails the
 statement with a `RecordVetoedException`, answered `400` over HTTP, and the node and its relationships stay as they were, also
@@ -2162,6 +2168,11 @@ CALL db.propertyKeys() YIELD *
 NOTE: When calling a custom `DEFINE FUNCTION` (SQL, JavaScript, OpenCypher, or Java), the result is wrapped in a `value` property, regardless of the language it was defined in. Built-in procedures like `db.labels()` return results with specific property names like `label`, `relationshipType`, or `propertyKey`.
 
 `YIELD *` on a call that has no declared output columns, such as a SQL function called as a procedure (`CALL vector.neighbors(...) YIELD *`) or a `DEFINE FUNCTION`, binds the columns of the rows the call returns, so `RETURN *` returns them and a column can be named after it (`YIELD * RETURN name, distance`). Those columns are known only when the call runs, so a name that no row carries reads as `null` instead of being refused when the query is parsed. Before 26.12.1 such a `YIELD *` bound nothing: `RETURN *` was refused with `NoVariablesInScope` and a named column with `UndefinedVariable`.
+
+_(Since v27.1.1, issue #15421)_ A procedure that only reads, called once for each incoming row, runs for a row when the rows
+of the previous call have been read, so the statement does not hold the rows of every call in memory, and a `LIMIT` stops the
+calls once it has its rows. When a later clause of the statement writes, the procedure may still run for every row before
+that write, with all its rows held in memory meanwhile.
 
 *OPTIONAL CALL:*
 
