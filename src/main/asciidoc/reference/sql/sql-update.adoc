@@ -35,6 +35,11 @@ two columns and `UPDATE T SET b = 7, a = b` gives `a` the old value of `b` (_sin
 left to right, so a later item saw the new value of an earlier one and the swap left both columns equal).
 Two items on the same property still apply in order, and a compound operator extends the value its property holds by then: `SET a = 1, a += 2` gives 3.
 +
+A sub-query on the right-hand side that does not read the parent record through `$parent` runs once, before anything is
+written _(since v27.1.1, issue #14870)_: `UPDATE H SET r = ifnull((SELECT max(r) AS m FROM H)[0].m, 0) + 1` gives every
+record the same value. Before, it ran once per record and saw the records the statement had already written. A sub-query
+that reads `$parent` still runs once per record and can see them, and so can one inside a `CASE` branch or an array literal.
++
 A `SET` that assigns the value the record already holds writes nothing, so the record version is not bumped and concurrent
 updaters of the record do not conflict. An integer and a float are different values, as in the openCypher `SET`: `SET x = 1.0`
 over a stored integer `1` writes the float, and `SET y = 2` over a stored `2.0` writes the integer, as `MERGE` does. A property
@@ -76,6 +81,10 @@ that needs more fails with an error that names the setting. `COUNT` holds no suc
 not the answer: the rows of every batch are held, and a statement that fails on a limit keeps the batches it had already
 committed.
 * <<filtering,`WHERE`>> Defines the subset of records to be updated.
++
+NOTE: _(since v27.1.1, issue #14870)_ When a sub-query of the `WHERE` reads the parent record through `$parent`, the records
+to update are all chosen before the first one is written, so the sub-query sees the data as it was before the statement,
+with or without an index. They are held in memory until they are updated.
 +
 NOTE: When a concurrent transaction commits a change to a record after the `UPDATE` read it and before it wrote it, the
 `WHERE` is evaluated again on the record as committed, and the record is skipped if it no longer matches. An `UPSERT` that
