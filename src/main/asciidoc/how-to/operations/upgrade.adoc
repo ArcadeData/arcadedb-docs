@@ -9,6 +9,15 @@ The migration is transparent and happens lazily on first open, so the only opera
 
 This section lists behavior changes that may require action when upgrading.
 
+[discrete]
+====== 27.1.1 - openCypher label writes count against the query heap budget, and a read `CALL` runs as its rows are read
+
+A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement ends, and that memory was counted by no limit, so a statement changing labels many times could end the server with an `OutOfMemoryError`. It now counts against `arcadedb.queryMaxHeapRAM`. A procedure that only reads, called once for each incoming row, also ran for every row before the first result was handed on. It now runs as the rows are read, except where a later write needs every call to be made first (issue #15421; see <<cypher-set,`SET`>>).
+
+*Impact:* a statement doing a very large number of label changes can now be refused by the budget. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
+
+*Action:* none for most installations. If a label change is refused, split the statement into smaller ones, or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
 [[upgrade-async-new-edge-by-keys]]
 [discrete]
 ====== 27.1.1 - `async().newEdgeByKeys()` that creates missing vertices runs on one worker
@@ -137,7 +146,7 @@ A transaction that took an explicit lock (`LOCK TYPE`, `LOCK BUCKET`, or `acquir
 [discrete]
 ====== 27.1.1 - A SQL script cannot `COMMIT` or `ROLLBACK` the transaction it runs in
 
-A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end is now refused with `Found COMMIT statement without a BEGIN` or `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP), when the script reaches it (issue #14961). Before, one inside an `IF`, `WHILE` or `FOREACH` ended the transaction the script runs in: the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`. A later failure of the script then left the statements before it stored. A top-level `ROLLBACK` that found only that transaction rolled it back; it is refused too. See <<sql-script-commit,`COMMIT`>>.
+A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end is now refused with `Found COMMIT statement without a BEGIN` or `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP), when the script reaches it (issue #14961). Before, one inside an `IF`, `WHILE` or `FOREACH` ended the transaction the script runs in: the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`. A later failure of the script then left the statements before it stored. A top-level `ROLLBACK` that found only that transaction rolled it back; it is refused too, before the script runs, as a top-level `COMMIT` is (issue #14548). See <<sql-script-commit,`COMMIT`>>.
 
 *Impact:* a script, or a `sqlscript` SQL function, that relied on a `COMMIT` or `ROLLBACK` without a `BEGIN` of its own to end the caller's transaction now fails, and the caller's transaction is left open. A script that opens its transaction with its own `BEGIN` and ends it with `COMMIT`, `COMMIT RETRY` or `ROLLBACK`, also inside an `IF`, `WHILE` or `FOREACH`, is not affected. A plain `sql` `COMMIT` or `ROLLBACK`, outside a script, still ends the open transaction.
 
@@ -176,6 +185,14 @@ A string method (`toUpperCase()`, `toLowerCase()`, `trim()`, `length()`, `charAt
 *Impact:* a query that read the Java identity text of a `BINARY` or an array through one of these methods now gets the value's text, and a `hash()` stored for a `BINARY` or an array value by an earlier version was computed from that identity text, so it does not match the digest the same value has now.
 
 *Action:* recompute a `hash()` that was stored for a `BINARY` or an array value. A query on a `String` value needs no change.
+
+====== 27.1.1 - A MongoDB update with `multi: true` and a replacement document is refused
+
+Over the MongoDB protocol, an `update` statement with `multi: true` and a replacement document (no `$` operators) replaced every matched document, so the fields the statement did not name were lost (issue #15095). It is now refused with write error `9` (`FailedToParse`, `multi update is not supported for replacement-style update`), as MongoDB does, and no document is changed. See <<mongodb-protocol-update-delete,Updating and deleting documents>>.
+
+*Impact:* a script or a client that sends such a statement now gets a write error.
+
+*Action:* use update operators such as `$set` to change many documents, or drop `multi` to replace a single one.
 
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
@@ -300,6 +317,16 @@ A Gremlin Server session, which the remote `g.tx()` of the TinkerPop drivers ope
 *Impact:* a scoped `COMPRESS` does less work, and leaves the rest of the database as it is.
 
 *Action:* a script that relied on a scoped statement to compress the whole database has to run `CHECK DATABASE COMPRESS` without `TYPE` and `BUCKET`. See <<sql-check-database,CHECK DATABASE>>.
+
+[discrete]
+[[upgrade-sql-date-millis-utc]]
+====== 26.12.1 - SQL `date(<millis>)` reads the number as UTC, not in the server's time zone
+
+SQL `date(<millis>)` converted the number with the time zone of the server, unlike `<millis>.asDateTime()` and a number written to a `DATETIME` property (issue #14606). It now answers the instant as a UTC wall clock, so `date(n).asLong()` returns `n`.
+
+*Impact:* only a server that does not run in UTC. `date(<millis>)` answers a value that differs from before by the offset of that zone. Values already stored from `date(<millis>)` are not changed.
+
+*Action:* none on a UTC server. Otherwise review queries that added or removed the offset themselves, and correct values stored from `date(<millis>)` where needed.
 
 [discrete]
 ====== 26.12.1 - A DATE parameter over gRPC and PostgreSQL is a date, not a datetime
