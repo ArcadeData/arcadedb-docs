@@ -598,6 +598,17 @@ as in `CREATE (n:A {v: 1})-[:T]->(n)`, which creates one node with a relationshi
 without an error. The same check applies in a `CALL { }` body and in a `FOREACH` body, and a node bound by an earlier clause is
 refused when it is written again with a `$(...)` label as well.
 
+NOTE: _(Since v27.1.1, issue #14698)_ A `BEFORE CREATE` <<sql-triggers,trigger>> (or a record listener, see <<java-events,Events>>) can
+refuse a node. A `CREATE` of a single node that is refused answers no row for it, as SQL `CREATE VERTEX` and `INSERT` do for a refused
+record, and the statistics do not count it: `CREATE (a:V {x: -1}) RETURN a` returns nothing, and with
+`UNWIND [1, -1, 2] AS i CREATE (a:V {x: i}) RETURN a.x` only the rows `1` and `2` come back. The clauses after the `CREATE` never see a node that does not exist. When
+one `CREATE` has several comma-separated patterns and one single node of them is refused, the patterns after it are not created for that
+row, since one of them may name the variable of the refused node, and what the patterns before it created stays. A path with a refused
+node, such as `CREATE (a:V {x: -1})-[:E]->(b:V {x: 1})`, fails with a `RecordVetoedException` (HTTP `400`), as a refused relationship
+does. A `SET` written in the same `CREATE` on a type with default values no longer saves the refused node a second time, which fired
+the trigger twice. Before, the refused node was answered as if it was created, with a null `id()` and counted in `nodesCreated`, and a
+path with such a node failed with a raw `IllegalArgumentException` (`Current vertex is not persistent`).
+
 ---
 
 [[cypher-merge]]
@@ -720,6 +731,12 @@ but a repeat with labels, a `$(...)` label, properties or an empty map `{}` is r
 second labels and properties were dropped, and a repeat with properties never matched the node it had created, so every run
 added one more node. A node bound by an earlier clause is also refused when it is written again with a `$(...)` label or an
 empty map.
+
+NOTE: _(Since v27.1.1, issue #14698)_ `MERGE` treats a node that a `BEFORE CREATE` <<sql-triggers,trigger>> (or a record listener)
+refuses as <<cypher-create,`CREATE`>> does. A `MERGE` of a single node that has to be created and is refused answers no row for it
+and counts nothing, so a trigger used as a quiet filter in a batch (`UNWIND ... MERGE`) keeps the rows that are accepted and raises no
+error. A pattern with relationships that needs a refused node fails with a `RecordVetoedException` (HTTP `400`). Before,
+`MERGE (a:V {x: -1}) RETURN id(a)` answered a row with a null id and counted the node as created.
 
 NOTE: _(Since v26.12.1, issue #13996)_ A variable that is not defined is refused with `UndefinedVariable` before anything is
 written, also in the property map of a `MERGE` pattern, in a `$(...)` label of `CREATE` or `MERGE`, and in
