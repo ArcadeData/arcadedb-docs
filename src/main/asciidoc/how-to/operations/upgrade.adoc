@@ -213,6 +213,16 @@ Over the MongoDB protocol, an `update` statement with `multi: true` and a replac
 
 *Action:* use update operators such as `$set` to change many documents, or drop `multi` to replace a single one.
 
+====== 27.1.1 - `DEFINE FUNCTION` refuses a body that does not parse, and an openCypher `CREATE` or `MERGE` answers no row for a node a trigger refused
+
+`DEFINE FUNCTION` with an `sql` or an `opencypher` body that does not parse was accepted and failed at every call, and a `js` body that does not parse was answered `500` (`FunctionExecutionException`). All three languages are now refused where the function is defined, with a parsing error (`CommandParsingException`, `CommandSQLParsingException` for `sql`) answered `400`, and nothing is defined, as `CREATE TRIGGER` does since 26.12.1 (issue #14692). A body that parses but fails when it runs is still accepted. A function stored before 27.1.1 still loads. See <<user-functions,User Functions>>.
+
+An openCypher `CREATE` or `MERGE` of a single node that a `BEFORE CREATE` trigger or a `BeforeRecordCreateListener` refuses used to answer the node as if it was created, with a null `id()`, and counted it in the statistics. It now answers no row for it and counts nothing, as SQL does, and a path that needs the refused node fails with a `RecordVetoedException` (`400`) instead of a raw `IllegalArgumentException` (issue #14698). See <<cypher-create,`CREATE`>> and <<cypher-merge,`MERGE`>>.
+
+*Impact:* a script that defines a function with a body that does not parse now fails on that statement, and a client that expected `500` for a JavaScript one gets `400`. A query that relied on the row of a refused node, or on its count in `nodesCreated`, no longer gets it; a `CREATE` or `MERGE` that returns the node of a batch (`UNWIND ... CREATE ... RETURN`) returns only the accepted rows.
+
+*Action:* fix the body of the function, or delete a stored function whose body does not parse with `DELETE FUNCTION` and define it again. A query that reads the result of a `CREATE` or `MERGE` on a type with a refusing trigger must expect no row for a refused node.
+
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
 
