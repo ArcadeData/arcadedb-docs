@@ -192,3 +192,121 @@ RETURN node
 ----
 
 '''
+
+[[cypher-run]]
+===== Running Cypher from a String: cypher.*
+
+Run a Cypher statement held in a string, with parameters, inside the transaction of the calling statement _(since v27.1.1)_.
+
+*Syntax:*
+
+[source,cypher]
+----
+CALL cypher.run(statement, params) YIELD value
+CALL cypher.doIt(statement, params) YIELD value
+CALL cypher.runWrite(statement, params) YIELD value
+RETURN cypher.runFirstColumnSingle(statement, params)
+RETURN cypher.runFirstColumnMany(statement, params)
+----
+
+Both arguments are required. `params` is a map of named parameters, read as `$key` in the statement; pass `{}` for none.
+
+[%header,cols="2,4"]
+|===
+| Name | Behavior
+| `cypher.run` | Read-only, as in APOC: a statement that writes is refused. Yields one `value` row per row of the statement.
+| `cypher.doIt`, `cypher.runWrite` | May write. Yield one `value` row per row of the statement.
+| `cypher.runFirstColumnSingle` | Function. Returns the first column of the first row, or `null` when the statement returns no rows.
+| `cypher.runFirstColumnMany` | Function. Returns the first column of every row, as a list.
+|===
+
+Each `value` is the row as a map of its columns: `RETURN n` yields `{n: node}`, so the node is read as `value.n`.
+
+The statement runs with the privileges the caller already has, so never build it by concatenating untrusted input. Where permissions are checked by the kind of operation, as the <<mcp-server,MCP>> ones are, a call needs what the statement it runs needs: a `CREATE USER` or a schema statement run through these procedures needs the administration or schema permission, just as when it is sent directly.
+
+*APOC Compatible:* `apoc.cypher.run`, `apoc.cypher.doIt`, `apoc.cypher.runWrite`, `apoc.cypher.runFirstColumnSingle`, `apoc.cypher.runFirstColumnMany`
+
+[source,cypher]
+----
+CALL cypher.run('MATCH (p:Person) WHERE p.age > $min RETURN p.name AS name', {min: 30})
+YIELD value
+RETURN value.name
+
+CALL cypher.doIt('CREATE (p:Person {name: $name}) RETURN p', {name: 'Alice'}) YIELD value
+RETURN value.p
+
+RETURN cypher.runFirstColumnSingle('MATCH (p:Person) RETURN count(p)', {}) AS persons
+----
+
+[[periodic-iterate]]
+===== periodic.iterate()
+
+Run an action statement for every row an iterate statement returns, committing in batches _(since v27.1.1)_.
+
+*Syntax:* `CALL periodic.iterate(cypherIterate, cypherAction, config) YIELD batches, total, ...`
+
+*Parameters:*
+
+[%header,cols="2,2,4"]
+|===
+| Parameter | Type | Description
+| cypherIterate | String | Statement that produces the rows to process
+| cypherAction | String | Statement run for the rows. The columns of the iterate statement are available to it as variables.
+| config | Map | Optional settings, see below
+|===
+
+*Config:*
+
+[%header,cols="2,2,4"]
+|===
+| Key | Default | Description
+| batchSize | 10000 | Number of rows committed together in one transaction
+| batchMode | `BATCH` | How the rows of a batch reach the action. `BATCH` runs the action once per batch, the rows of the batch unwound ahead of it, so the columns of the iterate statement are variables (an action that unwinds `$_batch` itself is left as written). `SINGLE` runs the action once per row, the columns being variables. `BATCH_SINGLE` passes the rows of the batch as the parameter `$_batch` and leaves the action to unwind it.
+| retries | 0 | How many more times a failed batch is run again before it is counted as failed
+| params | `{}` | Parameters passed to both statements, read as `$key`
+| parallel, concurrency | | Accepted and ignored: the batches run one after the other
+|===
+
+*Returns:* one row with `batches`, `total`, `timeTaken`, `committedOperations`, `failedOperations`, `failedBatches`, `retries`, `errorMessages`, `batch`, `operations`, `wasTerminated`, `failedParams` and `updateStatistics`, with the same meaning as in APOC. `batch` and `operations` are maps with `total`, `committed`, `failed` and `errors`.
+
+A batch that fails is rolled back and counted, the other batches stay committed, and the errors are reported in `errorMessages`, `batch.errors` and `failedParams`.
+
+The call needs the implicit transaction of the statement that makes it: it commits what the call wrote so far, runs the batches in transactions of its own and opens a new transaction once the last batch is done. A transaction opened by the caller cannot be committed batch by batch, so the call is refused inside one.
+
+The statements run with the privileges the caller already has. Where permissions are checked by the kind of operation, the call needs what the iterate and action statements need (for instance the schema permission for a schema statement).
+
+*APOC Compatible:* `apoc.periodic.iterate`
+
+[source,cypher]
+----
+CALL periodic.iterate(
+  'MATCH (p:Person) WHERE p.legacy = true RETURN p',
+  'SET p.legacy = false',
+  {batchSize: 1000, retries: 2}
+) YIELD batches, total, committedOperations, failedOperations, errorMessages
+RETURN batches, total, committedOperations, failedOperations, errorMessages
+----
+
+[[periodic-commit]]
+===== periodic.commit()
+
+Run a statement again and again, each run in a transaction of its own, until it returns 0 _(since v27.1.1)_.
+
+*Syntax:* `CALL periodic.commit(statement, params) YIELD updates, executions, ...`
+
+The statement returns one number, the count of the updates it made, and must contain a `LIMIT`, as in APOC. `$_count` and `$_total` are bound next to the parameters in `params` (optional). A run that fails is rolled back, counted in `failedBatches` and ends the loop. Like `periodic.iterate()`, it needs the implicit transaction of the calling statement.
+
+*Returns:* `updates`, `executions`, `runtime`, `batches`, `failedBatches`, `batchErrors`, `failedCommits`, `commitErrors`, `wasTerminated`
+
+*APOC Compatible:* `apoc.periodic.commit`
+
+[source,cypher]
+----
+CALL periodic.commit(
+  'MATCH (p:Person) WHERE p.legacy = true WITH p LIMIT $limit SET p.legacy = false RETURN count(*)',
+  {limit: 1000}
+) YIELD updates, executions
+RETURN updates, executions
+----
+
+NOTE: The other `apoc.periodic.*` procedures (`submit`, `repeat`, `countdown`, `list`, `cancel`, `truncate`) are not available yet.
