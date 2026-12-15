@@ -99,6 +99,16 @@ automatic compaction after writes, or `COMPACT INDEX`). The uniqueness check of 
 same view, so a duplicate of such a key is refused. _(Since v26.12.1; before, keys moved by an incremental compaction
 could be missing from the transaction's lookups, and a duplicate of one of them could be committed.)_
 
+A lookup through an index answers the same record content every time it is repeated in the transaction, also when another
+transaction commits while the lookup runs, even a commit that touches other records or types. Such a lookup repeats itself
+on the committed state it reads and drops only what that attempt read, never what earlier statements of the transaction
+read. A read-modify-write that read a value through an index and then writes a value computed from it is therefore
+protected like one that reads by RID: if another transaction committed a change to that record meanwhile, the commit fails
+with a retryable `ConcurrentModificationException`, and the retry applies the write on the new value _(since v27.1.1; before,
+a lookup that overlapped a commit released the pages read by earlier statements of the transaction, so a second
+`SELECT n FROM Counter WHERE id = 0` could answer a newer `n`, and an `UPDATE` built on the first one could commit over the
+newer value and lose an update)_.
+
 *Neither level is a snapshot.* A page is pinned when the transaction first reads it, not when the transaction begins. A
 type scan reads its pages one after another, so at both levels it can observe part of a concurrent commit that spans
 several pages: the pages it reached before that commit show the old records, the ones it reached after show the new ones.
