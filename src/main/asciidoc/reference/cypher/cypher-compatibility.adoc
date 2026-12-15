@@ -313,8 +313,8 @@ MATCH (u:User) SET u.p = (u)-[:MFA_DEVICE]->()                          // refus
 
 NOTE: Since v26.12.1. Before, these statements ran without an error and gave a wrong answer: `size((p)-->())` was `null`
 for every node, so `WHERE size((p)-->()) > 5` matched nothing. The same release fixes a `CASE WHEN (p)-->() ...` and a
-list predicate with a pattern in its `WHERE`, which were read as the bare pattern. A pattern expression in `UNWIND`,
-`ORDER BY`, `SKIP`, `LIMIT`, `FOREACH`, `DELETE` and `CALL` arguments is still read as a boolean and not refused (issue #12657).
+list predicate with a pattern in its `WHERE`, which were read as the bare pattern. The clauses listed below were still
+reading a pattern expression as a boolean until v27.1.1.
 
 In a `RETURN` item, a `WITH` item, a `LET` item and a `SET` value there is no boolean position, so a pattern expression is
 refused there unless it is the whole argument of `exists()`, which gives the boolean of the pattern:
@@ -334,6 +334,28 @@ first pattern of an item, and `exists()` of an expression that merely contained 
 tested the pattern alone and silently ignored the list or function around it. In a `WHERE`, an `exists()` around a `CASE`
 whose `WHEN` condition is a pattern now tests the value of the `CASE`, not the pattern of its condition. A pattern in
 the body of an `EXISTS { }`, `COUNT { }` or `COLLECT { }` subquery is not a bare pattern of the clause around it.
+
+Every other clause that evaluates an expression refuses a bare pattern expression the same way, with the same message as
+a `WHERE`: the list of `UNWIND`, `FOR` and `FOREACH`, the keys of `ORDER BY`, `SKIP` and `LIMIT`, the targets of `DELETE`,
+`SET` and `REMOVE`, the arguments of a `CALL`, the URL of `LOAD CSV`, the values of a property map (in `MATCH`, `CREATE`,
+`MERGE`, `INSERT`, `SET n = { }` and `SET n += { }`), a dynamic property key, label or relationship type, the batch size
+of `CALL { } IN TRANSACTIONS`, the query vector of `SEARCH`, the condition of a conditional query (`WHEN`) and the value of
+`SESSION SET`. A pattern in a boolean position, a pattern comprehension and an `EXISTS { }`, `COUNT { }` or `COLLECT { }`
+subquery are accepted there too.
+
+[source,cypher]
+----
+MATCH (p:Person) UNWIND [(p)-->()] AS x RETURN x                          // refused: a bare pattern
+MATCH (p:Person) RETURN p ORDER BY size((p)-->()) DESC                    // refused: use COUNT { } instead
+MATCH (p:Person) RETURN p ORDER BY COUNT { (p)-->() } DESC                // fine: the number of outgoing relationships
+MATCH (p:Person) RETURN p ORDER BY exists((p)-->()) DESC                  // fine: a boolean check
+MATCH (p:Person) UNWIND [(p)-->(q) | q.name] AS name RETURN name          // fine: a pattern comprehension lists the matches
+----
+
+NOTE: Since v27.1.1 (issue #12657). Before, these statements ran: `UNWIND [(p)-->()]` answered a list of one boolean,
+`ORDER BY (p)-->()` sorted by a boolean, and `size((p)-->())` failed with a type mismatch that did not name `COUNT { }`.
+A statement that relied on that now fails when it is parsed (HTTP 400): count with `COUNT { (p)-->() }`, list the matches
+with a pattern comprehension `[(p)-->(q) | q]`, and test for a match with `exists((p)-->())`.
 
 [[cypher-label-change-identity]]
 ===== A Label Change Gives the Node a New Identity
