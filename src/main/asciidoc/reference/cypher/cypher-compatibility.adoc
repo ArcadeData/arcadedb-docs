@@ -335,6 +335,48 @@ tested the pattern alone and silently ignored the list or function around it. In
 whose `WHEN` condition is a pattern now tests the value of the `CASE`, not the pattern of its condition. A pattern in
 the body of an `EXISTS { }`, `COUNT { }` or `COLLECT { }` subquery is not a bare pattern of the clause around it.
 
+[[cypher-label-change-identity]]
+===== A Label Change Gives the Node a New Identity
+
+In ArcadeDB the labels of a node are its <<inheritance,type>> (a node with several labels belongs to the type that carries
+all of them), and the type of a record is set by the bucket the record is stored in. A record cannot change bucket and keep
+its RID, so a label change cannot happen in place. `SET n:Label`, `REMOVE n:Label`, and a label in the `ON CREATE SET` /
+`ON MATCH SET` of a `MERGE` write the node again under the type of its new label set, re-create each of its relationships,
+and delete the original. This is how ArcadeDB is designed, and it will not change.
+
+Neo4j keeps the identity of a node when its labels change. In ArcadeDB, after a label change:
+
+* the node has a new RID, so `id(n)` and `elementId(n)` return new values. This is true even when the label set ends where it
+  started, as in `SET n:Tmp REMOVE n:Tmp`, which writes the node twice;
+* each relationship of the node, incoming and outgoing, has a new RID too;
+* a RID kept outside the statement (in the application, in a property of another record, in a client cache, or read
+  before the change to look the node up again with `WHERE id(n) = $id` or `WHERE elementId(n) = $id`) points to a record
+  that no longer exists, and the lookup returns no row;
+* the cost grows with the number of relationships of the node, since each relationship is written again (see
+  `opencypher.labelWriteDegreeWarning` and `opencypher.labelWriteDegreeLimit` in the <<arcadedb-settings,settings>>).
+
+Everything else stays the same: the properties, the relationships with their properties, and the other labels. Within the
+statement that makes the change, every variable, list, map and path that holds the node or one of its relationships is
+updated to the new records, so the statement's own rows are always correct (see the `SET` clause).
+
+What to do instead:
+
+* identify nodes by a key property (with a `UNIQUE` constraint or index on it), not by `id()` or `elementId()`, when labels
+  can change. This is what clients that change labels dynamically (Spring Data Neo4j and Neo4j-OGM dynamic labels, for
+  example) need in order to find a node again after a save;
+* use a property, not a label, to mark a node for a short time. `SET n.tmp = true ... REMOVE n.tmp` keeps the identity
+  of the node and of its relationships, and costs one record write whatever the number of relationships;
+* use a property instead of a label for state that changes often (`status: 'ACTIVE'` instead of a `:Active` label), and an
+  index on that property if queries filter on it.
+
+[source,cypher]
+----
+CREATE (:A)-[:R]->(:B)
+MATCH (a:A)-[r:R]->() RETURN elementId(a), elementId(r)                     // #1:0, #13:0
+MATCH (a:A)-[r:R]->() SET a:Tmp REMOVE a:Tmp RETURN elementId(a), elementId(r) // new RIDs, for example #1:1, #13:2
+MATCH (a:A)-[r:R]->() SET a.tmp = true REMOVE a.tmp RETURN elementId(a)      // the RID does not change
+----
+
 ===== Not Implemented Features
 
 The following Cypher features are not currently implemented:
