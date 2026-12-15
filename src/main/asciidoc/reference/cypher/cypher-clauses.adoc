@@ -887,6 +887,14 @@ issue #11693: before, such a `SET` was accepted and wrote nothing.)_ _(Since v26
 wrote to it, so `RETURN head(ns).v` after `SET (head(ns)).v = 10` returns `10`. Up to 26.11.1 `REMOVE (expr).prop` was
 silently ignored, and a node held in a list kept the values it had before the write (issue #11754).
 
+A variable that holds a link, the record identity that a `LINK` property (or a list of them) stores, is neither a node nor a
+relationship. `WITH b.mentor AS m SET m.name = 'Zed'`, `SET m += {...}`, `SET m = {...}`, `SET m[key] = ...`, `SET m:Label`,
+`REMOVE m.name` and `REMOVE m:Label`, and the same on an item of `UNWIND b.notes AS n`, are refused with a type error that
+names `DATABASERID`, as `SET (b.mentor).name = 'Zed'` is, and nothing is written. To change the linked record, match it as a
+node or relationship and write to that variable. Reading through the link (`b.mentor.name`) is unchanged. The `algo.*`
+procedures yield `node` as such a link, so `CALL algo.x(...) YIELD node, score SET node.score = score` is refused too.
+_(Since v27.1.1, issue #13595; before, these statements ran and wrote nothing.)_
+
 A label change (`SET n:Label`, `REMOVE n:Label`, or `ON CREATE SET` / `ON MATCH SET` of a label in a `MERGE`) rewrites
 the node under its new type and re-creates its relationships, so the node and its relationships get new RIDs (see
 `opencypher.labelWriteDegreeWarning` in the settings). Unlike Neo4j, `id()` and `elementId()` of the node change, even
@@ -931,6 +939,14 @@ just updated again further on in the index and ran out of memory. _(Since v26.11
 A property value must be a scalar, a list of scalars, or a `point()` value. A map value (`SET p.address =
 {city: 'Rome'}`), or a right-hand side of `=` / `+=` that is neither a map nor an entity (`SET p = 5`), is
 rejected with a `TypeError` and no part of the clause is written.
+
+A null right-hand side of `=` / `+=` is refused the same way. `SET n = $p` and `SET n += $p`, and the same on a relationship,
+fail with `must be a map, a node or a relationship, but was NULL` and write nothing when the map is null: a null parameter,
+a missing or null `props` key of an `UNWIND` row, a `CASE` without `ELSE`. This holds in `CREATE ... SET` and in the
+`ON CREATE SET` / `ON MATCH SET` of a `MERGE` too, as in Neo4j. A null target (an `OPTIONAL MATCH` that found nothing) is
+still skipped, and its right-hand side is not read. A batch such as `UNWIND $rows AS row ... SET n += row.props` where some
+rows have no `props` fails now; write `SET n += coalesce(row.props, {})` to keep those rows as no-ops.
+_(Since v27.1.1, issue #13595; before, a null map was a silent no-op.)_
 
 A property name computed at runtime (`SET n[key] = value`, and `REMOVE n[key]`) must be a string. A `null` key changes
 nothing, and any other type, such as an integer, a boolean or a list, is refused with a `TypeError` (`node or relationship
@@ -981,6 +997,8 @@ DETACH DELETE expression [, expression ...]
 ----
 
 A target is usually a variable, but any expression that evaluates to a node, a relationship or a path works too: `DETACH DELETE [a][0]`, `DELETE l[i]`, `DETACH DELETE CASE WHEN a.k = 0 THEN a ELSE b END`. A target that evaluates to a list or a map deletes every element it holds, so `DETACH DELETE [a, b]` deletes both nodes (Neo4j raises a type error for a list target). A target that can never be an entity (`DELETE 1 + 1`, `DELETE n:Label`) is refused before the statement runs.
+
+NOTE: _(Since v27.1.1)_ A link, the record identity that a `LINK` property (or a list of them) stores, is no node and no relationship: `WITH b.mentor AS m DELETE m`, `DETACH DELETE m`, `UNWIND b.notes AS n DELETE n` and `DELETE b.mentor` are refused with a type error that names `DATABASERID`, and nothing is deleted. Match the linked record as a node or relationship and delete that variable. Up to 26.12.1 such a statement succeeded and deleted nothing (issue #13595).
 
 NOTE: A node cannot be deleted if it has relationships. Use `DETACH DELETE` to delete a node and all its relationships.
 
