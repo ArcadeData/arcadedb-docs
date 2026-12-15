@@ -119,7 +119,11 @@ run on the leader; a follower refuses it.
 the `temp_id` to RID map in `id_mapping` (when the map is not returned, `id_mapping_omitted` is set and
 `id_mapping_size` still reports its size). The load commits incrementally, so a failure is not a rollback: the counts
 already durable at the point of failure travel in the `arcadedb-graph-batch-result-bin` trailer of the failed call,
-with `partial_commit` set.
+with `partial_commit` set. Since v27.1.1 every edge that count includes is whole: a load that fails or is terminated
+connects the edges it had already written to both of their vertices before it ends, so `out()` and `in()` reach them
+and `CHECK DATABASE` does not report them as orphans. Edges that were still buffered, and not yet written, are dropped
+and not counted. Before, a failure after a batch of edges had been written left those edges committed but reachable from
+neither vertex (issue #13163).
 
 The load runs as the user the call is authenticated as when its first chunk arrives, with the permissions that the
 user's <<groups,groups>> grant on each type. If that user is deleted while the stream is open, the load ends with
@@ -439,7 +443,8 @@ what the load already wrote depends on its transaction mode:
 * `PER_ROW`: the rows committed before the termination stay, the rest are not applied.
 * A load that writes into a client transaction (`BeginTransaction`) rolls that transaction back and ends it.
 * `GraphBatchLoad` commits incrementally: what is already durable is reported in the `arcadedb-graph-batch-result-bin`
-trailer with `partial_commit` set. `TimeSeriesWriteStream` stops appending; batches already appended stay.
+trailer with `partial_commit` set, and those edges stay connected to their vertices (since v27.1.1, see
+<<grpc-graph-batch-load,Graph batch load>>). `TimeSeriesWriteStream` stops appending; batches already appended stay.
 
 A client that cancels a call, or whose deadline expires, or whose connection drops, terminates the server-side work
 too: the server stops it at its next check instead of running it to the end for an answer nobody reads.

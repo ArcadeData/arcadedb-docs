@@ -95,9 +95,22 @@ the commits of other transactions at both levels and could disagree with a scan 
 
 *Indexes.* Under `REPEATABLE_READ`, an index lookup or scan finds every key that was committed before the transaction
 read the index and has not been removed since, also when the index is compacted while the transaction is open (the
-automatic compaction after writes, or `COMPACT INDEX`). The uniqueness check of a `UNIQUE` index reads the
-same view, so a duplicate of such a key is refused. _(Since v26.12.1; before, keys moved by an incremental compaction
+automatic compaction after writes, or `COMPACT INDEX`). _(Since v26.12.1; before, keys moved by an incremental compaction
 could be missing from the transaction's lookups, and a duplicate of one of them could be committed.)_
+
+*Unique keys.* The uniqueness check of a commit does not use the transaction's view: at both levels it reads the latest
+committed data. A `REPEATABLE_READ` transaction that takes a key another transaction committed in the meantime fails with
+`DuplicatedKeyException`, and one that takes a key another transaction has freed succeeds. _(Since v26.12.1; before, the
+check of a `REPEATABLE_READ` transaction could use pages read earlier in the transaction, so two records could be committed
+with the same unique key.)_
+
+The upgrade does not remove duplicates saved by an earlier version. To find them, run the following for each unique index,
+replacing `T` and `id` with the type and property, then delete the extra records:
+
+[source,sql]
+----
+SELECT FROM (SELECT id, count(@rid) AS c FROM T WHERE id IS NOT NULL GROUP BY id) WHERE c > 1
+----
 
 A lookup through an index answers the same record content every time it is repeated in the transaction, also when another
 transaction commits while the lookup runs, even a commit that touches other records or types. Such a lookup repeats itself

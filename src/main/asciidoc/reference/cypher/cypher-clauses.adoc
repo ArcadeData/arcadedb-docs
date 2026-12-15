@@ -598,6 +598,17 @@ as in `CREATE (n:A {v: 1})-[:T]->(n)`, which creates one node with a relationshi
 without an error. The same check applies in a `CALL { }` body and in a `FOREACH` body, and a node bound by an earlier clause is
 refused when it is written again with a `$(...)` label as well.
 
+NOTE: _(Since v27.1.1, issue #14698)_ A `BEFORE CREATE` <<sql-triggers,trigger>> (or a record listener, see <<java-events,Events>>) can
+refuse a node. A `CREATE` of a single node that is refused answers no row for it, as SQL `CREATE VERTEX` and `INSERT` do for a refused
+record, and the statistics do not count it: `CREATE (a:V {x: -1}) RETURN a` returns nothing, and with
+`UNWIND [1, -1, 2] AS i CREATE (a:V {x: i}) RETURN a.x` only the rows `1` and `2` come back. The clauses after the `CREATE` never see a node that does not exist. When
+one `CREATE` has several comma-separated patterns and one single node of them is refused, the patterns after it are not created for that
+row, since one of them may name the variable of the refused node, and what the patterns before it created stays. A path with a refused
+node, such as `CREATE (a:V {x: -1})-[:E]->(b:V {x: 1})`, fails with a `RecordVetoedException` (HTTP `400`), as a refused relationship
+does. A `SET` written in the same `CREATE` on a type with default values no longer saves the refused node a second time, which fired
+the trigger twice. Before, the refused node was answered as if it was created, with a null `id()` and counted in `nodesCreated`, and a
+path with such a node failed with a raw `IllegalArgumentException` (`Current vertex is not persistent`).
+
 ---
 
 [[cypher-merge]]
@@ -720,6 +731,12 @@ but a repeat with labels, a `$(...)` label, properties or an empty map `{}` is r
 second labels and properties were dropped, and a repeat with properties never matched the node it had created, so every run
 added one more node. A node bound by an earlier clause is also refused when it is written again with a `$(...)` label or an
 empty map.
+
+NOTE: _(Since v27.1.1, issue #14698)_ `MERGE` treats a node that a `BEFORE CREATE` <<sql-triggers,trigger>> (or a record listener)
+refuses as <<cypher-create,`CREATE`>> does. A `MERGE` of a single node that has to be created and is refused answers no row for it
+and counts nothing, so a trigger used as a quiet filter in a batch (`UNWIND ... MERGE`) keeps the rows that are accepted and raises no
+error. A pattern with relationships that needs a refused node fails with a `RecordVetoedException` (HTTP `400`). Before,
+`MERGE (a:V {x: -1}) RETURN id(a)` answered a row with a null id and counted the node as created.
 
 NOTE: _(Since v26.12.1, issue #13996)_ A variable that is not defined is refused with `UndefinedVariable` before anything is
 written, also in the property map of a `MERGE` pattern, in a `$(...)` label of `CREATE` or `MERGE`, and in
@@ -870,6 +887,14 @@ issue #11693: before, such a `SET` was accepted and wrote nothing.)_ _(Since v26
 wrote to it, so `RETURN head(ns).v` after `SET (head(ns)).v = 10` returns `10`. Up to 26.11.1 `REMOVE (expr).prop` was
 silently ignored, and a node held in a list kept the values it had before the write (issue #11754).
 
+A variable that holds a link, the record identity that a `LINK` property (or a list of them) stores, is neither a node nor a
+relationship. `WITH b.mentor AS m SET m.name = 'Zed'`, `SET m += {...}`, `SET m = {...}`, `SET m[key] = ...`, `SET m:Label`,
+`REMOVE m.name` and `REMOVE m:Label`, and the same on an item of `UNWIND b.notes AS n`, are refused with a type error that
+names `DATABASERID`, as `SET (b.mentor).name = 'Zed'` is, and nothing is written. To change the linked record, match it as a
+node or relationship and write to that variable. Reading through the link (`b.mentor.name`) is unchanged. The `algo.*`
+procedures yield `node` as such a link, so `CALL algo.x(...) YIELD node, score SET node.score = score` is refused too.
+_(Since v27.1.1, issue #13595; before, these statements ran and wrote nothing.)_
+
 A label change (`SET n:Label`, `REMOVE n:Label`, or `ON CREATE SET` / `ON MATCH SET` of a label in a `MERGE`) rewrites
 the node under its new type and re-creates its relationships, so the node and its relationships get new RIDs (see
 `opencypher.labelWriteDegreeWarning` in the settings). Unlike Neo4j, `id()` and `elementId()` of the node change, even
@@ -914,6 +939,14 @@ just updated again further on in the index and ran out of memory. _(Since v26.11
 A property value must be a scalar, a list of scalars, or a `point()` value. A map value (`SET p.address =
 {city: 'Rome'}`), or a right-hand side of `=` / `+=` that is neither a map nor an entity (`SET p = 5`), is
 rejected with a `TypeError` and no part of the clause is written.
+
+A null right-hand side of `=` / `+=` is refused the same way. `SET n = $p` and `SET n += $p`, and the same on a relationship,
+fail with `must be a map, a node or a relationship, but was NULL` and write nothing when the map is null: a null parameter,
+a missing or null `props` key of an `UNWIND` row, a `CASE` without `ELSE`. This holds in `CREATE ... SET` and in the
+`ON CREATE SET` / `ON MATCH SET` of a `MERGE` too, as in Neo4j. A null target (an `OPTIONAL MATCH` that found nothing) is
+still skipped, and its right-hand side is not read. A batch such as `UNWIND $rows AS row ... SET n += row.props` where some
+rows have no `props` fails now; write `SET n += coalesce(row.props, {})` to keep those rows as no-ops.
+_(Since v27.1.1, issue #13595; before, a null map was a silent no-op.)_
 
 A property name computed at runtime (`SET n[key] = value`, and `REMOVE n[key]`) must be a string. A `null` key changes
 nothing, and any other type, such as an integer, a boolean or a list, is refused with a `TypeError` (`node or relationship
@@ -964,6 +997,8 @@ DETACH DELETE expression [, expression ...]
 ----
 
 A target is usually a variable, but any expression that evaluates to a node, a relationship or a path works too: `DETACH DELETE [a][0]`, `DELETE l[i]`, `DETACH DELETE CASE WHEN a.k = 0 THEN a ELSE b END`. A target that evaluates to a list or a map deletes every element it holds, so `DETACH DELETE [a, b]` deletes both nodes (Neo4j raises a type error for a list target). A target that can never be an entity (`DELETE 1 + 1`, `DELETE n:Label`) is refused before the statement runs.
+
+NOTE: _(Since v27.1.1)_ A link, the record identity that a `LINK` property (or a list of them) stores, is no node and no relationship: `WITH b.mentor AS m DELETE m`, `DETACH DELETE m`, `UNWIND b.notes AS n DELETE n` and `DELETE b.mentor` are refused with a type error that names `DATABASERID`, and nothing is deleted. Match the linked record as a node or relationship and delete that variable. Up to 26.12.1 such a statement succeeded and deleted nothing (issue #13595).
 
 NOTE: A node cannot be deleted if it has relationships. Use `DETACH DELETE` to delete a node and all its relationships.
 
@@ -1955,6 +1990,7 @@ The `CALL` clause invokes procedures and functions. This includes built-in datab
 | `db.propertyKeys()` | Returns all property keys defined in the schema
 | `db.schema()` | Returns schema visualization data
 | `db.schema.visualization()` | Returns schema visualization data (alias)
+| `db.awaitIndexes([timeoutSeconds])` | Returns no rows. An index is complete when `CREATE INDEX` returns, so there is nothing to wait for; the optional timeout is accepted and ignored. It exists so tools written for Neo4j, which call it after creating indexes, keep working. _(Since v27.1.1)_
 | `db.analyticalView.create(name [, vertexTypes, edgeTypes, config])`, `db.analyticalView.list()`, `db.analyticalView.rebuild(name)`, `db.analyticalView.drop(name [, {ifExists: true}])` | Manage a Graph Analytical View, as the SQL statements do. See <<graph-olap,Graph Analytical View>>. _(Since v26.12.1)_
 |===
 
