@@ -154,6 +154,15 @@ A transaction that took an explicit lock (`LOCK TYPE`, `LOCK BUCKET`, or `acquir
 *Action:* none, unless a client treats a `500` on commit as retryable: this one is not, name every written type in the lock.
 
 [discrete]
+====== 27.1.1 - A SQL `MATCH` the planner refuses for a mistake of the statement answers `400`, not `500`
+
+A SQL `MATCH` that the planner cannot run because of what the statement says raised a plain `CommandExecutionException`, which HTTP answered `500`, the status for a failure of the server itself. These refusals are now a `CommandSQLParsingException`, the exception `MATCH ... ORDER BY @rid` has raised since 26.12.1 (issue #13196; see <<sql-match,`MATCH`>>). The messages are unchanged. They are: a `NOT` pattern whose first alias is not in the positive pattern, that has a `where:` on its first node, or that has a multi-hop step; a `GROUP BY` with `RETURN $elements`, `$pathElements`, `$patterns` or `$paths`; and `This query contains MATCH conditions that cannot be evaluated` (an alias read through `$matched` that no node binds, or a circular dependency on `$matched`).
+
+*Impact:* HTTP answers `400` instead of `500`, and over the other protocols the matching parsing or validation error is answered. A client that retried or alerted on `500` for these statements stops doing so. Embedded Java code that caught `CommandExecutionException` for these refusals no longer catches them and must catch `CommandSQLParsingException` (or `ArcadeDBException`).
+
+*Action:* none, unless Java code or a client depends on the old exception type or status.
+
+[discrete]
 ====== 27.1.1 - A SQL script cannot `COMMIT` or `ROLLBACK` the transaction it runs in
 
 A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end is now refused with `Found COMMIT statement without a BEGIN` or `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP), when the script reaches it (issue #14961). Before, one inside an `IF`, `WHILE` or `FOREACH` ended the transaction the script runs in: the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`. A later failure of the script then left the statements before it stored. A top-level `ROLLBACK` that found only that transaction rolled it back; it is refused too, before the script runs, as a top-level `COMMIT` is (issue #14548). See <<sql-script-commit,`COMMIT`>>.
