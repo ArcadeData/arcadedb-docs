@@ -163,6 +163,20 @@ A SQL `MATCH` that the planner cannot run because of what the statement says rai
 *Action:* none, unless Java code or a client depends on the old exception type or status.
 
 [discrete]
+====== 27.1.1 - SQL statements refused for what they say answer `400`, not `500`
+
+Some SQL statements that the engine refuses for a mistake of the statement itself answered `500`, the status for a failure of the server, and `INTERNAL` over gRPC (issues #15032, #15033). They now answer `400` and `INVALID_ARGUMENT`:
+
+* a `CommandSemanticException` for `DELETE VERTEX` on a type that is not a vertex type or on an index; a missing or unsupported condition on an `index:` target of `DELETE`, `TRAVERSE` or `SELECT`; a function call as the `TRAVERSE` target; `expand()` inside another expression; `REMOVE` of an expression; `ALTER GRAPH ANALYTICAL VIEW` with no parameter; `SET` or `REMOVE` through a conditional filter, such as `UPDATE V SET l[@this = 1] = 5`; and the `NEAR` and `WITHIN` operators where they cannot be evaluated.
+* an `InvalidArgumentException` for an unknown `UPDATE MODE` of a graph analytical view, and for an unknown setting or a bad setting value of `BACKUP DATABASE`.
+
+The messages are unchanged, except the two for a conditional filter, which now name the filter instead of saying that it "will be supported soon". A backup that fails while it runs still answers `500`.
+
+*Impact:* a client that retried or alerted on `500` for these statements stops doing so. Embedded Java code that caught `CommandExecutionException` or `UnsupportedOperationException` for the refusals that are now a `CommandSemanticException` no longer catches them and must catch `CommandSemanticException` (or `ArcadeDBException`). `InvalidArgumentException` is a `CommandExecutionException`, so code that catches the latter still catches it.
+
+*Action:* none, unless Java code or a client depends on the old exception type or status.
+
+[discrete]
 ====== 27.1.1 - A SQL script cannot `COMMIT` or `ROLLBACK` the transaction it runs in
 
 A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end is now refused with `Found COMMIT statement without a BEGIN` or `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP), when the script reaches it (issue #14961). Before, one inside an `IF`, `WHILE` or `FOREACH` ended the transaction the script runs in: the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`. A later failure of the script then left the statements before it stored. A top-level `ROLLBACK` that found only that transaction rolled it back; it is refused too, before the script runs, as a top-level `COMMIT` is (issue #14548). See <<sql-script-commit,`COMMIT`>>.
