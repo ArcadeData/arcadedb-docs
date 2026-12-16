@@ -245,6 +245,55 @@ db.async().command("sql", "insert into V set name = :name, surname = :surname", 
 }, parameters);
 ```
 
+'''
+
+[[async-scan-type]]
+====== scanType( typeName, polymorphic, callback [, errorRecordCallback] )
+
+Scans all the records of a type, with all its buckets, using the async workers. Each bucket is scanned by the worker that owns
+it and the workers run at the same time. The call returns when the scan has finished.
+
+Syntax:
+
+```java
+void scanType( String typeName, boolean polymorphic, DocumentCallback callback )
+void scanType( String typeName, boolean polymorphic, DocumentCallback callback,
+               ErrorRecordCallback errorRecordCallback )
+```
+
+Where:
+
+- `typeName`              is the name of the type to scan
+- `polymorphic`          if `true`, the records of the sub-types are scanned too, otherwise only the records of the type itself
+- `callback`             is called for each record found. Return `true` to continue, `false` to end the scan of the whole type
+- `errorRecordCallback`  optional, is called when a single record cannot be read
+
+Because the buckets are scanned at the same time, the callback can be called from several threads at once and must be thread-safe.
+When it returns `false`, no other bucket delivers records to it any more. A record another worker is delivering at that very
+moment is still delivered, so a few more calls can follow the one that answered `false`. _(Since v27.1.1; before, `false` ended only
+the scan of the bucket the record came from, and every other bucket went on calling the callback.)_
+
+If the scan of a bucket fails as a whole (I/O error, corruption), the other buckets are still scanned and the failure is then
+thrown from the call.
+
+Example:
+
+Finds the first customer named Jay, whichever bucket it is stored in, and stops the scan:
+
+```java
+final AtomicReference<Document> found = new AtomicReference<>();
+
+database.async().scanType("Customer", false, record -> {
+  if ("Jay".equals(record.getString("name"))) {
+    found.compareAndSet(null, record);
+    return false;
+  }
+  return true;
+});
+```
+
+'''
+
 [[async-transaction]]
 ====== transaction()
 
