@@ -309,4 +309,59 @@ CALL periodic.commit(
 RETURN updates, executions
 ----
 
-NOTE: The other `apoc.periodic.*` procedures (`submit`, `repeat`, `countdown`, `list`, `cancel`, `truncate`) are not available yet.
+[[periodic-jobs]]
+===== Background jobs: periodic.submit(), repeat(), countdown(), list(), cancel()
+
+Run a Cypher statement as a named background job _(since v27.1.1)_. The call returns as soon as the job is scheduled.
+
+*Syntax:*
+
+[source,cypher]
+----
+CALL periodic.submit(name, statement, config)
+CALL periodic.repeat(name, statement, rate, config)
+CALL periodic.countdown(name, statement, delay)
+CALL periodic.list()
+CALL periodic.cancel(name)
+----
+
+[%header,cols="2,4"]
+|===
+| Procedure | Behavior
+| `periodic.submit` | Runs the statement once.
+| `periodic.repeat` | Runs the statement at once, then again `rate` seconds after each run ends, until it is cancelled.
+| `periodic.countdown` | Runs the statement at once, then again `delay` seconds after each run ends, while it returns a number above zero. The statement must return a single numeric column; the values of its rows are added up.
+| `periodic.list` | Lists the jobs of the database.
+| `periodic.cancel` | Cancels a job and removes it from the list. A run already under way is not interrupted. Returns no row for an unknown name.
+|===
+
+`config` is an optional map for `submit` and `repeat`; `config.params` holds the parameters of the statement. `rate` and `delay` are whole numbers of seconds.
+
+Every procedure yields `name`, `delay`, `rate`, `done` and `cancelled`.
+
+* Each run has a transaction of its own, which is rolled back if the run fails. A failed run ends the job, including a repeating one. The error is written to the server log at `WARNING` level; `periodic.list` does not return it.
+* Starting a job under the name of an existing one replaces it.
+* A job runs as the user who submitted it, and belongs to that user: other users do not see or cancel it, and cannot replace it while it is not done. A server administrator, and an embedded caller with no user, see all jobs.
+* A statement that changes the schema or the security, or that does not parse, is refused at the call.
+* `rate` and `delay` cannot be lower than `arcadedb.opencypher.periodic.minRateSeconds` (default 1). A database holds at most `arcadedb.opencypher.periodic.maxJobs` jobs (default 100), finished ones included; finished jobs are dropped when a new job needs the room.
+* Jobs are kept in memory. They are cancelled when the database closes and do not survive a restart. In an HA cluster a job runs on the node where it was submitted.
+* The runs of all databases share a pool of `arcadedb.opencypher.periodic.jobThreads` threads (default 2), so a run can wait for a free thread.
+
+*APOC Compatible:* `apoc.periodic.submit`, `apoc.periodic.repeat`, `apoc.periodic.countdown`, `apoc.periodic.list`, `apoc.periodic.cancel`. The per-user visibility, the job limit and the minimum rate and delay are ArcadeDB additions.
+
+[source,cypher]
+----
+CALL periodic.repeat(
+  'purge-sessions',
+  'MATCH (s:Session) WHERE s.expired = true WITH s LIMIT $limit DETACH DELETE s',
+  60,
+  {params: {limit: 1000}}
+)
+
+CALL periodic.list() YIELD name, rate, done, cancelled
+RETURN name, rate, done, cancelled
+
+CALL periodic.cancel('purge-sessions')
+----
+
+NOTE: `apoc.periodic.truncate` is not available.
