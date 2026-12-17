@@ -2405,9 +2405,26 @@ A `NeedRetryException` now tells whether retrying on the same server can succeed
 
 *Action:* enable TLS on the server (`grpc.tls.enabled`, `grpc.tls.cert`, `grpc.tls.key`) and connect with `plaintext=false`. On a trusted network only, keep cleartext with the eight-argument constructor and `allowInsecureCredentials=true`. See <<grpc-client-transport-security,gRPC Transport Security>>.
 
+[[upgrade-backup-first]]
+===== Back up before every upgrade
+
+*Always take a backup of every database before you upgrade*, on a single server and on an HA cluster alike.
+An upgrade can migrate files in place, and some releases write formats that an older build cannot read (see the release notes above): without a backup taken before the upgrade, going back to the previous release may be impossible.
+
+. Back up each database with an explicit name, for example `BACKUP DATABASE 'before-upgrade-26.12.1.zip'`.
+An archive with a custom name is never deleted by the backup retention policy, unlike the `<db>-backup-<timestamp>.zip` archives (see <<backup,Backup>>).
+. On an HA cluster, run the backups once, on the leader, before you stop the first node.
+. Copy the archives out of the server's backup directory to storage that survives the upgrade.
+On Kubernetes the backup directory is an `emptyDir` unless the Helm chart's `persistence.backups` is enabled, so a pod restart deletes it.
+. Read the release notes of every version between yours and the target, and follow the ones that say what a rollback needs (for example a setting to set before the first start).
+. On a single server, keep the old install directory untouched until the new release has run well: it still holds the previous binaries and configuration.
+
+To go back after a failed upgrade, reinstall the previous release and restore the archives (see <<restore,Restore>>).
+
 [[upgrade-single-server]]
 ===== Single-server upgrade
 
+. Back up every database first, as described in <<upgrade-backup-first,Back up before every upgrade>>.
 . Download and extract the new ArcadeDB release in a separate directory (do not overwrite the old install).
 . Stop the running server (or close every open database via the HTTP `<<http-servercommand,close database>>` command).
 . Copy the directories listed in <<upgrade-what-to-copy,What to copy>> from the old install into the new install, preserving the original paths.
@@ -2505,6 +2522,7 @@ With `raftPersistStorage=false` this directory is ephemeral and can be skipped.
 
 Recommended rolling upgrade flow (zero downtime, requires quorum at all times):
 
+. Back up every database on the leader first, as described in <<upgrade-backup-first,Back up before every upgrade>>.
 . Pick a non-leader node first.
 . Stop the node, install the new release in a separate directory, copy the folders listed above, start the new binary.
 . Wait until `GET /api/v1/cluster` reports the node as healthy and caught up (replication lag near zero).
