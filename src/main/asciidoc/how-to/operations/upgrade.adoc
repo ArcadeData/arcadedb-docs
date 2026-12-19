@@ -172,6 +172,15 @@ A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end 
 *Action:* add a `BEGIN` before the `COMMIT` or `ROLLBACK`, or remove the statement and let the caller end its transaction.
 
 [discrete]
+====== 27.1.1 - A session goes on in a new transaction after a `COMMIT` or `ROLLBACK` statement
+
+A SQL or openCypher `COMMIT` or `ROLLBACK` statement sent inside an HTTP session (<<http-begin,`/begin`>>) or a gRPC client transaction (`BeginTransaction`) used to leave the session with no transaction at all: every later write was stored on its own, other clients saw it at once, and `/rollback` or `RollbackTransaction` answered success and undid none of them. The session now goes on in a new transaction at the same isolation level, as it already did after an `UPDATE ... BATCH` boundary (issue #14671).
+
+*Impact:* the writes that follow such a statement are no longer stored one by one. They stay in the new transaction, invisible to other clients, until `/commit` or `CommitTransaction` stores them or `/rollback` or `RollbackTransaction` removes them. A client that ended its session without committing, counting on the writes after a `COMMIT` statement being stored already, now loses them. The statement itself works as before, and `SESSION CLOSE` begins no new transaction.
+
+*Action:* send `/commit` or `CommitTransaction` when the writes after a `COMMIT` or `ROLLBACK` statement are meant to be kept.
+
+[discrete]
 ====== 27.1.1 - `ts.lag()`, `ts.lead()` and `facet.searchValues()` refuse a fractional offset or limit
 
 `ts.lag(value, offset, ts)` and `ts.lead(value, offset, ts)` read a fractional offset as a different one, so `2.5` was answered as an offset of 2 and `-0.5` as an offset of 0, which also passed the non-negative check and answered the current row. `facet.searchValues(type, property, prefix, limit)` read its limit the same way (`1.5` as 1, `-0.5` and NaN as 0). Each of them now refuses a fraction, NaN and an infinity (and, for `ts.lag()` and `ts.lead()`, a text that is not a whole number) with an error such as `ts.lag() requires a whole number <offset>, but received 2.5` (issue #13596; see <<sql-facets-search-values,`facet.searchValues()`>>).
