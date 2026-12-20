@@ -642,7 +642,7 @@ serviceAccount:
 [[kubernetes-values-scheduling]]
 ====== Scheduling
 
-`nodeSelector`, `tolerations`, and `affinity` control which nodes the ArcadeDB pods are placed on.
+`nodeSelector`, `tolerations`, `affinity`, and `topologySpreadConstraints` control which nodes the ArcadeDB pods are placed on. `podDisruptionBudget` limits how many of them a node drain can evict at once.
 The chart ships with a default `podAntiAffinity` rule (weight 100) that prefers scheduling each pod on a different node — the most useful pattern for Raft-based HA clusters, since it distributes quorum peers across failure domains and keeps the cluster alive when a single node goes down.
 
 [%header,cols="2,1,4"]
@@ -652,6 +652,10 @@ The chart ships with a default `podAntiAffinity` rule (weight 100) that prefers 
 |`nodeSelector` | `{}` | Map of node labels that pods must match. Use to restrict ArcadeDB to a specific node pool (e.g. `cloud.google.com/gke-nodepool: db-pool`).
 |`tolerations` | `[]` | List of Kubernetes `Toleration` objects. Needed when ArcadeDB should run on tainted nodes (e.g. dedicated database nodes marked with `NoSchedule`).
 |`affinity` | (pod anti-affinity — see below) | Full `affinity` stanza. The default contains a `preferredDuringSchedulingIgnoredDuringExecution` pod anti-affinity rule that spreads pods across distinct hostnames. Override the entire key to replace it.
+|`topologySpreadConstraints` | `[]` | List of Kubernetes topology spread constraints, rendered unchanged into the pod spec. See <<kubernetes-zone-spread,Spreading pods across zones>>. _(Chart versions after 26.12.1.)_
+|`podDisruptionBudget.enabled` | `true` | Create a `PodDisruptionBudget`. Rendered only with HA on (`replicaCount` > 1, or autoscaling with `maxReplicas` > 1). _(Chart versions after 26.12.1.)_
+|`podDisruptionBudget.maxUnavailable` | `null` | Pods a voluntary disruption may take down at once, as a number or a percentage. `1` when neither limit is set. _(Chart versions after 26.12.1.)_
+|`podDisruptionBudget.minAvailable` | `null` | Pods that must stay available, as a number or a percentage. Setting both limits makes the render fail. _(Chart versions after 26.12.1.)_
 |===
 
 The chart's built-in `affinity` default:
@@ -693,6 +697,34 @@ affinity:
 Switching from `preferredDuringScheduling` to `requiredDuringScheduling` means Kubernetes will leave pods `Pending` rather than co-locate them when there are fewer zones than replicas.
 Verify that your cluster has at least as many zones (or nodes) as `replicaCount` before using `required` rules.
 ====
+
+[[kubernetes-zone-spread]]
+*Spreading pods across zones* _(chart versions after 26.12.1)_
+
+With 3 replicas in 3 zones, this places one pod in each zone, so the cluster keeps its Raft majority when a zone goes down:
+
+[source,yaml]
+----
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: arcadedb
+        app.kubernetes.io/instance: my-arcadedb
+----
+
+The default `affinity` still applies on top of it.
+Zonal volumes (EBS, GCE PD, Azure Disk) tie a pod to the zone of its PVC: if that zone goes down, the pod stays `Pending` until the zone returns.
+
+[[kubernetes-disruption-budget]]
+*Node drains and the disruption budget* _(chart versions after 26.12.1)_
+
+With HA on, the chart creates a `PodDisruptionBudget` that lets a node drain or a Kubernetes upgrade evict one ArcadeDB pod at a time, so a 3-pod cluster keeps its majority.
+A drain waits while another pod is down. Existing HA releases get the budget when the chart is upgraded; set `podDisruptionBudget.enabled=false` if you already manage your own.
+
+With autoscaling, prefer `maxUnavailable`: a fixed `minAvailable` equal to the current number of pods blocks every drain.
 
 [[kubernetes-values-pod-metadata]]
 ====== Pod metadata
@@ -837,7 +869,7 @@ For a cluster installed with 3 replicas:
 ----
 helm upgrade my-arcadedb arcadedb/arcadedb \
   --namespace arcadedb \
-  --reuse-values \
+  --reset-then-reuse-values \
   --set replicaCount=5 \
   --set arcadedb.ha.initialReplicas=3
 ----
@@ -889,15 +921,88 @@ When scaling down, remove one pod at a time and never drop below the Raft majori
 helm repo update
 helm upgrade my-arcadedb arcadedb/arcadedb \
   --namespace arcadedb \
-  --reuse-values
+  --reset-then-reuse-values
 ----
+
+`--reset-then-reuse-values` keeps your settings and takes the new chart's defaults for everything else. Do not use `--reuse-values` to move to another chart version: it ignores the defaults of values the new chart added, so the upgrade can fail or leave new features off.
 
 Pin `image.tag` to a specific ArcadeDB version for reproducible upgrades.
 
+[[kubernetes-backups]]
 ====== Backups
 
 Direct the backup output to a volume *outside* the database PVC -- for example a dedicated `volumeClaimTemplates` entry (see <<kubernetes-values-extras,Extras>>) or an object-store target -- so a backup never competes with live data for space and survives deletion of the database volume.
 In an HA cluster, take the backup at the *leader* for a consistent snapshot of committed state.
+
+[[kubernetes-backup-s3]]
+====== Backups to S3
+
+_(Chart versions after 26.12.1.)_ The server writes each backup to the disk of the pod that takes it, the leader in an HA cluster. The chart can copy the backups to S3 or to an S3-compatible store. It is off by default:
+
+[source,yaml]
+----
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/arcadedb-backup
+backup:
+  s3:
+    bucket: my-arcadedb-backups
+    region: eu-west-1
+  cronJob:
+    enabled: true
+    schedule: "0 2 * * *"
+----
+
+This adds two pieces:
+
+* A `backup-uploader` container in every ArcadeDB pod, which uploads each finished backup to `s3://<bucket>/<prefix>/<database>/<archive>.zip`. The prefix defaults to the release name. It also uploads the backups of the server's own <<auto-backup,scheduler>>. Adding the container restarts the pods.
+* A `CronJob` that triggers a backup of every database (or of those in `backup.cronJob.databases`) and waits until each archive is in the bucket. The Job fails if a backup or an upload fails, so alert on failed Jobs (`kube_job_status_failed`).
+
+The example uses an IAM role through the chart's `ServiceAccount`. To use an access key pair instead, store it in a `Secret` and name that in `backup.s3.credentials.secret.name`:
+
+[source,shell]
+----
+kubectl -n arcadedb create secret generic arcadedb-s3 \
+  --from-literal=AWS_ACCESS_KEY_ID='<key id>' \
+  --from-literal=AWS_SECRET_ACCESS_KEY='<secret key>'
+----
+
+The role or key needs `s3:PutObject` and `s3:GetObject` on `<bucket>/<prefix>/*`. For a store other than AWS, set `backup.s3.endpoint`.
+The Jobs log in as `root` with the password `Secret` of the chart, so update that `Secret` when you change the password on the server.
+
+To run a backup now:
+
+[source,shell]
+----
+kubectl -n arcadedb create job --from=cronjob/my-arcadedb-backup backup-now
+----
+
+The chart never deletes from the bucket: set a lifecycle rule on it to expire old backups. Keep the server's own retention shorter than the bucket's, because a recreated pod uploads again the archives still on its volume.
+
+[[kubernetes-restore-s3]]
+====== Restoring from S3
+
+_(Chart versions after 26.12.1.)_ `restore.enabled=true` runs a one-shot Job that restores a backup into a *new* database. In an HA cluster the restored database is copied to every node.
+
+[source,shell]
+----
+helm upgrade my-arcadedb arcadedb/arcadedb \
+  --namespace arcadedb \
+  --reset-then-reuse-values \
+  --set restore.enabled=true \
+  --set restore.database=Universe2 \
+  --set restore.source=my-arcadedb/Universe/Universe-backup-20261218-020000123.zip
+----
+
+`restore.source` is a key in `backup.s3.bucket`, an `s3://bucket/key` URL, or an `http(s)` URL.
+When the Job has finished, remove it by running `helm upgrade` again with `--set restore.enabled=false`. If you leave it enabled, a later upgrade that changes the Job runs the restore again, and it fails because the database already exists.
+
+[IMPORTANT]
+====
+The server downloads only from public hosts, so it refuses an in-cluster store such as MinIO, or an S3 interface VPC endpoint.
+For those, add `-Darcadedb.server.restoreImportAllowLocalUrls=true` to `arcadedb.extraCommands`, keeping its other entries.
+The flag lets any `root` user make the server read local files and internal URLs, so remove it after the restore.
+====
 
 ====== Observability
 
