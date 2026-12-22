@@ -808,7 +808,8 @@ flag, the session commits. Before, the flags were ignored and every `Commit` com
 | `DB_ERROR` | Any other failure of one row or chunk
 | `NOT_LEADER` | _Since 26.10.2._ The node is a follower and refused the write; `leader_address` names the leader. Before, a row refusal was `DB_ERROR` and a commit refusal `COMMIT_FAILED`
 | `COMMIT_FAILED` | A transaction commit failed for a reason other than a duplicated key or a leader refusal
-| `CONTRACT_VIOLATION` | The stream broke the protocol, for example its options changed mid-stream
+| `CONTRACT_VIOLATION` | The stream broke the protocol, for example its options changed mid-stream. _Since 27.1.1:_ also a `validate_only` call inside a client transaction that gives no statement savepoint, with `row_index` `-1` and no row applied
+| `TRANSACTION_ROLLBACK_ONLY` | _Since 27.1.1._ A `validate_only` call inside a client transaction applied more than `arcadedb.txStatementSavepointMaxEntries` entries, so its rows could not be taken back and the client transaction can only be rolled back. `row_index` is `-1`
 | `UNKNOWN_TRANSACTION` | The chunk named a transaction id the server does not know or has expired
 | `INVALID_KEY_COLUMN` | `key_columns` contains an empty name
 | `MISSING_ENDPOINTS` | An edge row has no `out` or no `in`
@@ -819,6 +820,22 @@ flag, the session commits. Before, the flags were ignored and every `Commit` com
 The key columns of `CONFLICT_UPDATE` and `CONFLICT_IGNORE` are compared as the columns store them. A `DATETIME` key keeps
 milliseconds, `DATETIME_SECOND` seconds and `DATETIME_MICROS` microseconds, so a key sent with a finer timestamp (for example
 `Instant.now()`) matches the row stored by an earlier send and is updated or ignored instead of being inserted again _(since v26.12.1)_.
+
+_(Since v27.1.1.)_ A dry run, `InsertOptions.validate_only` on `BulkInsert`, `InsertStream` or `InsertBidirectional`, applies every row as the
+real load would and rolls it back, so it reports the same per-row failures (a duplicated key, a value that does not convert, a missing
+mandatory property) and stores nothing. A key held by a record already committed is refused by the row that writes it. `inserted` and
+`updated` stay 0, as a dry run stores nothing, and the work done is close to that of a real load. Before, a dry run checked the key
+columns only and reported every other row as clean (issue #14734).
+
+* Outside a client transaction, the dry run holds its own transaction and always rolls it back, in every transaction mode. Under
+  `PER_BATCH`, `PER_ROW` and `NONE` it is rolled back every `server_batch_size` rows, so a key repeated further apart than a batch is not
+  reported, where the real load refuses it. `PER_STREAM` and `PER_REQUEST` hold the whole load, as the real load does.
+* Inside a client transaction, the rows of a call run as one statement of that transaction and are taken back afterwards: what the client
+  wrote before stays, and a key repeated in two chunks of a stream is not seen. If the dry run outgrows
+  `arcadedb.txStatementSavepointMaxEntries` the statement cannot be taken back exactly, the client transaction can only be rolled back, and
+  the summary says so with an error of code `TRANSACTION_ROLLBACK_ONLY` and `row_index` -1. When there is no statement savepoint to take
+  the rows back to (the setting is 0, or the transaction is not begun), no row is applied and the summary carries a `CONTRACT_VIOLATION`
+  error with `row_index` -1, and the client transaction goes on.
 
 ===== Command Results & Write Statistics
 
