@@ -19,6 +19,7 @@ Where:
 
 * `types` is the map of type and access level.
 The wildcard "`*`" represents all the types that are not defined in this configuration.
+_(Since v27.1.1, issue #14594.)_ `types` is an object of objects, and each type has an `access` array that lists only `createRecord`, `readRecord`, `updateRecord` and `deleteRecord`. `POST /api/v1/server/groups` refuses anything else with HTTP `400` naming the offending value, and the group is not saved. A type that does not exist yet is accepted, because it may be created later. A type entry that is already stored in a way that cannot be read, for example in a hand-edited `server-groups.json`, grants nothing and is logged as a warning, and it no longer fails the requests of the members of the group.
 * `access` is the array containing the allowed permissions for the group.
 The supported permission at group level are:
 ** `updateSecurity`: to update the security settings (create, modify and delete users, groups, etc.). This also gates defining a JavaScript function via `DEFINE FUNCTION ... LANGUAGE js` — see <<user-functions,User Functions>>. `BACKUP DATABASE`, `EXPORT DATABASE` and `IMPORT DATABASE` require it too, because they work on the whole database regardless of the per-type permissions and read or write files on the server, so the `crud` and `readonly` groups cannot run them.
@@ -143,6 +144,14 @@ Here is an example for an append-only group:
 
 Which allows the group members to read and create, but not to update or delete records.
 Such a group can be useful for ledgers, block chains, or data provenance.
+
+=== openCypher and per-type read permission
+
+_(Since v27.1.1)_ An openCypher statement asks for the `readRecord` permission of every type named in the patterns it reads, before it runs, whichever execution plan answers it and however the pattern is written.
+This covers `MATCH`, `OPTIONAL MATCH`, pattern predicates and comprehensions, the bodies of `CALL`, `EXISTS`, `COUNT` and `COLLECT` subqueries, each `UNION` branch, and the names inside composite labels such as `(n:(A&B)|C)`.
+A query that names a type the user may not read is refused with a security error. For example, these are refused when the user may not read `B`: an `OPTIONAL MATCH` to `B`, `(n:A|B)` on a node reached through a relationship when only `A` is readable, and `(n:!B)`, which names `B`.
+To keep such a query working, grant the read of the type or remove it from the query.
+The pattern of a `CREATE` asks for no read, and a pattern without a label is costed over the vertex types the user may read.
 
 You can use any JSON editor to edit the file `config/server-groups.json`.
 It's recommended to keep a copy of the current file before editing the groups.

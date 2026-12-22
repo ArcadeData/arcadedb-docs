@@ -196,6 +196,16 @@ do) and the server answers that it returns no rows, running it keeps that promis
 query) and that then returns rows is refused with SQLSTATE `0A000`: describe the portal instead (what the PostgreSQL
 JDBC driver, libpq and psycopg do), which runs the statement first and reports its real columns.
 
+[[postgres-statement-text-length]]
+_Since v27.1.1_, the text of a statement (a `Parse` message, or a simple `Query` message) may be as long as
+`arcadedb.postgres.maxParamSize`, 16 MB by default, the same setting that bounds a bind parameter. A generated multi-row
+`INSERT`, a long `IN [...]` list or a long literal of 32 KB or more therefore runs on both protocols. Before, a statement
+of 32,768 bytes or more was refused: a `Parse` with `FATAL 08P01` and a closed connection, a simple `Query` with `XX000`.
+A statement text past the limit is refused with SQLSTATE `54000` (`program_limit_exceeded`), naming the setting. On the
+simple protocol the connection stays usable; on the extended protocol it is closed, as for any other message whose sizes do
+not fit. A statement text that is not terminated within its message still gets `08P01`. A statement of up to 32767 bytes
+is accepted whatever the value of the setting, and the names of prepared statements and portals keep their limit of 32 KiB.
+
 ===== System catalog and schema introspection
 
 Queries against `pg_catalog` and `information_schema` - the ones a client's driver sends to
@@ -536,6 +546,11 @@ does not declare is stored as a `DATE`. A `timestamp` parameter is unchanged. Be
 midnight: the openCypher equality matched no row and the property was stored as a `DATETIME`. SQL comparisons were not
 affected (issue #11956).
 
+_Since v27.1.1_, a parameter that is the operand of `LIMIT`, `SKIP`, `OFFSET` or `FETCH FIRST | NEXT` and was sent without a type is a
+`bigint` (`int8`), as in PostgreSQL, and `ParameterDescription` announces it as such. So `SELECT ... LIMIT $1 OFFSET $2` works with a count
+sent as text (node-postgres, libpq, pgjdbc with `stringtype=unspecified`), which was refused with `LIMIT takes a number`. A type the
+client declared is kept (issue #14307).
+
 _Since v26.11.1_, every type of the database (a table or a materialized view in the catalog) also has its row type in
 `pg_type`, as every PostgreSQL table has: a composite type (`typtype = 'c'`, `typcategory = 'C'`) named after the type, in
 its schema, whose `typrelid` is the relation's `pg_class.oid`. `pg_class.reltype` holds its OID, so the join
@@ -816,6 +831,19 @@ answered `XX000` (internal error).
 _(Since v26.12.1.)_ A parameter bound under a type OID the server does not decode (for example `point`, OID 600, or `money`, OID 790) is
 refused with SQLSTATE `0A000` (`feature_not_supported`) and the message `Parameter type with OID <n> is not supported`, in text and in binary
 format. The connection stays usable. Before v26.12.1 it answered `XX000` (internal error).
+
+[[postgres-malformed-parameter]]
+_(Since v27.1.1.)_ A `Bind` parameter that is not a value of the type it is bound under is refused as PostgreSQL refuses it, with
+SQLSTATE `22P02` (`invalid_text_representation`) for a text value that is not a literal of the type (a boolean `x`, a uuid `1`, a
+bytea `\xZZ`, an array literal `{1,2`, a json `{`), and `22P03` (`invalid_binary_representation`) for a binary value that is too
+short or too long. A fixed-width binary type must be sent with exactly its width, as a scalar and as the element of an array:
+`bool` and `"char"` 1 byte, `int2` 2, `int4`, `float4`, `date` and `oid` 4, `int8`, `float8`, `timestamp`, `timestamptz` and `time` 8,
+`timetz` 12, `interval` 16. A binary `time` outside one day is refused too. The message explains the refusal and is kept in production
+mode, as it holds only what the client sent. A value the engine already classified keeps its code (a number out of range stays `22P02`,
+a date that is not one stays `22007`). The connection stays usable. Before v27.1.1 a value that was too short answered `XX000`
+(internal error) with the message `Error on parsing bind message: null`, and so did a boolean, uuid, bytea, json or array text that
+was not one. A value that was too wide was not refused: its leading bytes were read, so an `int2` sent as the four bytes of the number
+1 was read as `0`. A binary `bool` is true for any byte but 0, as in PostgreSQL (only the byte 1 was before).
 
 [[postgres-command-tag]]
 ===== Schema changes and command tags
