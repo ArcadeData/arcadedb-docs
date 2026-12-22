@@ -86,6 +86,8 @@ In creating composite indexes, it uses a comma-separated list of types.
 To create an automatic index bound to the schema property, use the `ON` clause.
 In order to create an index, the schema must already exist in your database.
 
+NOTE: A `CREATE INDEX` that gives only a quoted name and an index type, without an `ON` clause, for example ``CREATE INDEX `Person.age` NOTUNIQUE``, names neither the type nor the properties to index, so there is nothing to build. The statement is refused with a `CommandSQLParsingException` (`CREATE INDEX needs an ON clause naming the type and the properties to index`) and no index is created. Write it with the `ON` clause: `+CREATE INDEX ON Person (age) NOTUNIQUE+`. _(Since v27.1.1, issue #14757; before, the statement failed with a `NullPointerException`.)_
+
 In the event that the `ON` and `&lt;key-type&gt;` clauses both exist, the database validates the specified property types.
 If the property types don't equal those specified in the key type list, it throws an exception.
 
@@ -158,6 +160,8 @@ An index never changes the answer of a query _(since v26.12.1, issue #15219)_: `
 A range (`<`, `<=`, `>`, `>=`, `BETWEEN`) served by a `BY ITEM`, `BY KEY` or `BY VALUE` index returns each record once, however many of its items fall in the range _(since v27.1.1, issue #14520)_: `SELECT FROM Movie WHERE ratings BETWEEN 1 AND 3` on a record with `ratings = [1, 2, 3]` answers one row, `count(*)` counts it once, and an `UPDATE` over it writes the record once. Before, the index held one entry per item and the record was met once per matching entry, so it was returned (and counted, and updated) once per item. `EXPLAIN` shows a `DISTINCT` step after `FETCH FROM INDEX`.
 
 The key type of a `BY ITEM` index is the declared item type of the list (`LIST OF DOUBLE` is keyed as DOUBLE), so `WHERE prices CONTAINS 7` finds a stored `7.0` with or without the index. A list without a declared item type is keyed as STRING. An index created before this rule keeps its STRING keys until it is rebuilt (`REBUILD INDEX`).
+
+A list of embedded documents (`LIST OF Emb`) or of records is keyed as STRING too, and an item has one text whatever the way it is read _(since v27.1.1, issue #13414)_: an embedded document is spelled by its content, with its type name and its properties in stored order (`@Emb[x=0,tags=[a, b]]`), and a saved record by its identity (`#3:0`). Before, the text of an item read back from the stored record (`[x=0]`) differed from the one the insert wrote (`@Emb[x=0]`), so an `UPDATE` or a `DELETE` left the old entries behind, a `UNIQUE` index refused to insert the same item again after its record was deleted, and `CHECK DATABASE` reported every entry as stale and every record as missing. An index written by an older version is checked against the new text: see <<upgrade-by-item-record-keys,the upgrade notes>>.
 
 The same holds for a `BY VALUE` index on a map without a declared value type and for a list inside the list: a number is keyed by its value, not by the text Java gives it, so `2` and `2.0` are one key (`[[1]]` and `[[1.0]]` too). `WHERE l CONTAINS 2` finds a stored `[2.0]`, and a `UNIQUE` index refuses `[2.0]` once `[2]` is stored. A `HASH` index (`NOTUNIQUE_HASH`, `UNIQUE_HASH`) does the same _(since v27.1.1, issue #14794)_; before, it kept `2` and `2.0` apart, so `CONTAINS 2` missed the records holding `2.0` and a `UNIQUE_HASH` index accepted both. A `HASH` index created before v27.1.1 keeps its old keys until it is rebuilt (`REBUILD INDEX`), see <<upgrade-hash-index-untyped-keys,the upgrade notes>>.
 
@@ -605,16 +609,19 @@ NOTE: During the rebuild, any idempotent queries made against the index, skip th
 that queries run slower during this operation. Non-idempotent commands, such as <<sql-insert-command,`INSERT`>>, <<sql-update,`UPDATE`>>,
 and <<sql-delete,`DELETE`>> are blocked waiting until the indexes are rebuilt.
 
-NOTE: Since 26.11.1 `LSM_TREE`, `FULL_TEXT`, `GEOSPATIAL` and `HASH` indexes are rebuilt in place, one bucket at a time, without
-blocking the database: queries on every type keep running (they still use the old index until each bucket is replaced) and writes
-wait only while their own bucket is rebuilt. The index keeps its name. If the server stops mid-rebuild, every bucket reopens with
-its old or its new index, never a partial one. `CHECK DATABASE ... FIX` repairs these index kinds the same way. Vector and
-sparse-vector indexes, HA databases, and a rebuild that changes what a full-text index stores (its similarity was altered) still
-use the blocking rebuild described above.
+NOTE: Since 26.11.1 `LSM_TREE`, `FULL_TEXT`, `GEOSPATIAL`, `HASH` and `LSM_VECTOR` indexes, and since 27.1.1 `LSM_SPARSE_VECTOR`
+indexes, are rebuilt in place, one bucket at a time, without blocking the database: queries on every type keep running (they still
+use the old index until each bucket is replaced) and writes wait only while their own bucket is rebuilt. The index keeps its name.
+If the server stops mid-rebuild, every bucket reopens with its old or its new index, never a partial one. A sparse-vector index
+does the same: it keeps answering from its previous content until the new one replaces it, and a process killed in between reopens
+with the index still in the schema _(before 27.1.1 it reopened with no sparse-vector index at all, and `vector.sparseNeighbors`
+failed with `No sparse vector index found` until the index was created again, issue #15071)_. `CHECK DATABASE ... FIX` repairs
+these index kinds the same way. HA databases, a vector index that was not built to the end or whose vector ids cannot be trusted,
+and a rebuild that changes what a full-text index stores (its similarity was altered) still use the blocking rebuild described above.
 
 NOTE: Since 26.11.1 an index missing the part of one of its type's buckets (for example after a rebuild interrupted by an older
 version) is reported with `valid = false`, queries do not use it and `COMPACT INDEX` refuses it. The server logs which buckets are
-missing at startup; `REBUILD INDEX <index-name>` fills them without blocking the database. A vector index cannot be given a
+missing at startup; `REBUILD INDEX <index-name>` fills them without blocking the database. A vector or sparse-vector index cannot be given a
 missing bucket index in place: for it `REBUILD INDEX` drops the index and creates it again, with the blocking rebuild described
 above _(since 26.12.1, issue #13350; before, it failed with `cannot await a fill`)_. Index files left behind by an
 interrupted rebuild are deleted at the next startup, with one warning each. Since 26.12.1 no query planner uses such an index
@@ -665,6 +672,8 @@ ArcadeDB compacts indexes automatically in the background. `COMPACT INDEX` lets 
 It works for standard <<index-lsm-tree,LSM-Tree>> indexes as well as vector and sparse-vector indexes, and runs synchronously (it returns when the compaction has finished). On a sparse-vector index it also seals the in-memory buffer of recent writes, so afterwards the whole index sits in a single segment. Because it is a regular SQL command, it can be executed from any client, including the HTTP `/command` endpoint.
 
 NOTE: _(Since v27.1.1)_ Compacting a vector index rewrites its data file, and the replaced files are deleted only after the database schema naming the new one has been saved. If the schema cannot be saved at that moment (for example a full disk or an I/O error), the replaced files stay on disk, a `WARNING` message starting with `Keeping the files replaced by the compaction of vector index` is logged, and they are not removed automatically once a later save succeeds. Before, they were deleted anyway, and a crash before the next successful save left the schema pointing to a file that no longer existed.
+
+NOTE: A name the schema does not have is the caller's mistake: `COMPACT INDEX nope` is refused with a `SchemaException` (`Index with name 'nope' was not found`), `400` over HTTP and `NOT_FOUND` over gRPC, as <<sql-rebuild-index,`REBUILD INDEX`>> and <<sql-drop-index,`DROP INDEX`>> refuse it. `COMPACT INDEX *` is not affected. _(Since v27.1.1, issue #15034; before, the HTTP answer was `500` with an `IndexException` ("Cannot execute command") and the server logged a `SEVERE` message.)_
 
 *Syntax*
 
