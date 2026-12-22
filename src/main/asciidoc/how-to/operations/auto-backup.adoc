@@ -201,6 +201,16 @@ Only specify the settings you want to override; unspecified settings inherit fro
 }
 ----
 
+This holds for `enabled` and `runOnServer` too: an entry that does not mention them takes the value of `defaults`, and one
+that does keeps its own. With `"enabled": false` in `defaults` (backups on request only), `critical-db` above stays off until it
+says `"enabled": true`; with `"runOnServer": "ArcadeDB_Replica1"` in `defaults`, its backups run on that server and not on the
+leader. The same applies to a `backup.json` placed in a database's own directory. When neither the entry nor `defaults` says,
+`enabled` is `true` and `runOnServer` is `$leader`.
+
+Since 27.1.1, `get backup config` lists `enabled` and `runOnServer` for an entry only when the entry sets them, so sending the
+answer back with `set backup config` does not turn the inherited values into the entry's own. Before 27.1.1 an entry that did
+not mention them always got `true` and `$leader`, whatever `defaults` said.
+
 ===== CRON Expressions
 
 The auto-backup scheduler supports 6-field CRON expressions:
@@ -243,6 +253,15 @@ Supported special characters:
 * `?` - no specific value (use for day-of-week or day-of-month)
 * `-` - range (e.g., `1-5` for Monday through Friday)
 * `/` - step (e.g., `*/15` for every 15 units)
+
+The expression is read on the wall clock of the server's JVM time zone. On the two nights of the year when that zone changes
+its clock for daylight saving time, the backup still runs at the time the expression names:
+
+* When the clock jumps forward, a time it skips (e.g., `0 30 2 * * *` where 02:00 to 03:00 does not exist) runs as soon as the
+  clock jumps.
+* When the clock jumps back, an expression that names a time of day (e.g., `0 30 1 * * *`) runs once, in the first pass
+  through the repeated hour. An expression that fires every hour or several times an hour (e.g., `0 */15 * * * *`) keeps
+  its pace and runs in both passes.
 
 [[auto-backup-ha]]
 ===== HA Cluster Support
@@ -438,6 +457,11 @@ with the run already in progress.
 The HTTP API answers with status `409` and the message `A backup of database '<name>' is already in progress`. Studio
 shows the same message. A scheduled run that arrives at a busy moment is simply skipped, with a warning in the log, and
 the next scheduled run covers the database as usual.
+
+_(Since v27.1.1, issue #14074)_ a `trigger backup` of a database the server does not have answers `404` with
+`Database not found`, as `open database` and `close database` do, and one of a database that cannot be served now, such as
+one being dropped or recovered on a replicated cluster, answers `503` (see
+<<http-unavailable-database,a database that is not available>>). Before, both answered `500`.
 
 [[auto-backup-lifecycle]]
 ===== Database Lifecycle
