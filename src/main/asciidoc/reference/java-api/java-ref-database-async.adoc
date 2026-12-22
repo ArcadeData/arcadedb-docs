@@ -245,6 +245,55 @@ db.async().command("sql", "insert into V set name = :name, surname = :surname", 
 }, parameters);
 ```
 
+'''
+
+[[async-scan-type]]
+====== scanType( typeName, polymorphic, callback [, errorRecordCallback] )
+
+Scans all the records of a type, with all its buckets, using the async workers. Each bucket is scanned by the worker that owns
+it and the workers run at the same time. The call returns when the scan has finished.
+
+Syntax:
+
+```java
+void scanType( String typeName, boolean polymorphic, DocumentCallback callback )
+void scanType( String typeName, boolean polymorphic, DocumentCallback callback,
+               ErrorRecordCallback errorRecordCallback )
+```
+
+Where:
+
+- `typeName`              is the name of the type to scan
+- `polymorphic`          if `true`, the records of the sub-types are scanned too, otherwise only the records of the type itself
+- `callback`             is called for each record found. Return `true` to continue, `false` to end the scan of the whole type
+- `errorRecordCallback`  optional, is called when a single record cannot be read
+
+Because the buckets are scanned at the same time, the callback can be called from several threads at once and must be thread-safe.
+When it returns `false`, no other bucket delivers records to it any more. A record another worker is delivering at that very
+moment is still delivered, so a few more calls can follow the one that answered `false`. _(Since v27.1.1; before, `false` ended only
+the scan of the bucket the record came from, and every other bucket went on calling the callback.)_
+
+If the scan of a bucket fails as a whole (I/O error, corruption), the other buckets are still scanned and the failure is then
+thrown from the call.
+
+Example:
+
+Finds the first customer named Jay, whichever bucket it is stored in, and stops the scan:
+
+```java
+final AtomicReference<Document> found = new AtomicReference<>();
+
+database.async().scanType("Customer", false, record -> {
+  if ("Jay".equals(record.getString("name"))) {
+    found.compareAndSet(null, record);
+    return false;
+  }
+  return true;
+});
+```
+
+'''
+
 [[async-transaction]]
 ====== transaction()
 
@@ -260,12 +309,19 @@ database.async().transaction( database -> {
 
 The overload `transaction(block, retries, okCallback, errorCallback)` reports the outcome: `okCallback` once the transaction committed, `errorCallback` with what made it fail after the transaction was rolled back. That includes an `Error` thrown inside the block, such as an `OutOfMemoryError` or an `AssertionError` _(since v26.11.1; before, an `Error` was rolled back without calling `errorCallback`, so the submitter could not tell the transaction had failed)_.
 
-A failed attempt is retried up to `retries` times on the same rules as <<transaction-retries,`db.transaction()`>>: the whole
+A failed attempt is retried up to `retries` times, counted after the first run: with `retries` set to 3 the block runs at most four times, one run more than the same number gives `db.transaction()`, where it counts every run. The rules are those of <<transaction-retries,`db.transaction()`>>: the whole
 `NeedRetryException` family (a `ConcurrentModificationException`, a `LockTimeoutException` from the commit's file locks, and
 so on), plus a `DuplicatedKeyException` once per duplicated key (since v27.1.1). A refusal bound to this node, such as an HA follower naming the leader, is not
 retried locally. Between two attempts the worker waits the same jittered exponential backoff as `db.transaction()`
 (`arcadedb.txRetryDelay` / `arcadedb.txRetryDelayBase`). _(Since v26.11.1; before, only a `ConcurrentModificationException`
 was retried, with no wait between attempts.)_
+
+A transaction that fails is reported once to its own `errorCallback` and once to the executor-wide `onError()` registered with
+`db.async().onError()`, both with the exception the block threw, whether the block failed on its first attempt or ran out of
+retries. If `errorCallback` itself throws, that exception is logged and does not replace the failure, so `onError()` still
+receives the original cause. _(Since v27.1.1; before, a block that failed with an exception that is not retried, such as a
+`ValidationException` or an `IllegalArgumentException`, called the executor-wide `onError()` twice, and an exception thrown by
+`errorCallback` replaced the failure that `onError()` was told about.)_
 
 When the worker still holds a batch of earlier async writes open, that batch is committed before the transaction runs (see
 <<asyncretry,Batch commit conflicts>>). A failure of that commit belongs to the tasks of the batch, whose error callbacks and the
@@ -294,6 +350,15 @@ When no other thread and no global callback submits work, the executor is idle b
 ```java
 database.async().waitCompletion();
 ```
+
+Both overloads, `waitCompletion()` and `waitCompletion(timeout)`, must be called from outside the executor. Called from one of the
+executor's own worker threads, which is where a task, a record callback, the `onOk()` and `onError()` callbacks and the block of
+an `async().transaction()` run, the call is refused with a `NeedRetryException`. The wait would be for the calling worker's own
+queue, which only that worker drains, so it could never end. _(Since v27.1.1; before, `waitCompletion()` parked the worker for
+good, so every task routed to it stayed queued and `Database.close()` gave up on it after 30 seconds, and
+`waitCompletion(timeout)` always waited the whole timeout and answered `false`.)_ A worker of another database can still wait
+for this one. To run something once the work submitted so far is done, wait from the thread that submitted it, or register
+<<asynconok,`onOk()`>>.
 
 '''
 
@@ -371,7 +436,7 @@ Each async worker thread batches its writes and commits them together every `arc
 whatever its size, so the last operations of a load do not wait for the next one. _(Since v26.12.1; before, they stayed
 uncommitted until the batch filled, `waitCompletion()` was called or the database closed.)_ A worker that keeps receiving work
 never goes idle and keeps batching. If a batch commit conflicts with another worker writing the same data, it
-is now retried automatically (up to `arcadedb.txRetries` attempts) instead of being silently dropped. _Since v26.11.1_
+is now retried automatically (up to `arcadedb.txRetries` times after the first run) instead of being silently dropped. _Since v26.11.1_
 the retry covers the whole `NeedRetryException` family, such as a `LockTimeoutException` from the commit's file locks, and a
 `DuplicatedKeyException` once per duplicated key (since v27.1.1), like `db.transaction()`; before, only a `ConcurrentModificationException` was retried. A
 refusal bound to this node (an HA follower naming the leader) is not retried. If every retry fails, the `onError()` callback of every command in that batch is invoked, so a genuine failure is always reported
@@ -392,6 +457,15 @@ The commit a worker makes before an `async().transaction()` or an index compacti
 rules. If the batch still cannot commit, its commands and the executor-wide `onError()` are told, and the transaction or the
 compaction still runs. _(Since v26.12.1; before, it was dropped, and an index whose compaction was dropped could not be compacted
 again until the database was reopened.)_
+
+'''
+
+[[asyncpendingrecords]]
+====== Using uncommitted records from a callback
+
+A callback runs on a worker, inside that worker's open batch. A record the batch has created is not committed yet, and only that worker can see it. When a callback calls `newEdge()` with such a record as an endpoint, or `updateRecord()` or `deleteRecord()` on it, the operation runs on that same worker, whatever the parallel level or the record's bucket, so it finds the record _(since v27.1.1; before, it could be routed to another worker, then fail with a not-found error or be lost)_. A follow-up that fails rolls back the open batch of that worker, which can still include the new record.
+
+A record that is not committed yet cannot be used from another thread, or from another worker, until its batch commits. For example, when `newEdge()` creates a bidirectional edge between two committed vertices handled by two different workers, the callback can run while the edge is still pending on the other worker: do not update or delete the edge from that callback. Do it after <<asyncwaitcompletion,`waitCompletion()`>> has returned on your own thread.
 
 '''
 
