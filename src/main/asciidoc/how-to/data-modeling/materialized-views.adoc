@@ -172,6 +172,39 @@ SELECT name FROM ActiveUsers WHERE name LIKE 'A%'
 SELECT count(*) FROM RecentOrders
 ----
 
+[[materialized-view-facets]]
+===== Indexing and Faceting a Materialized View
+
+The rows of a view live in an ordinary document type, so you index them like any other type: declare the property, then create the index on the view's name.
+Any index type works, `COLUMNAR` included, so a view can answer <<sql-facets,`FACETS`>> from the projection instead of scanning its rows:
+
+[source,sql]
+----
+CREATE DOCUMENT TYPE Product;
+
+CREATE MATERIALIZED VIEW ProductView
+  AS SELECT id, brand, price FROM Product
+  REFRESH INCREMENTAL;
+
+CREATE PROPERTY ProductView.brand STRING;
+CREATE INDEX ON ProductView (brand) COLUMNAR;
+
+SELECT FROM ProductView WHERE price < 100
+FACETS brand TERMS TOP 10;
+----
+
+The facet reports `"source": "index"`. The projection follows the view through every way its rows change:
+
+* a `REFRESH MATERIALIZED VIEW` (`MANUAL` and `PERIODIC`), which rewrites the rows in place and deletes the surplus,
+* the commits of an `INCREMENTAL` view, whether <<refresh-mode-incremental-per-record,per record>> or <<refresh-mode-incremental-grouped,grouped>>.
+  For a grouped view you can facet the aggregate columns too, for example the `count(*)` of each group.
+
+Things to keep in mind:
+
+* *A `COLUMNAR` index answers facets only.* The query planner never uses it to filter or to look up rows. If the view is also queried by that property (`WHERE brand = 'nike'`), add an `LSM_TREE` index next to it.
+* *The facets can briefly trail a refresh.* As on any type, the projection is filled asynchronously after the commit that changed the rows. The facet answer is still exact: the changes not applied yet are read from the records and reported in `meta.patched` and `meta.lagMs` (see <<raf-answer,The answer>>).
+* *Declare the property first.* `CREATE INDEX` needs a property defined on the backing type, and the refresh does not define one.
+
 ===== Java API
 
 *Creating a view*

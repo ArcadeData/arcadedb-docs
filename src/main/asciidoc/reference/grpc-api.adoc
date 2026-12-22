@@ -58,6 +58,13 @@ The main service for database operations: querying, record CRUD, bulk inserts, t
 | `TimeSeriesLatest` | `TimeSeriesLatestRequest` | `TimeSeriesLatestResponse` | Latest sample of a time-series type, optionally filtered by tags
 |===
 
+`StreamQuery` packs up to `batch_size` rows into one `QueryResult` message, and a message holds at most `arcadedb.grpc.maxMessageSize`
+(default 100 MB). When the next row does not fit the batch in progress, the server sends the batch as it is and starts a new one with that
+row, so a result of large rows arrives in batches smaller than `batch_size` instead of failing. A single row that does not fit a message on its
+own still fails the stream with `RESOURCE_EXHAUSTED`. Every message carries its own row count in `total_records_in_batch`, so do not assume
+a fixed number of rows per message. _(Since v27.1.1.)_ Before, a batch whose rows together passed the message limit failed the whole stream
+with `RESOURCE_EXHAUSTED`, even though every row fitted a message.
+
 The RPCs that accept an optional `transaction` (`ExecuteQuery`, `ExecuteCommand`, `CreateRecord`, `LookupByRid`, `StreamQuery` and the
 others) run inside a transaction only when its `transaction_id` names a live one, begun with `BeginTransaction`. A `transaction` with a
 blank `transaction_id`, for example one that carries only the `database`, names no transaction: the call runs as if it carried no
@@ -70,6 +77,12 @@ statements after it keep running in the client transaction and see what it wrote
 wrote, or nothing, as over HTTP. A `sqlscript` that begins and ends its own block with `COMMIT` works as before. _(Since v26.12.1.)_
 Before, `CommitTransaction` committed only the transaction the `BEGIN` opened and answered `committed = true`, and the writes made before
 the `BEGIN` were lost.
+
+A SQL or openCypher `COMMIT` or `ROLLBACK` sent as a command inside a client transaction stores or discards what the transaction wrote
+so far, and the client transaction goes on in a new transaction at the same isolation level, as an HTTP session does. The writes that
+follow stay in it: other clients do not see them until `CommitTransaction`, and `RollbackTransaction` removes them. _(Since v27.1.1,
+issue #14671.)_ Before, the client transaction went on with no transaction: every later write was stored on its own, and
+`RollbackTransaction` answered `rolled_back = true` and undid none of them.
 
 A `transaction` without a `transaction_id` on `ExecuteCommand` or `StreamQuery` is a transaction for that call alone: `begin`, `commit` or
 `rollback` each open it, and the call ends it with `rollback` if that flag is set, else with `commit`. _(Since v26.12.1.)_ Before, a request
@@ -376,7 +389,7 @@ configuration does not support `FAILED_PRECONDITION`, and a transient failure su
 for a generic argument, authentication or retry failure raised underneath another error: that one keeps its status
 but its text is concealed in production mode, because it may come from a library and carry internal details. A
 statement stopped on request is `CANCELLED`, as on the data-plane RPCs (see <<grpc-cancellation,Cancellation>>).
-Only an unexpected server fault is `INTERNAL`, and in production mode its description is concealed.
+Only an unexpected server fault is `INTERNAL`, and in production mode its description is concealed. The description of a statement that does not compile (a syntax error, an unknown function or procedure, an undefined variable) is also kept in production mode _(since v27.1.1)_.
 
 _(Since v26.12.1)_ A refusal that none of the cases above names is answered by its engine category, as `ExecuteCommand`
 answers it: a duplicated key or a taken name `ALREADY_EXISTS`, a missing schema object or record `NOT_FOUND`, a refused
@@ -528,13 +541,16 @@ The `GrpcValue` message uses a `oneof` to represent any ArcadeDB value:
 | `bytes_value` | Binary / byte array
 | `timestamp_value` | Datetime (google.protobuf.Timestamp)
 | `list_value` | List / array
-| `map_value` | Map / embedded document
+| `map_value` | Map
+| `embedded_value` | Embedded document: `type` names its document type, `fields` holds its properties
 | `link_value` | RID reference (bucket:position)
 | `decimal_value` | Decimal (string-encoded)
 | `null_value` | Null
 |===
 
 _(Since v26.12.1)_ A `bytes_value` sent for a `STRING` property in `CreateRecord` or `UpdateRecord` is refused with `INVALID_ARGUMENT`, as the other write paths already did. Earlier versions stored a meaningless text such as `[B@19355b43`. Send a `string_value` for a `STRING` property.
+
+_(Since v27.1.1)_ The `type` of an `embedded_value` is kept on every write path, as the `@type` an HTTP client sends for the same embedded document: a command or query parameter, a row of `BulkInsert`, `InsertStream`, `InsertBidirectional` or `GraphBatchLoad`, a property of `CreateRecord` or `UpdateRecord` that the type does not declare, and an element of a `list_value` or `map_value`. The value is stored as an embedded document of that type, and a property declared `EMBEDDED OF <type>` refuses a type that is not compatible with `<type>`, a vertex type name and a type name that does not exist, with the same message HTTP answers (`INVALID_ARGUMENT` for a command, a failed row for a bulk load). A property declared `EMBEDDED` without an `OF` type now accepts the value. Before, the type was dropped on all of these paths except a property declared `EMBEDDED` on `CreateRecord` or `UpdateRecord`: an embedded value of the wrong type was stored as the declared type, one for an undeclared property or inside a list was stored as a plain map, and an `EMBEDDED` property without an `OF` type refused it (issues #13189 and #14733).
 
 A `GrpcValue` can also carry a `logical_type` tag that says which ArcadeDB type it stands for. A client that ignores the
 tag still reads the plain string or timestamp.
@@ -577,6 +593,11 @@ _(Since v26.12.1)_ A `decimal_value` is bounded, the same way a number in an HTT
 -2000 and 2000, and its `unscaled_bytes` may not be longer than 512 bytes (about 1,000 digits). A decimal sent as a
 `string_value` into a `DECIMAL` property has the same scale limit, and its text may not be longer than 4,096 characters. A value
 outside these bounds is refused with the status `INVALID_ARGUMENT` (issue #14131). A stored decimal that is wider than this is still returned.
+
+_(Since v27.1.1)_ A `float_value` sent for a `DECIMAL` property in `CreateRecord` or `UpdateRecord` is stored as `BulkInsert`, `InsertStream` and
+command parameters store it: `0.1f` is stored as `0.1`, not as the double it widens to, `0.10000000149011612`. A float with no decimal value
+(NaN or infinity) is refused with `INVALID_ARGUMENT`, as the double of the same value is. Before, the two calls refused every `float_value` for
+a `DECIMAL` property, while a `double_value`, an `int32_value`, an `int64_value` and a `string_value` were accepted (issue #14735).
 
 `GrpcRecord` wraps a record with its RID, type name, and a map of property name to `GrpcValue`.
 A property stored with a `null` value is in the map, with a `GrpcValue` that has no value set, so a client reads it back
@@ -801,7 +822,8 @@ flag, the session commits. Before, the flags were ignored and every `Commit` com
 | `DB_ERROR` | Any other failure of one row or chunk
 | `NOT_LEADER` | _Since 26.10.2._ The node is a follower and refused the write; `leader_address` names the leader. Before, a row refusal was `DB_ERROR` and a commit refusal `COMMIT_FAILED`
 | `COMMIT_FAILED` | A transaction commit failed for a reason other than a duplicated key or a leader refusal
-| `CONTRACT_VIOLATION` | The stream broke the protocol, for example its options changed mid-stream
+| `CONTRACT_VIOLATION` | The stream broke the protocol, for example its options changed mid-stream. _Since 27.1.1:_ also a `validate_only` call inside a client transaction that gives no statement savepoint, with `row_index` `-1` and no row applied
+| `TRANSACTION_ROLLBACK_ONLY` | _Since 27.1.1._ A `validate_only` call inside a client transaction applied more than `arcadedb.txStatementSavepointMaxEntries` entries, so its rows could not be taken back and the client transaction can only be rolled back. `row_index` is `-1`
 | `UNKNOWN_TRANSACTION` | The chunk named a transaction id the server does not know or has expired
 | `INVALID_KEY_COLUMN` | `key_columns` contains an empty name
 | `MISSING_ENDPOINTS` | An edge row has no `out` or no `in`
@@ -812,6 +834,22 @@ flag, the session commits. Before, the flags were ignored and every `Commit` com
 The key columns of `CONFLICT_UPDATE` and `CONFLICT_IGNORE` are compared as the columns store them. A `DATETIME` key keeps
 milliseconds, `DATETIME_SECOND` seconds and `DATETIME_MICROS` microseconds, so a key sent with a finer timestamp (for example
 `Instant.now()`) matches the row stored by an earlier send and is updated or ignored instead of being inserted again _(since v26.12.1)_.
+
+_(Since v27.1.1.)_ A dry run, `InsertOptions.validate_only` on `BulkInsert`, `InsertStream` or `InsertBidirectional`, applies every row as the
+real load would and rolls it back, so it reports the same per-row failures (a duplicated key, a value that does not convert, a missing
+mandatory property) and stores nothing. A key held by a record already committed is refused by the row that writes it. `inserted` and
+`updated` stay 0, as a dry run stores nothing, and the work done is close to that of a real load. Before, a dry run checked the key
+columns only and reported every other row as clean (issue #14734).
+
+* Outside a client transaction, the dry run holds its own transaction and always rolls it back, in every transaction mode. Under
+  `PER_BATCH`, `PER_ROW` and `NONE` it is rolled back every `server_batch_size` rows, so a key repeated further apart than a batch is not
+  reported, where the real load refuses it. `PER_STREAM` and `PER_REQUEST` hold the whole load, as the real load does.
+* Inside a client transaction, the rows of a call run as one statement of that transaction and are taken back afterwards: what the client
+  wrote before stays, and a key repeated in two chunks of a stream is not seen. If the dry run outgrows
+  `arcadedb.txStatementSavepointMaxEntries` the statement cannot be taken back exactly, the client transaction can only be rolled back, and
+  the summary says so with an error of code `TRANSACTION_ROLLBACK_ONLY` and `row_index` -1. When there is no statement savepoint to take
+  the rows back to (the setting is 0, or the transaction is not begun), no row is applied and the summary carries a `CONTRACT_VIOLATION`
+  error with `row_index` -1, and the client transaction goes on.
 
 ===== Command Results & Write Statistics
 

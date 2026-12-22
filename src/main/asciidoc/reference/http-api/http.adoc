@@ -171,6 +171,12 @@ id, or a single <<sql-script,`sqlscript`>> command that holds the whole block. I
 statements run as before. The gRPC API refuses them the same way (`INVALID_ARGUMENT`) outside a client transaction.
 _(Since v26.12.1: before, they were answered OK and did nothing, so a later `ROLLBACK` undid none of the writes in between.)_
 
+A `COMMIT` or `ROLLBACK` statement (SQL or openCypher) sent inside a session stores or discards what the transaction wrote so
+far, and the session goes on in a new transaction at the same isolation level, as after an `UPDATE ... BATCH` boundary. The writes that
+follow stay in that transaction: other clients do not see them until `/commit`, and `/rollback` removes them.
+`SESSION CLOSE` ends the session and begins nothing. _(Since v27.1.1, issue #14671: before, the session went on with no
+transaction, so every later write was stored on its own and `/rollback` undid none of them.)_
+
 If a request names a session id the server can no longer resolve - because it expired, or was already committed or
 rolled back - a *write* is refused with `404`, while a *read* still answers, running outside any transaction. A read
 that degraded this way says so: the response carries an `arcadedb-session-expired` header holding the id that could
@@ -263,6 +269,8 @@ If you want every change on the database (use with caution!):
 ----
 
 _(Since v26.12.1.)_ A `subscribe` message with an empty or blank `database`, or with a `changeTypes` entry that is `null` or is not one of the change types above, is answered with an `error` frame (`"error": "Message error"`) whose `detail` says what is wrong. The connection stays open. Before v26.12.1 these answered `"error": "Internal error"`.
+
+_(Since v27.1.1, issue #14608.)_ A `subscribe` or `unsubscribe` message is checked in full before anything is subscribed: `database` is required and must be a JSON string, `type` must be a string when it is present, and `changeTypes` must be an array of strings, each one of `create`, `update` or `delete` in any case. A message that breaks one of these rules is answered with an `error` frame (`"error": "Message error"`) whose `detail` names the property, for example `Property 'database' must be a string.` or `Property 'database' is required.`. The connection stays open and keeps the subscriptions it had. A `null` `type` or `changeTypes` still means no filter. Before v27.1.1 a `database` or `type` written as a one-element array or a number was accepted (`"database": ["movies"]` subscribed to `movies` and `"type": 5` to a type named `5`), a `changeTypes` entry that was not a valid change type answered `"error": "Internal error"`, and a `subscribe` without a `database` answered `"error": "Unable to parse JSON"`.
 
 Once subscribed, you will get JSON messages for any matching changes with the following properties:
 
@@ -418,11 +426,16 @@ Example, upserting people by `email`:
 {"action": "commit", "sessionId": "..."}
 ----
 
+[[http-responses]]
 ==== Responses
 
 The server answers a HTTP request with a response.
 This response can have a body, which will always be in the JSON format.
 Generally, a successful response (HTTP status codes 2xx) contains a `result` field, while an erroneous request (HTTP status code 4xx) has an `error` field, and a server error (HTTP status code 5xx), in addition to the `error` field, provides a `detail` and an `exception` field.
+
+A command refused because its SQL or openCypher text does not parse also carries a `position` field, in every server mode, `production` included, where `detail` is left out: `"position": {"line": 1, "column": 7, "length": 4}`. It names the failing token in the command text exactly as you sent it: `line` counts from 1, `column` from 0 in characters, and `length` is the number of characters of the token (0 when the text ends too early). Studio uses it to underline the error in the editor. A parse failure that has no place in your text, such as a statement a procedure runs from a string, answers `"position": null`. _(Since v26.12.1: before, only the message of `detail` said where the parser stopped, and not in `production` mode.)_
+
+In `production` mode that command's `detail` stays left out, but the error text is the real one, not the generic message, when the statement does not compile: a syntax error, an unknown function or procedure, an undefined variable _(since v27.1.1)_. The same holds for the `error` line of a streamed response. A failure raised while the statement runs stays concealed.
 
 A request body that is sent but cannot be parsed as JSON (a truncated object, a scalar such as `123`, text that is not JSON) is refused with
 a `400` and `"error": "Invalid JSON payload"`, whichever route it was sent to. The `detail` names where the parser stopped, for example
@@ -694,7 +707,7 @@ Responses:
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/404[`404`] the command names a database this server does not have
 * https://httpstatuses.io/503[`503`] the database is there and cannot serve the command now: closed by `close database`, being restored, being dropped, or being recovered by HA (see <<http-unavailable-database,a database that is not available>>)
-* https://httpstatuses.io/409[`409`] the name is taken: `create database` on an existing database (`"error": "Database already exists"`) or `create user` on an existing user (`"error": "User already exists"`) _(Since v26.10.2)_
+* https://httpstatuses.io/409[`409`] the name is taken: `create database` on an existing database (`"error": "Database already exists"`) or `create user` on an existing user (`"error": "User already exists"`) _(Since v26.10.2)_. A file (not a directory) with the requested name in the database directory also takes the name: `create database` and `import database` answer `409` and leave the file as it is, so remove it or choose another name (the gRPC `CreateDatabase` answers `ALREADY_EXISTS`, also with `if_not_exists`) _(Since v27.1.1, issue #15064. Before, `500` with `Not a directory`)_
 * https://httpstatuses.io/400[`400`] invalid JSON request body
 
 NOTE: A command naming a database that does not exist - `open database nosuchdb`, for example -
@@ -1514,6 +1527,11 @@ URL Syntax: `/api/v1/server/api-tokens`
 Body: `name` (required), `database` (default `*`, every database), `expiresAt` (epoch milliseconds, `0` for no expiry) and
 `permissions` (the same structure as a group).
 
+_(Since v27.1.1, issue #14594.)_ `permissions.database` is an array of `updateSecurity`, `updateSchema` and `updateDatabaseSettings`.
+`permissions.types` is an object of objects, and each type must carry an `access` array of `createRecord`, `readRecord`,
+`updateRecord` and `deleteRecord` (before, a type could leave `access` out). Any other shape or name is refused with `400`
+that names the offending value, and no token is created.
+
 Responses:
 
 * https://httpstatuses.io/201[`201`] created - the token is in `result.token`
@@ -1716,7 +1734,7 @@ embedded or Postgres client would send it, so a `SELECT DISTINCT` keeps its para
 plan over HTTP too. The engine still stops early where the cap allows it, for example by keeping only the first rows of
 an `ORDER BY` sort. A `LIMIT` written in the statement decides the rows returned, as before.
 - `params` (optional), is the map of parameters to pass to the query engine, where parameters are prefixed with a colon `:`, or a JSON array of <<http-positional-params,positional parameters>>. Parameter values may include the typed-marker objects described in <<vector-http-typed-markers,Typed parameter markers>> to send `byte[]` -- e.g. INT8-encoded vectors -- without a float32 round trip.
-- `retries` (optional), is the number of times the command (transaction) is retried. When omitted it follows the
+- `retries` (optional), is the number of attempts the command (transaction) gets, the first run included: 3 means the first run and at most two retries, and 1 runs it once. When omitted it follows the
 `arcadedb.txRetries` <<setting-database,database setting>> (3 by default), the same attempt count the embedded and
 the remote Java APIs take it from.
 Only a concurrent-modification conflict is retried (`NeedRetryException` and `DuplicatedKeyException`, the latter
@@ -1739,6 +1757,13 @@ the previous single-attempt behavior for such a command.
 ** `record`: returns everything as records
 ** `studio`: by default it's like record but with additional metadata for vertex records, such as the number of outgoing edges in `@out` property and total incoming edges in `@in` property.
 This serializer is used by <<studio,Studio>>.
+
+With the `graph` and `studio` serializers, `limit` also caps the graph elements (vertices and edges together) of the answer, and `truncated` is `true`
+only when an element that did not fit was left out or more rows remain. An element that is already in the answer, such as the end vertex of an edge
+that the same row returns, is not counted again, so an answer that holds exactly `limit` elements is complete and ends with `"truncated": false`.
+_(Since v27.1.1, issue https://github.com/ArcadeData/arcadedb/issues/14682[#14682]; before, such an answer was reported as `"truncated": true`.)_
+A further row that holds only elements already in the answer can still set `truncated`, and the step of the `studio` serializer that adds the edges
+between result vertices stops at the cap without setting it.
 
 A read-only command can stream its rows as newline-delimited JSON with `Accept: application/x-ndjson`, exactly like a
 query. See <<http-streaming-results,Stream query results (NDJSON)>>.
@@ -2105,7 +2130,7 @@ URL Syntax: `/api/v1/vector/{database}/search`
 The JSON body accepts:
 
 - `indexName` (required) name of the vector index, for example `Doc[embedding]`
-- `queryVector` (required) array of numbers, not empty, finite values only. On a dense index its length must match the index dimensions. An all-zero vector is refused on a `COSINE` index, because it has no direction. _(Since v27.1.1)_ `EUCLIDEAN` and `DOT_PRODUCT` indexes accept it: under `EUCLIDEAN` it returns the records nearest to the origin, under `DOT_PRODUCT` every record scores the same. The same rule applies to the vector leg of hybrid search, over HTTP, gRPC and MCP. With `sparse: true` it holds the weights matching `queryIndices`, or the full vector when `queryIndices` is omitted (zero entries are dropped)
+- `queryVector` (required) array of numbers, not empty, finite values only. On a dense index its length must match the index dimensions. An all-zero vector is refused on a `COSINE` index, because it has no direction. _(Since v27.1.1)_ `EUCLIDEAN` and `DOT_PRODUCT` indexes accept it: under `EUCLIDEAN` it returns the records nearest to the origin, under `DOT_PRODUCT` every record scores the same. _(Since v27.1.1)_ A `DOT_PRODUCT` index refuses a query vector whose squared norm is larger than the largest float (about 3.4e38). The same rule applies to the vector leg of hybrid search, over HTTP, gRPC and MCP. With `sparse: true` it holds the weights matching `queryIndices`, or the full vector when `queryIndices` is omitted (zero entries are dropped)
 - `k` (optional, default `10`) maximum number of results, between `1` and `1000`
 - `sparse` (optional, default `false`) search an `LSM_SPARSE_VECTOR` index instead of a dense one. The index type must match the flag
 - `queryIndices` (optional, sparse only) dimension ids matching the `queryVector` weights: non-negative integers, no duplicates, same length as `queryVector`. Refused without `sparse: true`

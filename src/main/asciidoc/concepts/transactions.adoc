@@ -264,6 +264,12 @@ retryable `ConcurrentModificationException`, so `database.transaction(...)` and 
 its RID, one deleted by the transaction itself, or an edge entry that was already dangling before the traversal started still
 answers `RecordNotFoundException` _(since v26.12.1; before, every such read failed with `RecordNotFoundException`)_.
 
+The same applies in SQL when a statement reads an edge's endpoint through `@out`, `@in`, `out` or `in`, as in `@in.name`,
+`WHERE out.id = 1`, `outE().in.name`, `ORDER BY in.name` or `@in:{name}` _(since v27.1.1, issue #15036; before, such a read
+failed with `RecordNotFoundException`, HTTP `404`)_. A bare `@in` or `@in.@rid` returns the RID without reading the vertex.
+When the endpoint goes through a method or function before it is read, as in `@in.field('name')`, `@in.include('name')` or
+`coalesce(@in).name`, the read can still fail with `RecordNotFoundException`: use `inV()` or `outV()` there.
+
 *Index reads during concurrent deletes.* An openCypher read answered by an index (a range, an equality seek, an index join, or an
 `OPTIONAL MATCH` on an indexed property) skips a vertex that another transaction deleted and committed after the index answered,
 as a type scan does, as if the delete had committed before the query started _(since v26.12.1, issue #14058; before, such a read
@@ -559,6 +565,8 @@ A `ConcurrentModificationException` always means another transaction wrote the r
 In particular, updating a record that the same transaction has already deleted is not a conflict, it simply has no effect - the delete wins, since the record will not exist once the transaction commits.
 The order of the two operations does not matter.
 Deleting a record that the same transaction has already deleted raises `RecordNotFoundException`, and changes nothing else. This now holds for an edge as well as for a vertex and a document _(since v26.12.1)_: a second delete of the same edge, or a delete of an edge that already went with its deleted vertex, could be accepted and left the record count of the edge type one lower than the records it holds.
+
+The same applies to an edge object loaded by an earlier transaction, whose edge another transaction has since deleted and committed: deleting it, or moving it to another vertex with `set("@in", ...)` or `set("@out", ...)`, raises `RecordNotFoundException`, as deleting an already deleted vertex or document does _(since v27.1.1, issue #13190)_. Before, the delete succeeded silently and left the record count of the edge type one lower than the records it holds, and the move brought the deleted edge back. `CHECK DATABASE FIX` repairs a count that is already off.
 
 [[statement-fails-halfway]]
 ==== A statement that fails halfway
