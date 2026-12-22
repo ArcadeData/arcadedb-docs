@@ -13,6 +13,11 @@ There are two ways to perform backups:
 For manual backups, you can execute the backup of a database from SQL.
 Look at <<sql-backup-database,Backup Database SQL command>> for more information.
 
+IMPORTANT: A backup holds one database only. Users, groups and API tokens belong to the server, so no backup contains
+them, and a database restored on a new server does not bring its users with it. Keep a separate, protected copy of
+`server-users.jsonl`, `server-groups.json` and `server-api-tokens.json` from the server's `config` directory, or create
+the users, groups and tokens again after the restore.
+
 ===== Consistency of TimeSeries data
 
 A backup captures the database schema at a single point in time. <<timeseries,TimeSeries>> types keep their
@@ -52,6 +57,36 @@ archive under the final name. `list backups`, `restore backup`, `delete backup` 
 for `*.zip` archives, so they ignore it; the retention policy also deletes a database's `.partial` files once they
 have not been written for an hour (see <<auto-backup,Automatic Backup Scheduler>>). Before, such a backup left a
 truncated `.zip` that was listed, refused by restore and could be kept by tiered retention as an hour's restore point.
+
+[[backup-download]]
+===== Downloading and verifying an archive over HTTP
+
+_(Since v27.1.1)_ a client logged in as `root` can download, verify and delete a backup archive over HTTP, from the
+server that holds it:
+
+[source,shell]
+----
+curl -u root:<password> -o mydb.zip http://localhost:2480/api/v1/server/backups/mydb/mydb-backup-20261219-101500.zip
+curl -u root:<password> -X DELETE http://localhost:2480/api/v1/server/backups/mydb/mydb-backup-20261219-101500.zip
+----
+
+- `GET /api/v1/server/backups/{database}/{archive}` streams the archive. It accepts a `Range` header (one range) to
+  resume an interrupted download, with `If-Range` naming the `ETag` of the first attempt. When the archive has a
+  digest, the `ETag` is its SHA-256.
+- `DELETE /api/v1/server/backups/{database}/{archive}` removes the archive.
+- Both are available to `root` only, and the server that receives the request serves its own backup directory: in a
+  cluster the request is not forwarded to the leader, so ask the server that wrote the archive. The `trigger backup`
+  answer names it in `server`.
+
+Every backup also writes `<archive>.sha256` next to the archive, in the format of `sha256sum`, so
+`sha256sum -c mydb-backup-20261219-101500.zip.sha256` verifies a downloaded copy. If the digest file cannot be written,
+the backup still succeeds, with a warning. `trigger backup` answers the additional fields `server`, `fileName`, `size`
+and `sha256`, and `list backups` adds `sha256`. Archives taken by earlier versions have no digest: they download without
+an `ETag`.
+
+NOTE: A backup name that ends in `.sha256` is refused, like one that ends in `.partial`. Archives that are symbolic links
+are not served by this endpoint (404). Each download holds one server worker thread for its duration, and a client that
+stops reading is cut after the limit of `arcadedb.server.httpStreamingWriteTimeout` (also on HTTP/2).
 
 [[backup-vector-indexes]]
 ===== Vector indexes
