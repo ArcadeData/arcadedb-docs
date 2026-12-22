@@ -356,8 +356,8 @@ transfer), the database is <<ha-quarantine,quarantined>> on the leader and the r
 and answer success, and the resync then removed what the client had been told exists. Now:
 
 * while the leader holds an unpublished schema change, client DDL (a SQL script that contains DDL included) is refused with a
-retryable error, and the retry goes to the leader that follows. Reads, record writes and the server's own internal calls are not
-affected, and neither is a follower, which forwards DDL to the leader;
+retryable error, and the retry goes to the leader that follows. Reads and the server's own internal calls are not refused by
+this check, and neither is a follower, which forwards DDL to the leader (for record writes and the Java schema API, see below);
 * a DDL statement that returns while a schema change of the same database is still being published waits for it, up to
 `arcadedb.ha.quorumTimeout`, and is refused with a retryable error if that change was not published or the wait gave up. A DDL
 that opens a session of its own already waits on the same bound. A SQL script containing DDL waits before it runs. When the
@@ -368,8 +368,22 @@ level with its duration, and at `BASIC` when it gives up.
 
 A statement that did publish its change can still be refused when an unrelated schema change of the same database failed to
 publish while it ran. The client then retries, and a retry without `IF NOT EXISTS` fails with "already exists" although the
-change is there. Known limits, tracked upstream: the Java schema API on the leader and the implicit label types of openCypher
-still act on the unpublished schema (#15256), and a statement that starts after a schema entry timed out once dispatched, whose
+change is there.
+
+_(Since v27.1.1.)_ While a server holds an unpublished schema change, it also refuses writes to that database until the resync has
+replaced its copy (issue #15256). This covers the routes that are not DDL statements, such as the Java schema API and an
+openCypher `CREATE` or `MERGE` of a label whose type exists only in the unpublished change. Before, such a write could be reported
+as successful and then be lost by the resync.
+
+* a transaction that writes something fails at commit with a retryable `NeedRetryException` and is rolled back. Transactions that
+only read are still served;
+* a schema change through any route, the Java schema API included, is refused with the same retryable error before it changes
+anything;
+* both refusals apply to every caller, server plugins and scheduled jobs included, and also to a follower that holds the
+quarantine, for example after it was restarted during a schema change.
+
+Reads of the schema still answer from the server's own copy until the resync, so `existsType()` or `getType()` can still report the
+unpublished type. Known limit, tracked upstream: a statement that starts after a schema entry timed out once dispatched, whose
 commit is not known, is not refused (#15257).
 
 On the follower, a DDL entry is applied incrementally: only the components for the files the entry created
@@ -959,7 +973,9 @@ stands the node:
 log;
 * keeps the quarantine across restarts: it is recorded in `.raft/applied-index`. _(Since v26.12.1)_ The writes of that file that a restart depends on (while a quarantine or a read floor stands, the write that lifts it, a snapshot install, a resync) are flushed to disk with their directory, so a power loss cannot leave the file empty and lose the quarantine;
 * _(Since v26.12.1.)_ when it is the leader and the cause is a schema change that was never published, refuses client DDL with a
-retryable error, so that no DDL is answered from a schema the cluster does not hold (see <<ha-schema-replication>>).
+retryable error, so that no DDL is answered from a schema the cluster does not hold (see <<ha-schema-replication>>);
+* _(Since v27.1.1.)_ when the cause is a schema change that was never published, refuses writes and schema changes on that
+database with a retryable error, whatever its role, while reads are still served (see <<ha-schema-replication>>).
 
 Since v26.11.1 an index compaction on the leader is quarantined too when the cluster cannot say whether it accepted the
 compaction: the publication timed out and, after waiting up to the quorum timeout, the outcome is still unknown, or the entry
