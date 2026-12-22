@@ -35,7 +35,7 @@ To import one specific entry out of a ZIP archive that contains several, append 
 IMPORT DATABASE file://data.zip:::nodes.csv
 ----
 
-Without `:::`, the first entry in the archive is imported.
+Without `:::`, the first file in the archive is imported. Directory entries are skipped, so an archive made from a folder (for example with `zip -r data.zip data`) can be imported as it is. _(Since v27.1.1, issue #15119: before, an archive that started with a directory entry was refused as empty, or imported nothing.)_
 
 The easiest way is to use the console and the SQL `IMPORT DATABASE` command. You can also use directly the Java API located in `com.arcadedb.integration.importer.Importer`.
 
@@ -183,6 +183,11 @@ An import that fails with the default `onRowError = abort` keeps the batches it 
 _(Since v26.12.1, issue #12739: a JSON array import committed every record in its own transaction, in both modes, and ignored `commitEvery`, which made a large one several times slower than the same rows as CSV. An aborted one kept every record before the failing one.)_
 _(Since v26.12.1, issue #12637: a CSV import of documents ignored `commitEvery` and saved the whole file in one transaction, so a large file ran out of heap. It now commits every `commitEvery` rows, and an aborted one keeps the batches already committed instead of rolling back the whole file; a file with fewer rows than `commitEvery` behaves as before.)_
 
+[[importer-jsonl-schema-refusal]]
+A JSONL export carries the schema of the source database, and a schema change is not part of a transaction, so a rollback cannot undo it. The import therefore checks the schema line of the file before it changes anything: a type of the file that the database already has is refused with `Cannot create type '<name>' because already exists`, and so are a type of a kind the importer does not know and a time zone that does not parse. A refused import leaves the types, the date and datetime formats and the time zone of the database as they were, so you can drop or rename the type and run the same import again.
+With `onRowError = skip` the schema line is skipped as a whole in that case: none of its types is created and the database keeps its settings, and the records of the types that do not exist then fail as row errors and are skipped.
+_(Since v27.1.1, issue #14644: the types listed before the existing one were created, and the date formats and time zone of the file applied, before the refusal, and stayed. A refusal raised later, while a type is being created, still leaves the types created before it, and a refusal in the middle of the records still keeps the batches already committed.)_
+
 If a transaction is already open when the import starts - because you are using the Java API against your own `Database`, or you ran `IMPORT DATABASE` inside an explicit transaction - the import does *not* take it over.
 It adds the imported records to your transaction and leaves it as it found it: still open, still yours to commit or roll back.
 Nothing is made durable until you commit, and rolling back discards the imported records along with your own pending changes.
@@ -321,6 +326,14 @@ created and is counted in `skippedEdges`. _(Since v26.12.1: the Neo4j import cou
 `skippedEdges` and the dropped ones under `warnings`, and the GraphSON and OrientDB imports counted them nowhere in the
 report.)_
 
+A numeric setting takes a whole number, and `analysisLimitBytes` and `parsingLimitBytes` also take a size such as `64KB` or `2MB`.
+A value that is not a number, or that is out of range, is refused with an error naming the setting and the value, for example
+`Invalid value 'abc' for -commitEvery: it must be a whole number`. Skip counts, limits, expected counts, `maxRAMIncomingEdges`,
+`maxProperties`, `beamWidth` and `m` cannot be negative, and `parallel` must be at least 1. `commitEvery` accepts zero and negative
+values, and `maxPropertySize = -1` removes the limit on the size of a value.
+_(Since v27.1.1, issue #15123: such a value failed without naming the setting, or was accepted: `documentsSkipEntries = -1`, for
+example, imported the header row as data.)_
+
 Below you can find all the supported settings for the Importer.
 
 [%header,cols="20,20,~"]
@@ -368,7 +381,7 @@ Below you can find all the supported settings for the Importer.
 | edgesHeader| |Header containing the properties in the CSV edges. One property per column. If not defined it is parsed from the first line. When you do define it, the file is assumed to contain no header row, so its first line is imported as data. The names are separated by the delimiter in force, not by a comma
 | edgesSkipEntries| |Number of rows to skip from the edges file. When not set, the first line is skipped as the header for delimited text - unless you supplied `edgesHeader`, in which case nothing is skipped - and nothing is skipped for RDF sources, which have no header row. Setting it explicitly always wins
 | expectedEdges| 0 | Number of edges expected. This is useful to determine the ETA of the importing process of edges. 0 means unknown
-| maxRAMIncomingEdges| 256MB | Maximum RAM used to create edges. The more RAM, the faster.
+| maxRAMIncomingEdges| 268435456 (256MB) | Maximum RAM used to create edges, as a number of bytes without a unit. The more RAM, the faster.
 | edgeType| Edge| Name of the type defined in the schema when importing edges
 | edgePropertiesInclude| `*` | List of property to import from edges. `*` means all
 | edgeFromField| | Name of the property containing the starting vertex. Its values are looked up in the vertices' `typeIdProperty`, which a CSV edges import therefore requires

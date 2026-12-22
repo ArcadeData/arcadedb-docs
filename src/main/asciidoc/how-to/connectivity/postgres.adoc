@@ -196,6 +196,16 @@ do) and the server answers that it returns no rows, running it keeps that promis
 query) and that then returns rows is refused with SQLSTATE `0A000`: describe the portal instead (what the PostgreSQL
 JDBC driver, libpq and psycopg do), which runs the statement first and reports its real columns.
 
+[[postgres-statement-text-length]]
+_Since v27.1.1_, the text of a statement (a `Parse` message, or a simple `Query` message) may be as long as
+`arcadedb.postgres.maxParamSize`, 16 MB by default, the same setting that bounds a bind parameter. A generated multi-row
+`INSERT`, a long `IN [...]` list or a long literal of 32 KB or more therefore runs on both protocols. Before, a statement
+of 32,768 bytes or more was refused: a `Parse` with `FATAL 08P01` and a closed connection, a simple `Query` with `XX000`.
+A statement text past the limit is refused with SQLSTATE `54000` (`program_limit_exceeded`), naming the setting. On the
+simple protocol the connection stays usable; on the extended protocol it is closed, as for any other message whose sizes do
+not fit. A statement text that is not terminated within its message still gets `08P01`. A statement of up to 32767 bytes
+is accepted whatever the value of the setting, and the names of prepared statements and portals keep their limit of 32 KiB.
+
 ===== System catalog and schema introspection
 
 Queries against `pg_catalog` and `information_schema` - the ones a client's driver sends to
@@ -535,6 +545,11 @@ calendar date, as a Bolt `Date` is, so `{cypher}MATCH (n) WHERE n.da = $1` match
 does not declare is stored as a `DATE`. A `timestamp` parameter is unchanged. Before, a `date` was read as a datetime at UTC
 midnight: the openCypher equality matched no row and the property was stored as a `DATETIME`. SQL comparisons were not
 affected (issue #11956).
+
+_Since v27.1.1_, a parameter that is the operand of `LIMIT`, `SKIP`, `OFFSET` or `FETCH FIRST | NEXT` and was sent without a type is a
+`bigint` (`int8`), as in PostgreSQL, and `ParameterDescription` announces it as such. So `SELECT ... LIMIT $1 OFFSET $2` works with a count
+sent as text (node-postgres, libpq, pgjdbc with `stringtype=unspecified`), which was refused with `LIMIT takes a number`. A type the
+client declared is kept (issue #14307).
 
 _Since v26.11.1_, every type of the database (a table or a materialized view in the catalog) also has its row type in
 `pg_type`, as every PostgreSQL table has: a composite type (`typtype = 'c'`, `typcategory = 'C'`) named after the type, in
