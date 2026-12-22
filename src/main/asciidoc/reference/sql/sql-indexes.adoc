@@ -607,16 +607,19 @@ NOTE: During the rebuild, any idempotent queries made against the index, skip th
 that queries run slower during this operation. Non-idempotent commands, such as <<sql-insert-command,`INSERT`>>, <<sql-update,`UPDATE`>>,
 and <<sql-delete,`DELETE`>> are blocked waiting until the indexes are rebuilt.
 
-NOTE: Since 26.11.1 `LSM_TREE`, `FULL_TEXT`, `GEOSPATIAL` and `HASH` indexes are rebuilt in place, one bucket at a time, without
-blocking the database: queries on every type keep running (they still use the old index until each bucket is replaced) and writes
-wait only while their own bucket is rebuilt. The index keeps its name. If the server stops mid-rebuild, every bucket reopens with
-its old or its new index, never a partial one. `CHECK DATABASE ... FIX` repairs these index kinds the same way. Vector and
-sparse-vector indexes, HA databases, and a rebuild that changes what a full-text index stores (its similarity was altered) still
-use the blocking rebuild described above.
+NOTE: Since 26.11.1 `LSM_TREE`, `FULL_TEXT`, `GEOSPATIAL`, `HASH` and `LSM_VECTOR` indexes, and since 27.1.1 `LSM_SPARSE_VECTOR`
+indexes, are rebuilt in place, one bucket at a time, without blocking the database: queries on every type keep running (they still
+use the old index until each bucket is replaced) and writes wait only while their own bucket is rebuilt. The index keeps its name.
+If the server stops mid-rebuild, every bucket reopens with its old or its new index, never a partial one. A sparse-vector index
+does the same: it keeps answering from its previous content until the new one replaces it, and a process killed in between reopens
+with the index still in the schema _(before 27.1.1 it reopened with no sparse-vector index at all, and `vector.sparseNeighbors`
+failed with `No sparse vector index found` until the index was created again, issue #15071)_. `CHECK DATABASE ... FIX` repairs
+these index kinds the same way. HA databases, a vector index that was not built to the end or whose vector ids cannot be trusted,
+and a rebuild that changes what a full-text index stores (its similarity was altered) still use the blocking rebuild described above.
 
 NOTE: Since 26.11.1 an index missing the part of one of its type's buckets (for example after a rebuild interrupted by an older
 version) is reported with `valid = false`, queries do not use it and `COMPACT INDEX` refuses it. The server logs which buckets are
-missing at startup; `REBUILD INDEX <index-name>` fills them without blocking the database. A vector index cannot be given a
+missing at startup; `REBUILD INDEX <index-name>` fills them without blocking the database. A vector or sparse-vector index cannot be given a
 missing bucket index in place: for it `REBUILD INDEX` drops the index and creates it again, with the blocking rebuild described
 above _(since 26.12.1, issue #13350; before, it failed with `cannot await a fill`)_. Index files left behind by an
 interrupted rebuild are deleted at the next startup, with one warning each. Since 26.12.1 no query planner uses such an index
