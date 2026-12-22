@@ -284,6 +284,8 @@ try( Database db = new DatabaseFactory("/temp/mydb").open(); ) {
 }
 ----
 
+After `close()` the calls on the database throw a `DatabaseIsClosedException`, including the ones that look up a type, a bucket or an index by name (`newDocument()`, `newVertex()`, `countType()`, `countBucket()`) and the `Schema` or `DocumentType` objects you kept from before the close (`getType()`, `getBucketByName()`, `createProperty()`). A thread that races the close gets the same exception. When the database is closed to be reopened, the exception is the retryable `DatabaseIsReopeningException`, a subclass of `DatabaseIsClosedException`. A misspelled type, bucket or index on an open database still throws a `SchemaException`, so code that caught `SchemaException` to notice a closed database must catch `DatabaseIsClosedException` instead. _Since v27.1.1, before the schema calls above threw a `SchemaException` ("was not found") or a `NullPointerException`_
+
 '''
 
 [[drop]]
@@ -764,6 +766,11 @@ The properties must be covered by a key index (`LSM_TREE` or `HASH`). A full-tex
 values, so it cannot answer an exact lookup: `lookupByKey()` and `newEdgeByKeys()` throw an `IllegalArgumentException`
 when the only index on the properties is `FULL_TEXT`, as they do when there is no index at all.
 
+A key that no value of the property equals finds nothing: on an `INTEGER`, `LONG`, `SHORT` or `BYTE` property, a number with a fraction
+(`5.9`, `new BigDecimal("5.5")`), `NaN`, an infinity or a number past the range of the type, as the SQL predicate does. A whole number
+given as a `Double`, `Float` or `BigDecimal` (`5.0`) is still the key 5. _(Since v27.1.1, issue #14393; before, `5.9` was truncated to 5
+and the records of 5 were answered. See <<index-lookup-foreign-values,Looking up a value the property cannot hold>>.)_
+
 Examples:
 
 Look up for an author with name "Jay" and surname "Miner".
@@ -1167,19 +1174,27 @@ See the <<java-select-api,Native Select API>> documentation for the full referen
 [[transaction-txblock]]
 ====== transaction( txBlock )
 
-This methods wraps a call to the method <<transaction-retries,transaction with retries>> by using the default retries specified in the database setting `arcadedb.mvccRetries`.
+This methods wraps a call to the method <<transaction-retries,transaction with retries>> by using the default number of attempts specified in the database setting `arcadedb.txRetries` (3 by default, see <<transaction-retries,transaction with retries>> for how it is counted).
 
 '''
 
 [[transaction-retries]]
-====== transaction( txBlock, retries )
+====== transaction( txBlock, attempts )
 
 Executes a transaction block as a callback or a clojure.
 Before calling the callback in `TransactionScope`, the transaction is begun and after the end of the callback, the transaction is committed.
 In case of any exceptions, the transaction is rolled back.
 In case a `NeedRetryException` exceptions is thrown (a `ConcurrentModificationException`, a `LockTimeoutException` from
-the commit's file locks, and the rest of that family), the transaction is repeated up to `retries` times. A
-`DuplicatedKeyException` is retried once per duplicated key (index and value): a genuine duplicate fails the same way on every attempt, and only a concurrent
+the commit's file locks, and the rest of that family), the transaction is repeated, up to `attempts` executions of the
+block in total.
+
+NOTE: `attempts` counts every execution, the first one included: 3 means the first run and at most two retries, and a value below 1 runs
+the block once. The setting `arcadedb.txRetries` is counted the same way, and so is the remote client, so the default of 3 means
+three runs of a block that keeps conflicting. The asynchronous API counts differently: its `retries` are the retries after
+the first run, so the same number gives one run more there. _(Documented since v27.1.1, issue #14937; the behavior is
+unchanged.)_
+
+A `DuplicatedKeyException` is retried once per duplicated key (index and value): a genuine duplicate fails the same way on every attempt, and only a concurrent
 insert that committed between two attempts, as in an upsert that lost the race, can turn it into a success. The same
 rules apply to <<async-transaction,`async().transaction()`>> and to SQL <<sql-script-commit,`COMMIT RETRY`>> _(since v26.11.1)_.
 

@@ -10,6 +10,15 @@ The migration is transparent and happens lazily on first open, so the only opera
 This section lists behavior changes that may require action when upgrading.
 
 [discrete]
+====== 27.1.1 - The line protocol write refuses a `Content-Encoding` other than gzip with `415`
+
+`POST /api/v1/ts/{database}/write` decoded a body only when the first `Content-Encoding` header line was `gzip`, and read any other body as text (issue #11509). A compressed body under another coding answered `400` with a message about invalid text or lines that could not be parsed, and a plain text body sent with such a header was stored.
+
+*Impact:* a request that declares a coding other than `gzip` or `x-gzip`, or gzip more than once, is answered `415` and nothing in it is stored. `x-gzip`, which was not decoded before, now is. `identity` still means no compression.
+
+*Action:* compress with gzip once and declare `Content-Encoding: gzip`, or send plain text without the header. See <<timeseries-line-protocol-content-encoding,Content encoding>>.
+
+[discrete]
 ====== 27.1.1 - openCypher label writes count against the query heap budget, and a read `CALL` runs as its rows are read
 
 A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement ends, and that memory was counted by no limit, so a statement changing labels many times could end the server with an `OutOfMemoryError`. It now counts against `arcadedb.queryMaxHeapRAM`. A procedure that only reads, called once for each incoming row, also ran for every row before the first result was handed on. It now runs as the rows are read, except where a later write needs every call to be made first (issue #15421; see <<cypher-set,`SET`>>).
@@ -17,6 +26,32 @@ A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement en
 *Impact:* a statement doing a very large number of label changes can now be refused by the budget. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
 
 *Action:* none for most installations. If a label change is refused, split the statement into smaller ones, or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
+[[upgrade-index-key-too-big]]
+[discrete]
+====== 27.1.1 - A value too big for an LSM-Tree index page is a validation error
+
+A value whose index key does not fit in one page of an `LSM_TREE` or `FULL_TEXT` index was refused with `IndexException`, which HTTP answered with `500` and gRPC with `INTERNAL` (issue #14927). It is now refused with `ValidationException`, with the same message: `400` over HTTP and `INVALID_ARGUMENT` over gRPC, both when the value is written and when `CREATE INDEX` runs over a value already stored.
+
+*Impact:* a client that retried or alerted on `500` or `INTERNAL` for this error stops doing so. Java code that caught `IndexException` for it must catch `ValidationException` (or `ArcadeDBException`).
+
+*Action:* none for most installations.
+
+[discrete]
+====== 27.1.1 - an indexed number compared with a datetime matches as the scan does
+
+A `BYTE`, `SHORT`, `INTEGER`, `FLOAT`, `DOUBLE` or `DECIMAL` property compared with a datetime matched the datetime's epoch milliseconds without an index, and nothing once the property was indexed (issue #14658). The index lookup now reads the datetime as those milliseconds too, so `WHERE n = <datetime>` and its ranges return the same rows with or without the index, as a `LONG` property already did. A `FLOAT` or `DOUBLE` is compared by the decimal it is written as, so `100.0005` equals the datetime at 100.0005 ms.
+
+*Impact:* a query on an indexed numeric property that found nothing against a datetime can now return rows.
+
+*Action:* none, unless a query relied on the indexed lookup finding nothing.
+
+[discrete]
+====== 27.1.1 - `BACKUP DATABASE` refuses a name ending in `.partial`
+
+The archive `BACKUP DATABASE 'weekly.partial'` wrote was later deleted as the leftover of an interrupted backup (issue #15387). Such a name is now refused, and an existing complete archive with that suffix is kept, with a warning in the log.
+
+*Action:* rename existing archives that end in `.partial` and pick another name in scripts. See <<auto-backup,Automatic Backup Scheduler>>.
 
 [[upgrade-async-new-edge-by-keys]]
 [discrete]
@@ -27,6 +62,16 @@ With `createVertexIfNotExist` set to `true`, a key named by several calls before
 *Impact:* these calls no longer use the other workers. In a benchmark where all the vertices already existed, throughput was about half of the previous one. A missing permission is now reported to `onError()` and rolls back the worker's batch, instead of being thrown to the caller. The classes `CreateBothVerticesAndEdgeAsyncTask`, `CreateSourceVertexAndEdgeAsyncTask` and `CreateDestinationVertexAndEdgeAsyncTask` are removed.
 
 *Action:* if the vertices are already committed, pass `false`, which behaves as before. Code that used the removed classes must go through `database.async().newEdgeByKeys()`. See <<asyncnewedgebykeys,newEdgeByKeys()>>.
+
+[[upgrade-async-wait-completion-from-worker]]
+[discrete]
+====== 27.1.1 - `async().waitCompletion()` called from a worker thread is refused
+
+`database.async().waitCompletion()` called from a task, a record callback, the `onOk()` or `onError()` callback or the block of an `async().transaction()` waited for a queue that only the calling worker drains (issue #14458). Without a timeout the worker was parked for good and `Database.close()` gave up on it after 30 seconds; with a timeout the call always waited the whole timeout and answered `false`. Both overloads now throw a `NeedRetryException` at once, as `Database.waitForAsyncCompletion()` already did.
+
+*Impact:* code that called `waitCompletion()` from one of these callbacks gets an exception where it used to hang or to wait out its timeout.
+
+*Action:* call `waitCompletion()` from outside the executor, for example from the thread that submitted the work. See <<asyncwaitcompletion,waitCompletion()>>.
 
 [[upgrade-cypher-vector-distance-dot]]
 [discrete]
@@ -66,6 +111,16 @@ A `HASH` index (`NOTUNIQUE_HASH` or `UNIQUE_HASH`) `BY ITEM` on a `LIST` with no
 *Impact:* an index created before 27.1.1 keeps the old keys, so its answers do not change and an entry an older version wrote is still found by the text it was written with (`CONTAINS 2.0` finds it, `CONTAINS 2` does not). The first time such an index meets a key that would be spelled differently, the server logs one warning per type index that recommends `REBUILD INDEX`. A hash index on a declared numeric or text type, and a hash index that holds only integers or text, are not affected.
 
 *Action:* run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading when such an index holds floating point numbers or lists. It writes every entry under its current key. See <<sql-rebuild-index,`REBUILD INDEX`>> and <<sql-create-index,`CREATE INDEX`>>.
+
+[[upgrade-by-item-record-keys]]
+[discrete]
+====== 27.1.1 - A record is one text in a STRING key, and in a record converted to a STRING
+
+An index `BY ITEM` on a `LIST` of embedded documents or of records is keyed by the text of each item, and that text depended on the Java class holding the item: an insert wrote `@Emb[x=0]`, while an update, a delete, an index build and `CHECK DATABASE` read the item back from the stored record and spelled it `[x=0]`. Entries were left behind by an `UPDATE` or a `DELETE`, a `UNIQUE` index refused to insert an item again after its record was deleted, and `CHECK DATABASE` reported every entry as stale (issue #13414). A saved record is now its identity (`#3:0`) and an embedded document its content (`@Emb[x=0]`, with the properties in stored order), whichever class holds it.
+
+*Impact:* an entry an insert wrote keeps its key. An entry written by an older version through another path (an index build or `REBUILD INDEX`, the keys an `UPDATE` added, or a record linked as a document object) has the other spelling, and `CHECK DATABASE` reports it until it is rewritten. The change is in the general record-to-STRING conversion, so a saved record (a vertex or an edge too) assigned to a `STRING` property, or read as text with `Document.getString()` from a property that holds a record, is now `#3:0` instead of `#3:0@T[name=a]`, and an embedded document read back from storage is `@Emb[x=0]` instead of `[x=0]`. `toString()` of a record is unchanged.
+
+*Action:* run `CHECK DATABASE FIX` or `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading for every `BY ITEM` index on a list of embedded documents or of records. It writes every entry under its current key. An application that parsed the old text of a record held in a `STRING` property must read the identity or the content instead. See <<sql-check-database,`CHECK DATABASE`>> and <<sql-rebuild-index,`REBUILD INDEX`>>.
 
 [discrete]
 ====== 27.1.1 - `convert.toSet()`, `convert.toMap()`, `point.distance()` and `point.withinBBox()` answer a value of the wrong kind as APOC and Neo4j do
@@ -163,6 +218,20 @@ A SQL `MATCH` that the planner cannot run because of what the statement says rai
 *Action:* none, unless Java code or a client depends on the old exception type or status.
 
 [discrete]
+====== 27.1.1 - SQL statements refused for what they say answer `400`, not `500`
+
+Some SQL statements that the engine refuses for a mistake of the statement itself answered `500`, the status for a failure of the server, and `INTERNAL` over gRPC (issues #15032, #15033). They now answer `400` and `INVALID_ARGUMENT`:
+
+* a `CommandSemanticException` for `DELETE VERTEX` on a type that is not a vertex type or on an index; a missing or unsupported condition on an `index:` target of `DELETE`, `TRAVERSE` or `SELECT`; a function call as the `TRAVERSE` target; `expand()` inside another expression; `REMOVE` of an expression; `ALTER GRAPH ANALYTICAL VIEW` with no parameter; `SET` or `REMOVE` through a conditional filter, such as `UPDATE V SET l[@this = 1] = 5`; and the `NEAR` and `WITHIN` operators where they cannot be evaluated.
+* an `InvalidArgumentException` for an unknown `UPDATE MODE` of a graph analytical view, and for an unknown setting or a bad setting value of `BACKUP DATABASE`.
+
+The messages are unchanged, except the two for a conditional filter, which now name the filter instead of saying that it "will be supported soon". A backup that fails while it runs still answers `500`.
+
+*Impact:* a client that retried or alerted on `500` for these statements stops doing so. Embedded Java code that caught `CommandExecutionException` or `UnsupportedOperationException` for the refusals that are now a `CommandSemanticException` no longer catches them and must catch `CommandSemanticException` (or `ArcadeDBException`). `InvalidArgumentException` is a `CommandExecutionException`, so code that catches the latter still catches it.
+
+*Action:* none, unless Java code or a client depends on the old exception type or status.
+
+[discrete]
 ====== 27.1.1 - A SQL script cannot `COMMIT` or `ROLLBACK` the transaction it runs in
 
 A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end is now refused with `Found COMMIT statement without a BEGIN` or `Found ROLLBACK statement without a BEGIN`, a client error (`400` over HTTP), when the script reaches it (issue #14961). Before, one inside an `IF`, `WHILE` or `FOREACH` ended the transaction the script runs in: the HTTP request's, or the one the embedding application opened with `database.begin()` or `database.transaction()`. A later failure of the script then left the statements before it stored. A top-level `ROLLBACK` that found only that transaction rolled it back; it is refused too, before the script runs, as a top-level `COMMIT` is (issue #14548). See <<sql-script-commit,`COMMIT`>>.
@@ -170,6 +239,15 @@ A `COMMIT` or `ROLLBACK` of a `sqlscript` that has no `BEGIN` of its own to end 
 *Impact:* a script, or a `sqlscript` SQL function, that relied on a `COMMIT` or `ROLLBACK` without a `BEGIN` of its own to end the caller's transaction now fails, and the caller's transaction is left open. A script that opens its transaction with its own `BEGIN` and ends it with `COMMIT`, `COMMIT RETRY` or `ROLLBACK`, also inside an `IF`, `WHILE` or `FOREACH`, is not affected. A plain `sql` `COMMIT` or `ROLLBACK`, outside a script, still ends the open transaction.
 
 *Action:* add a `BEGIN` before the `COMMIT` or `ROLLBACK`, or remove the statement and let the caller end its transaction.
+
+[discrete]
+====== 27.1.1 - A session goes on in a new transaction after a `COMMIT` or `ROLLBACK` statement
+
+A SQL or openCypher `COMMIT` or `ROLLBACK` statement sent inside an HTTP session (<<http-begin,`/begin`>>) or a gRPC client transaction (`BeginTransaction`) used to leave the session with no transaction at all: every later write was stored on its own, other clients saw it at once, and `/rollback` or `RollbackTransaction` answered success and undid none of them. The session now goes on in a new transaction at the same isolation level, as it already did after an `UPDATE ... BATCH` boundary (issue #14671).
+
+*Impact:* the writes that follow such a statement are no longer stored one by one. They stay in the new transaction, invisible to other clients, until `/commit` or `CommitTransaction` stores them or `/rollback` or `RollbackTransaction` removes them. A client that ended its session without committing, counting on the writes after a `COMMIT` statement being stored already, now loses them. The statement itself works as before, and `SESSION CLOSE` begins no new transaction.
+
+*Action:* send `/commit` or `CommitTransaction` when the writes after a `COMMIT` or `ROLLBACK` statement are meant to be kept.
 
 [discrete]
 ====== 27.1.1 - `ts.lag()`, `ts.lead()` and `facet.searchValues()` refuse a fractional offset or limit
@@ -205,6 +283,14 @@ A string method (`toUpperCase()`, `toLowerCase()`, `trim()`, `length()`, `charAt
 
 *Action:* recompute a `hash()` that was stored for a `BINARY` or an array value. A query on a `String` value needs no change.
 
+====== 27.1.1 - A MongoDB unique index keys each element of an array
+
+A unique index made with `createIndexes` over the MongoDB protocol took an array as one value, so `{ a: [1, 2] }` and `{ a: 2 }` could both be stored (issue #12073). It now keys each element, as MongoDB does. An index built by 26.12.1 is converted on the collection's first insert or upsert, or when `createIndexes` is sent again for it: a one-time pass over the documents, logged at `INFO`, while other writes to the collection wait. If the stored documents hold duplicates under the new rule, or parallel arrays, the old index is kept, a warning is logged and arrays are still compared as one value. See <<mongodb-protocol-indexes,Index management>>.
+
+*Impact:* a write that repeats an array element of another document is now refused with `E11000`. The first write after the upgrade takes longer on a large collection. Version 26.12.1 does not maintain a converted index.
+
+*Action:* for a collection with a warning, fix the reported documents and send `createIndexes` again. Do not send MongoDB writes for a converted collection to a 26.12.1 server, for example during a rolling upgrade or after going back to that version: they are not checked for uniqueness.
+
 ====== 27.1.1 - A MongoDB update with `multi: true` and a replacement document is refused
 
 Over the MongoDB protocol, an `update` statement with `multi: true` and a replacement document (no `$` operators) replaced every matched document, so the fields the statement did not name were lost (issue #15095). It is now refused with write error `9` (`FailedToParse`, `multi update is not supported for replacement-style update`), as MongoDB does, and no document is changed. See <<mongodb-protocol-update-delete,Updating and deleting documents>>.
@@ -222,6 +308,87 @@ An openCypher `CREATE` or `MERGE` of a single node that a `BEFORE CREATE` trigge
 *Impact:* a script that defines a function with a body that does not parse now fails on that statement, and a client that expected `500` for a JavaScript one gets `400`. A query that relied on the row of a refused node, or on its count in `nodesCreated`, no longer gets it; a `CREATE` or `MERGE` that returns the node of a batch (`UNWIND ... CREATE ... RETURN`) returns only the accepted rows.
 
 *Action:* fix the body of the function, or delete a stored function whose body does not parse with `DELETE FUNCTION` and define it again. A query that reads the result of a `CREATE` or `MERGE` on a type with a refusing trigger must expect no row for a refused node.
+
+[[upgrade-remote-database-name]]
+[discrete]
+====== 27.1.1 - The Java remote client encodes the database name in the request URL
+
+`RemoteDatabase` and `RemoteServer` wrote a database name into the URL path as it was, so a name with a space or a double quote failed with `IllegalArgumentException`, and a name with `+#+`, `;` or `%20` could reach another database. The client now percent-encodes the name (issue #15135).
+
+*Impact:* code that passes an already encoded name, such as `my%20db` for the database `my db`, now asks for a database named `my%20db`.
+
+*Action:* pass the plain name. If a database `a` stands next to `+a#b+` or `a;b`, check `a` for data that was meant for the other one. See <<remote-database-name,Java API (Remote)>>.
+
+[discrete]
+====== 27.1.1 - A JSONL import sets the property defaults after the records
+
+`IMPORT DATABASE` of a `jsonl` export created each property with its `DEFAULT` before it loaded the records, so a record the export held without the property got the default value, and a `sysdate()` default stored the time of the import (issue #14642). The import now sets the defaults after the records, as it does for triggers and views, so each record comes back as it was exported. The defaults still apply to the records written after the import. A `MANDATORY` property keeps its default while the records load. See <<sql-export-jsonl-value-fidelity,the JSONL round trip note>>.
+
+*Impact:* a record that the export holds without a defaulted property no longer has the default after the import. A default that the import cannot set is counted as a warning instead of failing the import.
+
+*Action:* none for most installations. To give the older records a value, run an `UPDATE` after the import.
+
+[discrete]
+====== 27.1.1 - gRPC keeps the type of an embedded value on every write path, and refuses a type the property does not accept
+
+The `type` of a gRPC `embedded_value` was read only by a `CreateRecord` or `UpdateRecord` of a property declared `EMBEDDED`. A command or query parameter, a row of `BulkInsert`, `InsertStream`, `InsertBidirectional` or `GraphBatchLoad`, a property that the type does not declare, and the elements of a list or a map dropped it (issues #14733 and #13189). A value of the wrong type sent for an `EMBEDDED OF Emb` property was stored as `Emb`, where HTTP refuses it. The type now reaches the engine as the `@type` an HTTP client sends, so gRPC and HTTP store and check the same embedded document.
+
+*Impact:* a value whose type is not compatible with the `OF` type of its property, a vertex type name or a type name that does not exist is now refused with `Embedded type 'X' is not compatible with ...` (`INVALID_ARGUMENT` for a command, a failed row for a bulk load), and used to be stored as the declared type. An embedded value for an undeclared property or inside a list is now stored as an embedded document of the type sent, not as a plain map. A property declared `EMBEDDED` without an `OF` type now accepts the value, and used to refuse it.
+
+*Action:* none for a client that sends the right type. A client that relied on the wrong type being stored as the declared one must send the declared type, or leave the `type` empty. See <<grpc-messages,gRPC messages>>.
+
+[discrete]
+====== 27.1.1 - A virtual node or relationship cannot be written to a property
+
+A virtual node or relationship (`create.vNode()`, `create.vRelationship()`, `meta.graph()`) written to a property, alone or inside a list, was accepted and stored as a link to its in-memory id `#-1:-N`, a record that never exists. Every later read through that link failed with a `404` or a `500`. The write is now refused with a validation error (`400`, `Cannot store a link to #-1:-N: it is a virtual element that exists only in a query result and is never stored`) and nothing is stored (issue #15017). A link to a stored record, including one created earlier in the same transaction, is unchanged.
+
+*Impact:* a statement that wrote a virtual element to a property now fails, instead of storing a link that could not be read.
+
+*Action:* store the properties of the virtual element, for example `SET n.name = node.name`, not the element itself. A record that already holds such a link keeps it, and reading it still fails: set the property to `null` or to a valid value. See <<create-v-node,create.vNode()>>, <<create-v-relationship,create.vRelationship()>> and <<meta-graph,meta.graph()>>.
+
+[discrete]
+====== 27.1.1 - SQL `asDate()` answers the day for a `DATETIME` and for a number
+
+`asDate()` dropped the time of day of a string, but returned a `DATETIME` unchanged and read a number as epoch milliseconds, so `GROUP BY at.asDate()` gave one group per record and `WHERE at.asDate() = '2024-01-01'.asDate()` matched nothing (issue #14648). It now answers a `DATE` for every value it can convert, reading a number as `convert('date')` and a `DATE` property do. See <<asdate,`asDate()`>>.
+
+*Impact:* the result of `asDate()` on a `DATETIME` or a number no longer carries the time of day, and for an instant it is the UTC day, so formatting it in a time zone no longer converts the instant. A small number, such as `33`, is now a count of days since 1970-01-01, not a count of milliseconds.
+
+*Action:* where a query needs the time of day, use the `DATETIME` itself, or `asDateTime()` on epoch milliseconds, for example `millis.asDateTime().format('yyyy-MM-dd HH:mm', 'Europe/Rome')`.
+
+[discrete]
+====== 27.1.1 - The Importer command line refuses a setting without a value
+
+A setting written last without a value, such as `-forceDatabaseCreate`, was ignored, and a setting name in the place of a value (`-documents -database mydb`) was taken as that value (issue #15125). Both are now refused with `Missing value for -name`. SQL `IMPORT DATABASE ... WITH` is not affected. See <<importer,Importer>>.
+
+*Impact:* a script that runs the importer with such arguments now fails before anything is imported.
+
+*Action:* give the setting its value. Check what you meant first: `-forceDatabaseCreate true` recreates an existing database.
+
+====== 27.1.1 - The gRPC Java client reads the `DECIMAL` of a nested record exactly
+
+A record that a gRPC query returns inside a map, a list or a path is sent as JSON, and `RemoteGrpcDatabase` read a `DECIMAL` in it as a `Double`, and a whole number beyond the `long` range as a `Double` too, so `12345678901234567890.123456789` came back as `1.2345678901234567E19`. `RemoteDatabase` over HTTP answered the exact `BigDecimal` (issue #15107). The gRPC client now reads the numbers of such a record as the HTTP client does.
+
+*Impact:* a `DECIMAL`, or a whole number beyond the `long` range, inside a nested record is now a `BigDecimal` instead of a `Double`. A whole number that fits a `long` is still a `Long`, and a fraction a `double` holds exactly is still a `Double`.
+
+*Action:* code that cast such a value to `Double` must read it as a `Number`, for example `((Number) value).doubleValue()`.
+
+====== 27.1.1 - Over PostgreSQL, a `Bind` parameter that is not a value of its declared type is refused with `22P02` or `22P03`
+
+A binary `Bind` parameter whose length is not the width of its fixed-width type (`int2`, `int4`, `int8`, `float4`, `float8`, `bool`, `date`, `timestamp`, `time` and the others) was read from its leading bytes when too long, so an `int2` sent as the four bytes of the number 1 was read as `0`, and answered `XX000` (internal error, message `Error on parsing bind message: null`) when too short. A text value that is not a literal of its type (a boolean, uuid, bytea, json or array) answered `XX000` too. They are now refused with SQLSTATE `22P03` (`invalid_binary_representation`) for binary and `22P02` (`invalid_text_representation`) for text, as PostgreSQL does (issue #14424). A binary `bool` is true for any byte but 0, as in PostgreSQL. See <<postgres-malformed-parameter,the PostgreSQL protocol page>>.
+
+*Impact:* a client that declares a type for the bytes it sends and gets the width wrong, which used to be accepted with a silently wrong value, now gets an error. A client or a dashboard that treated `XX000` on a `Bind` as a server fault now reads a client error. A binary `bool` sent as a byte other than 0 or 1 is now true.
+
+*Action:* none for a driver that sends the binary format of the type it declares. Fix a hand-written client that sends a value of another width than its type.
+
+[[upgrade-groups-access-union]]
+[discrete]
+====== 27.1.1 - A user in several groups gets the database-level access of all of them, whatever their order
+
+The database-level access of a user (`updateSecurity`, `updateSchema` and `updateDatabaseSettings`) was the `access` list of the last group of the user that had one, so the same groups gave a different answer depending on the order they were listed in: a user in `["admin", "readonly"]` could not update the schema or the security, while one in `["readonly", "admin"]` could (issue #14437). The `access` lists of all the groups of the user are now added up, as the permissions of each type already were. The default group `*` is still used only when none of the user's groups has an `access` list, and `"access": []` counts as having one.
+
+*Impact:* a user who lost a database-level access only because a group without one was listed after the group that grants it now has it. Nothing is taken away from anyone. If you relied on that order to keep a user from changing the schema, the security or the database settings, the user can now do so.
+
+*Action:* review the users that belong to several groups of a database. If one of them must not have an access that one of its groups grants, take the user out of that group, or move it to a group that does not grant it. See <<groups-several,Groups>>.
 
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
