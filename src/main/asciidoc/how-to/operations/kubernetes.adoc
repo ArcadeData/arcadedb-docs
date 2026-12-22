@@ -186,6 +186,9 @@ See <<kubernetes-ha,High Availability on Kubernetes>> for the implications of ru
 |Key | Default | Description
 
 |`replicaCount` | `1` | Number of ArcadeDB pods. Values greater than 1 enable Raft HA automatically; the minimum recommended HA size is 3.
+|`arcadedb.ha.initialReplicas` | `null` | Number of pods in `arcadedb.ha.serverList`. `null` means `replicaCount`, or `autoscaling.minReplicas` with autoscaling. Never set it above the number of pods a new cluster starts with. _(Chart versions after 26.12.1.)_
+|`arcadedb.ha.leaveOnScaleDown` | `true` | Remove a pod from the Raft group when the `StatefulSet` is scaled below it, through a `preStop` hook. JVM image only. _(Chart versions after 26.12.1.)_
+|`terminationGracePeriodSeconds` | `null` | Time a pod gets to stop before it is killed. `null` means 150 when the `preStop` hook is active, else the Kubernetes default (30). _(Chart versions after 26.12.1.)_
 |===
 
 Example override:
@@ -195,8 +198,9 @@ Example override:
 replicaCount: 3
 ----
 
-Raising `replicaCount` on a running HA cluster is enough: the new pods join the existing cluster on their own,
+When `replicaCount` is raised on a running HA cluster, the new pods join the existing cluster on their own,
 and the pods already running accept them without any change to `ha.serverList`.
+See <<kubernetes-scaling,Scaling>> for how to do it without restarting those pods.
 This relies on the headless service publishing the address of a pod that is not Ready yet
 (`publishNotReadyAddresses: true`, which the chart sets), because a pod becomes Ready only once it has joined.
 
@@ -515,8 +519,8 @@ Falling below the quorum threshold causes writes to stall until enough peers rej
 For example, with `maxReplicas: 5` the minimum safe `minReplicas` is `3`.
 See <<kubernetes-ha,High Availability on Kubernetes>> for further guidance on Raft quorum sizing.
 
-The chart also pre-sizes the internal server list to `maxReplicas` for auto-join purposes; set `maxReplicas` conservatively to avoid advertising pod addresses that may never exist.
-Since v26.11.1 a pod that joins beyond the server list is routed to by Bolt and gRPC clients like the listed ones and reported by `GET /api/v1/cluster` all the same, so the pre-sized list is no longer what makes a scaled-up pod reachable for clients (see <<kubernetes-ha,High Availability on Kubernetes>>).
+The chart lists `minReplicas` pods in `arcadedb.ha.serverList`; the pods the autoscaler adds join on their own.
+Chart versions up to 26.12.1 list `maxReplicas` pods instead. Every listed peer is a voter from the moment the cluster forms, so a cluster that runs 3 pods with 5 listed peers cannot lose a single one. Remove the peers that have no pod as described in <<kubernetes-scaling,Scaling>>; upgrading the chart does not remove them.
 ====
 
 [%header,cols="2,1,4"]
@@ -525,7 +529,7 @@ Since v26.11.1 a pod that joins beyond the server list is routed to by Bolt and 
 
 |`autoscaling.enabled` | `false` | Set to `true` to create an `HorizontalPodAutoscaler` that scales the `StatefulSet` based on CPU utilization.
 |`autoscaling.minReplicas` | `1` | Minimum number of replicas the HPA will scale down to. In an HA cluster this must be at least `floor(maxReplicas / 2) + 1` to preserve Raft quorum.
-|`autoscaling.maxReplicas` | `5` | Maximum number of replicas the HPA will scale up to. Set conservatively — the chart pre-sizes the peer list to this value.
+|`autoscaling.maxReplicas` | `5` | Maximum number of replicas the HPA will scale up to.
 |`autoscaling.targetCPUUtilizationPercentage` | `80` | Average CPU utilization target (as a percentage of the pod's CPU request) that triggers scale-out. Lower values scale out earlier; higher values pack more load per pod.
 |===
 
@@ -619,7 +623,7 @@ Disable creation and supply an existing `ServiceAccount` name when you manage se
 |Key | Default | Description
 
 |`serviceAccount.create` | `true` | Create a `ServiceAccount` as part of the release. Set to `false` to reuse a pre-existing account (supply its name in `serviceAccount.name`).
-|`serviceAccount.automount` | `false` | Mount the service account token into pods. ArcadeDB does not call the Kubernetes API, so the token is unnecessary; keeping it unmounted reduces the attack surface.
+|`serviceAccount.automount` | `false` | Mount the service account token into pods. Not needed: the scale-down hook mounts its own token, which can only read the replica count of this `StatefulSet`. Keeping it unmounted reduces the attack surface.
 |`serviceAccount.annotations` | `{}` | Annotations applied to the `ServiceAccount` object. Used for cloud-provider workload identity (e.g. `eks.amazonaws.com/role-arn` for IRSA, `iam.gke.io/gcp-service-account` for GKE Workload Identity).
 |`serviceAccount.name` | `""` | Name of the `ServiceAccount` to use. When empty and `serviceAccount.create` is `true`, the chart generates a name from the release.
 |===
@@ -638,7 +642,7 @@ serviceAccount:
 [[kubernetes-values-scheduling]]
 ====== Scheduling
 
-`nodeSelector`, `tolerations`, and `affinity` control which nodes the ArcadeDB pods are placed on.
+`nodeSelector`, `tolerations`, `affinity`, and `topologySpreadConstraints` control which nodes the ArcadeDB pods are placed on. `podDisruptionBudget` limits how many of them a node drain can evict at once.
 The chart ships with a default `podAntiAffinity` rule (weight 100) that prefers scheduling each pod on a different node — the most useful pattern for Raft-based HA clusters, since it distributes quorum peers across failure domains and keeps the cluster alive when a single node goes down.
 
 [%header,cols="2,1,4"]
@@ -648,6 +652,10 @@ The chart ships with a default `podAntiAffinity` rule (weight 100) that prefers 
 |`nodeSelector` | `{}` | Map of node labels that pods must match. Use to restrict ArcadeDB to a specific node pool (e.g. `cloud.google.com/gke-nodepool: db-pool`).
 |`tolerations` | `[]` | List of Kubernetes `Toleration` objects. Needed when ArcadeDB should run on tainted nodes (e.g. dedicated database nodes marked with `NoSchedule`).
 |`affinity` | (pod anti-affinity — see below) | Full `affinity` stanza. The default contains a `preferredDuringSchedulingIgnoredDuringExecution` pod anti-affinity rule that spreads pods across distinct hostnames. Override the entire key to replace it.
+|`topologySpreadConstraints` | `[]` | List of Kubernetes topology spread constraints, rendered unchanged into the pod spec. See <<kubernetes-zone-spread,Spreading pods across zones>>. _(Chart versions after 26.12.1.)_
+|`podDisruptionBudget.enabled` | `true` | Create a `PodDisruptionBudget`. Rendered only with HA on (`replicaCount` > 1, or autoscaling with `maxReplicas` > 1). _(Chart versions after 26.12.1.)_
+|`podDisruptionBudget.maxUnavailable` | `null` | Pods a voluntary disruption may take down at once, as a number or a percentage. `1` when neither limit is set. _(Chart versions after 26.12.1.)_
+|`podDisruptionBudget.minAvailable` | `null` | Pods that must stay available, as a number or a percentage. Setting both limits makes the render fail. _(Chart versions after 26.12.1.)_
 |===
 
 The chart's built-in `affinity` default:
@@ -689,6 +697,34 @@ affinity:
 Switching from `preferredDuringScheduling` to `requiredDuringScheduling` means Kubernetes will leave pods `Pending` rather than co-locate them when there are fewer zones than replicas.
 Verify that your cluster has at least as many zones (or nodes) as `replicaCount` before using `required` rules.
 ====
+
+[[kubernetes-zone-spread]]
+*Spreading pods across zones* _(chart versions after 26.12.1)_
+
+With 3 replicas in 3 zones, this places one pod in each zone, so the cluster keeps its Raft majority when a zone goes down:
+
+[source,yaml]
+----
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: arcadedb
+        app.kubernetes.io/instance: my-arcadedb
+----
+
+The default `affinity` still applies on top of it.
+Zonal volumes (EBS, GCE PD, Azure Disk) tie a pod to the zone of its PVC: if that zone goes down, the pod stays `Pending` until the zone returns.
+
+[[kubernetes-disruption-budget]]
+*Node drains and the disruption budget* _(chart versions after 26.12.1)_
+
+With HA on, the chart creates a `PodDisruptionBudget` that lets a node drain or a Kubernetes upgrade evict one ArcadeDB pod at a time, so a 3-pod cluster keeps its majority.
+A drain waits while another pod is down. Existing HA releases get the budget when the chart is upgraded; set `podDisruptionBudget.enabled=false` if you already manage your own.
+
+With autoscaling, prefer `maxUnavailable`: a fixed `minAvailable` equal to the current number of pods blocks every drain.
 
 [[kubernetes-values-pod-metadata]]
 ====== Pod metadata
@@ -822,17 +858,24 @@ kubectl -n arcadedb get pods -w
 The cluster re-elects a leader within seconds; the `StatefulSet` then recreates the deleted pod, which rejoins as a replica and catches up via the Raft log.
 See <<ha-concepts,High Availability>> for the underlying election and catch-up semantics.
 
+[[kubernetes-scaling]]
 ====== Scaling
 
-Use `helm upgrade` to change the replica count persistently:
+These steps apply to a release that already runs with HA.
+Use `helm upgrade` to change the replica count persistently.
+For a cluster installed with 3 replicas:
 
 [source,shell]
 ----
 helm upgrade my-arcadedb arcadedb/arcadedb \
   --namespace arcadedb \
-  --reuse-values \
-  --set replicaCount=5
+  --reset-then-reuse-values \
+  --set replicaCount=5 \
+  --set arcadedb.ha.initialReplicas=3
 ----
+
+`arcadedb.ha.initialReplicas` keeps `arcadedb.ha.serverList` at the size the cluster was installed with.
+The list is part of the pod command, so without this value, and on chart versions up to 26.12.1, changing `replicaCount` also restarts every pod one at a time, with a short pause in writes at each leader change.
 
 `kubectl scale statefulset` also works for an immediate, one-off change:
 
@@ -844,8 +887,29 @@ kubectl -n arcadedb scale statefulset my-arcadedb --replicas=5
 A `kubectl scale` change is reverted on the next `helm upgrade` because Helm reapplies the `replicaCount` from the chart values.
 For persistent changes, prefer `helm upgrade --set replicaCount=N` (or update the values file).
 
-Scaling does not pause the workload.
-New pods auto-join the Raft cluster, and pods removed during scale-down auto-leave via the `preStop` hook (see <<kubernetes-ha,High Availability on Kubernetes>>).
+New pods auto-join the Raft cluster, and pods removed during scale-down leave it through the `preStop` hook (see <<kubernetes-ha,High Availability on Kubernetes>>).
+
+[IMPORTANT]
+====
+The hook is not there on chart versions up to 26.12.1, with `image.flavor=native` (the image has no shell), with `arcadedb.ha.leaveOnScaleDown=false`, or on pods created before the chart was upgraded.
+A removed pod then stays a voter: a cluster scaled from 5 to 3 still counts 5 voters, and losing one more pod stops all writes.
+
+In those cases make each pod leave before you scale below it, starting from the highest ordinal and one pod at a time:
+
+[source,shell]
+----
+kubectl -n arcadedb port-forward pod/my-arcadedb-4 2480:2480 &
+curl -u root:$PASSWORD -X POST http://localhost:2480/api/v1/cluster/leave
+kubectl -n arcadedb scale statefulset my-arcadedb --replicas=4
+----
+
+If the pod is already gone, find its id in the `peers` of `GET /api/v1/cluster` and remove it from any running pod:
+
+[source,shell]
+----
+curl -u root:$PASSWORD -X DELETE http://localhost:2480/api/v1/cluster/peer/<peerId>
+----
+====
 
 For cluster sizing, three to five nodes covers most workloads; seven is the practical upper end before Raft replication overhead outweighs the added fault tolerance.
 When scaling down, remove one pod at a time and never drop below the Raft majority -- losing quorum stalls writes until enough peers rejoin.
@@ -857,15 +921,88 @@ When scaling down, remove one pod at a time and never drop below the Raft majori
 helm repo update
 helm upgrade my-arcadedb arcadedb/arcadedb \
   --namespace arcadedb \
-  --reuse-values
+  --reset-then-reuse-values
 ----
+
+`--reset-then-reuse-values` keeps your settings and takes the new chart's defaults for everything else. Do not use `--reuse-values` to move to another chart version: it ignores the defaults of values the new chart added, so the upgrade can fail or leave new features off.
 
 Pin `image.tag` to a specific ArcadeDB version for reproducible upgrades.
 
+[[kubernetes-backups]]
 ====== Backups
 
 Direct the backup output to a volume *outside* the database PVC -- for example a dedicated `volumeClaimTemplates` entry (see <<kubernetes-values-extras,Extras>>) or an object-store target -- so a backup never competes with live data for space and survives deletion of the database volume.
 In an HA cluster, take the backup at the *leader* for a consistent snapshot of committed state.
+
+[[kubernetes-backup-s3]]
+====== Backups to S3
+
+_(Chart versions after 26.12.1.)_ The server writes each backup to the disk of the pod that takes it, the leader in an HA cluster. The chart can copy the backups to S3 or to an S3-compatible store. It is off by default:
+
+[source,yaml]
+----
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/arcadedb-backup
+backup:
+  s3:
+    bucket: my-arcadedb-backups
+    region: eu-west-1
+  cronJob:
+    enabled: true
+    schedule: "0 2 * * *"
+----
+
+This adds two pieces:
+
+* A `backup-uploader` container in every ArcadeDB pod, which uploads each finished backup to `s3://<bucket>/<prefix>/<database>/<archive>.zip`. The prefix defaults to the release name. It also uploads the backups of the server's own <<auto-backup,scheduler>>. Adding the container restarts the pods.
+* A `CronJob` that triggers a backup of every database (or of those in `backup.cronJob.databases`) and waits until each archive is in the bucket. The Job fails if a backup or an upload fails, so alert on failed Jobs (`kube_job_status_failed`).
+
+The example uses an IAM role through the chart's `ServiceAccount`. To use an access key pair instead, store it in a `Secret` and name that in `backup.s3.credentials.secret.name`:
+
+[source,shell]
+----
+kubectl -n arcadedb create secret generic arcadedb-s3 \
+  --from-literal=AWS_ACCESS_KEY_ID='<key id>' \
+  --from-literal=AWS_SECRET_ACCESS_KEY='<secret key>'
+----
+
+The role or key needs `s3:PutObject` and `s3:GetObject` on `<bucket>/<prefix>/*`. For a store other than AWS, set `backup.s3.endpoint`.
+The Jobs log in as `root` with the password `Secret` of the chart, so update that `Secret` when you change the password on the server.
+
+To run a backup now:
+
+[source,shell]
+----
+kubectl -n arcadedb create job --from=cronjob/my-arcadedb-backup backup-now
+----
+
+The chart never deletes from the bucket: set a lifecycle rule on it to expire old backups. Keep the server's own retention shorter than the bucket's, because a recreated pod uploads again the archives still on its volume.
+
+[[kubernetes-restore-s3]]
+====== Restoring from S3
+
+_(Chart versions after 26.12.1.)_ `restore.enabled=true` runs a one-shot Job that restores a backup into a *new* database. In an HA cluster the restored database is copied to every node.
+
+[source,shell]
+----
+helm upgrade my-arcadedb arcadedb/arcadedb \
+  --namespace arcadedb \
+  --reset-then-reuse-values \
+  --set restore.enabled=true \
+  --set restore.database=Universe2 \
+  --set restore.source=my-arcadedb/Universe/Universe-backup-20261218-020000123.zip
+----
+
+`restore.source` is a key in `backup.s3.bucket`, an `s3://bucket/key` URL, or an `http(s)` URL.
+When the Job has finished, remove it by running `helm upgrade` again with `--set restore.enabled=false`. If you leave it enabled, a later upgrade that changes the Job runs the restore again, and it fails because the database already exists.
+
+[IMPORTANT]
+====
+The server downloads only from public hosts, so it refuses an in-cluster store such as MinIO, or an S3 interface VPC endpoint.
+For those, add `-Darcadedb.server.restoreImportAllowLocalUrls=true` to `arcadedb.extraCommands`, keeping its other entries.
+The flag lets any `root` user make the server read local files and internal URLs, so remove it after the restore.
+====
 
 ====== Observability
 
@@ -898,7 +1035,7 @@ Delete it explicitly if no longer needed.
 ===== High Availability on Kubernetes
 
 ArcadeDB on Kubernetes uses the standard `StatefulSet` + headless `Service` pattern (the same pattern used by `etcd`, CockroachDB, and Apache Ozone).
-The chart pre-computes the full peer list from `replicaCount` and injects it into each pod via environment variables, so users do not configure `arcadedb.ha.serverList` by hand.
+The chart computes the peer list from `arcadedb.ha.initialReplicas` (by default `replicaCount`) and passes it on each pod's command line, so users do not configure `arcadedb.ha.serverList` by hand.
 
 The chart sets the equivalent of:
 
@@ -914,12 +1051,14 @@ arcadedb.ha.serverList=my-arcadedb-0.my-arcadedb.arcadedb.svc.cluster.local:2434
 
 *Auto-join on scale-up*::
 When `arcadedb.ha.k8s=true` and a new pod starts without an existing Raft storage directory, the server automatically joins the existing cluster via the Raft `SetConfiguration(ADD)` admin API.
-This enables zero-downtime scale-up: `helm upgrade --set replicaCount=N` (or `kubectl scale statefulset`) adds new pods that join the existing cluster without restarting any existing peer.
+`kubectl scale statefulset`, or `helm upgrade` with `arcadedb.ha.initialReplicas` kept at the installed size, therefore adds pods without restarting any existing peer (see <<kubernetes-scaling,Scaling>>). `GET /api/v1/cluster` reports the added pods with the informational `peers-not-in-server-list` alert, which is expected here.
 The same probe runs on every pod start as a membership self-check: a pod the cluster dropped while it was down re-adds itself. Membership is read from the Raft *leader's* configuration only. A peer that answers as a follower points the probe at the leader it follows, and while no peer answers as the leader (the cluster is still electing) the probe keeps retrying instead of trusting a follower, whose configuration can predate the pod's removal. _(Since v26.11.1: the first peer to answer decided, so a pod removed from the cluster could be told it was still a member by a follower that was behind, and then stayed out of the cluster until restarted.)_
 A pod that joined beyond the peers of `arcadedb.ha.serverList` is routed to like the listed ones: the Bolt routing table offers it as a reader, and as the writer while it leads, a gRPC call refused on a follower names it when it leads, and `GET /api/v1/cluster` reports it in `peers[]` with its `httpAddress`. _(Since v26.11.1: such a pod was replicated to but never routed to, and the workaround was to pre-size `arcadedb.ha.serverList` to the maximum pod count.)_
 
 *Auto-leave on scale-down*::
-The chart installs a `preStop` hook that calls `POST /api/v1/cluster/leave` so the terminating pod cleanly transfers leadership (if it holds it) and removes itself from the Raft group before shutdown.
+The chart installs a `preStop` hook that calls `POST /api/v1/cluster/leave`, so a pod removed by a scale-down transfers leadership (if it holds it) and removes itself from the Raft group before shutdown. _(Chart versions after 26.12.1, JVM image only; see <<kubernetes-scaling,Scaling>> for the other cases.)_
+The hook leaves only when the pod's ordinal is at or above the replica count of the `StatefulSet`. A rolling update, a node drain, a pod deletion, `helm uninstall` and scaling to zero keep the pod a member, and so does any failure to read the replica count.
+To read it, the chart creates a `Role` and a `RoleBinding` that allow only `get` on the scale of this `StatefulSet`. Set `arcadedb.ha.leaveOnScaleDown=false` if you cannot create them.
 
 *Leader hand-off on shutdown*::
 _(Since v26.12.1.)_ When the pod being stopped (SIGTERM from a node drain or a rolling update) is the Raft leader, the server first hands its leadership to a caught-up follower and only then closes Raft, so the cluster is not left without a leader for a whole election timeout (5 to 10 s by default). The pod stays a member of the Raft group. This is on by default and needs no `preStop` hook. Tune it with `arcadedb.ha.leaderHandOffOnShutdown` and `arcadedb.ha.leaderHandOffOnShutdownTimeoutMs` (default `10000`), and keep the timeout plus about 6 s of margin well inside `terminationGracePeriodSeconds`. See <<arcadedb-settings,Settings>>.
