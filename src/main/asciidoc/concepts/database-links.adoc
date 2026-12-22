@@ -37,7 +37,7 @@ CREATE DATABASE LINK catalog TO products;
 
 The answer holds the number of the link (`id`), the first number of the RIDs that go through it. `SELECT FROM schema:databaseLinks` lists the links, and <<sql-drop-database-link,`DROP DATABASE LINK`>> removes one. See <<sql-create-database-link,`CREATE DATABASE LINK`>> for the syntax and the permissions.
 
-*Nothing is written in the target database*: the link, and its number, belong to the source only. To start a query from either database, create a link in each of them, and store the edges you need in each of them.
+Creating a link writes nothing in the target database: the link, and its number, belong to the source only. To start a query from either database, create a link in each of them.
 
 From Java, `DatabaseLinks.newRID()` builds the RID of a linked record:
 
@@ -48,13 +48,48 @@ DatabaseLinks.create(orders, "catalog", "products");
 RID bike = DatabaseLinks.newRID(orders, "catalog", bikeInProducts.getIdentity());   // #1:12:0
 ----
 
-An edge that crosses a link has to be of a type declared `UNIDIRECTIONAL`, because the target database is never written:
+[[database-links-edges]]
+==== Edges across a link
+
+An edge is stored in the database of its source vertex. What the other database knows of it depends on the edge type:
+
+[cols="1,2,2",options="header"]
+|===
+|Edge type|What is written|Needs
+|Bidirectional (the default)|The edge in the source database, and a pointer to it in the vertex of the target. The edge is found from both ends, in either database|A link in each direction, and the permission to update the target vertex
+|`UNIDIRECTIONAL`|The edge in the source database, nothing in the target|A link from the source to the target
+|===
 
 [source,sql]
 ----
-CREATE EDGE TYPE Contains UNIDIRECTIONAL;
+-- in orders
+CREATE DATABASE LINK catalog TO products;
+-- in products
+CREATE DATABASE LINK sales TO orders;
+
+-- in orders
+CREATE EDGE TYPE Contains;
 CREATE EDGE Contains FROM #3:0 TO #1:12:0;
 ----
+
+The edge can now be read from `products` too:
+
+[source,cypher]
+----
+MATCH (p:Product)<-[:Contains]-(o) RETURN p.name, o.name
+----
+
+Deleting the edge, or either of its vertices, updates both databases. Deleting a vertex deletes the edges of the other database that end in it, so it needs the permission to delete them there, and both databases open.
+
+[[database-links-commit]]
+===== One commit, two databases
+
+A transaction that writes edges on both sides commits in all the databases involved or in none: a conflict in any of them rolls all of them back. The databases are prepared first, then the one the transaction belongs to is committed, then the others.
+
+If the server stops between the two, the commit is completed when both databases are open again. The information needed is kept in records of the type `DatabaseLinkPending`, created with the first link. They are deleted by the commits that follow. Do not change or drop this type.
+
+* While a commit is being completed, for a moment another transaction can see an edge from one side only.
+* This covers a crash of the server process. A power failure, or a crash of the operating system, can also lose the last commits of one of the databases when <<wal-flush-durability,`arcadedb.txWalFlush`>> is 0, and the two sides of an edge can then disagree. Set it to 1 or 2 if you need this guarantee.
 
 [[database-links-query]]
 ==== Querying across a link
@@ -103,7 +138,7 @@ The incoming edges of a linked vertex are searched in all the databases linked f
 
 ===== Patterns start in the current database
 
-A pattern is matched starting from the vertices of the database the query runs on. *No error is raised for the rows this leaves out.*
+A pattern is matched starting from the vertices of the database the query runs on, whichever end of the pattern they are at. *No error is raised for the rows this leaves out.*
 
 [cols="2,3",options="header"]
 |===
@@ -115,23 +150,36 @@ A pattern is matched starting from the vertices of the database the query runs o
 |`+MATCH (p:Product)-[:Has]->(q)+`
 |No linked product: no local vertex leads to one. Run the query on the target database, or start the pattern from a local vertex
 
+|`+MATCH (p:Product)<-[:Contains]-(o:Order)+` run on the target, with `Contains` bidirectional
+|Complete: it starts from the `Product` vertices, and the edges are known there
+
+|`+MATCH path = (o:Order)-[:Contains]->(p:Product)<-[:Contains]-(o2:Order)+` run on the target
+|Nothing: both ends of the path are in the other database. The same pattern without `path =` is complete
+
 |`+MATCH (a)-[:Contains]-(b)+`
 |Each edge across the link is returned once, from its local end. In one database it is returned twice, once per direction
 
-|`+MATCH (o:Order)<-[:SoldBy]-(p)+`, with `SoldBy` stored in the target
+|`+MATCH (o:Order)<-[:SoldBy]-(p)+`, with `SoldBy` stored in the target and `UNIDIRECTIONAL`
 |Nothing: a local vertex does not know the edges another database stores towards it. They are found starting from the linked vertex, and by `shortestPath` and `allShortestPaths` in openCypher
 |===
 
-===== Read-only
+===== Linked records are read-only
 
-A linked record cannot be changed or deleted through a link, and an edge cannot start from a linked vertex. These writes are refused with an error. Run them on the target database.
+A linked record cannot be changed or deleted through a link. Neither can an edge start from a linked vertex, because it would have to be stored in the other database. These writes are refused with an error. Run them on the target database.
+
+===== Edges stored on both sides
+
+* A `LIGHTWEIGHT` edge type has to be `UNIDIRECTIONAL` too, to cross a link.
+* A vertex with incoming edges from another database cannot be moved to another type or bucket.
+* Without a link back, creating an edge of a bidirectional type is refused. Dropping one of the two links leaves the edges as they are, and they can no longer be changed.
+* `CHECK DATABASE` does not check the edges that cross a link. If `CHECK DATABASE FIX` has to rebuild the incoming edges of a damaged vertex, the ones from other databases are not restored.
 
 ===== Links hold physical positions
 
 A link stores the position of the target record. If the target database is exported and imported again, dropped and created again, or restored from a backup of another moment, the edges into it can be broken or point to *a different record*, and this is not detected.
 Links are not repaired: create the edges again after rebuilding the target. A backup covers one database, so back up and restore linked databases together.
 
-The two databases share no transaction. The target record is checked when the edge is created, but not at commit, and deleting it later leaves the edge behind. `CHECK DATABASE` does not check the linked end of an edge either.
+The target of a `UNIDIRECTIONAL` edge is checked when the edge is created, but not at commit, and deleting it later leaves the edge behind, as nothing in the target knows about it.
 
 ===== Every database of the query needs its own link
 
