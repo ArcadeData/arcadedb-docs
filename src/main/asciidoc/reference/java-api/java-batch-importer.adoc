@@ -190,6 +190,12 @@ Each flush commits the edge records it created, but the vertices' head-chunk poi
 
 _Since v26.11.1_ the supported recovery is `CHECK DATABASE FIX`. It relinks each of those edge records into the outgoing list of its `@out` vertex and, for a bidirectional edge type, into the incoming list of its `@in` vertex, so the committed edges become traversable without reloading them (`relinkedOrphanEdgeRecords` in the result). Edges still buffered in memory when the process died were never written and must be loaded again. Use `CHECK DATABASE FIX DELETE ORPHANS` instead to delete the committed edges and reload them all. Before v26.11.1 a plain `FIX` left those records untouched, and deleting them was the only repair.
 
+==== When close() Fails
+
+`close()` runs its three steps (flush, connect the incoming side, write the vertices' head-chunk pointers) one after the other, and a failed step does not skip the next: what the batch already committed stays reachable from its source vertices. The first failure is thrown once every step has run, with later ones attached as suppressed exceptions. A vertex that is gone by the time its head-chunk pointers are written (deleted after its edges were flushed, or a RID that is not a vertex) is skipped, so it does not cost the other vertices their edges, and `close()` then throws a `RecordNotFoundException` naming the first vertex it skipped.
+
+After a failed `close()` an edge may be a half-edge: reachable from its source vertex but missing from the incoming list of its destination. <<sql-check-database,`CHECK DATABASE FIX`>> relinks it, as described above. _Since v27.1.1; before, a failure while connecting the incoming side skipped the head-chunk pointers, and every edge the batch had flushed, the valid ones included, was reachable from no vertex_
+
 ==== Performance
 
 Benchmark results on a single machine (500K edges, 50K vertices):
