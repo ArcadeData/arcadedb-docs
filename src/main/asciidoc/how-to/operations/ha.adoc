@@ -383,8 +383,21 @@ anything;
 quarantine, for example after it was restarted during a schema change.
 
 Reads of the schema still answer from the server's own copy until the resync, so `existsType()` or `getType()` can still report the
-unpublished type. Known limit, tracked upstream: a statement that starts after a schema entry timed out once dispatched, whose
-commit is not known, is not refused (#15257).
+unpublished type.
+
+_(Since v27.1.1.)_ A schema entry can also time out after the leader has sent it, so that nobody knows yet whether the cluster
+will commit it (issue #15257). The change stays in the leader's schema and the database is not quarantined, because the entry
+may still commit. Until the outcome is known:
+
+* a client DDL statement on the leader (a SQL script that contains DDL included, refused before it runs) waits for it, up to
+`arcadedb.ha.quorumTimeout`, and is then refused with a retryable error saying that the change is still being published;
+* once the entry commits, DDL is served as usual;
+* if a change of leader discards the entry, the old leader quarantines the database under the cause
+`UNPUBLISHED_SCHEMA_CHANGE` and resyncs it from the cluster. The same happens when the server can no longer learn the outcome,
+for example after an in-place restart of its replication.
+
+Reads and record writes are not held back while the outcome is unknown, and neither are schema changes made through the Java
+schema API.
 
 On the follower, a DDL entry is applied incrementally: only the components for the files the entry created
 are instantiated, instead of every component in the database being rebuilt (`arcadedb.ha.schemaIncrementalApply`, on by
