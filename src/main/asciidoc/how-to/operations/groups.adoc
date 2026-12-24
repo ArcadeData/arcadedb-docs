@@ -22,7 +22,8 @@ The wildcard "`*`" represents all the types that are not defined in this configu
 _(Since v27.1.1, issue #14594.)_ `types` is an object of objects, and each type has an `access` array that lists only `createRecord`, `readRecord`, `updateRecord` and `deleteRecord`. `POST /api/v1/server/groups` refuses anything else with HTTP `400` naming the offending value, and the group is not saved. A type that does not exist yet is accepted, because it may be created later. A type entry that is already stored in a way that cannot be read, for example in a hand-edited `server-groups.json`, grants nothing and is logged as a warning, and it no longer fails the requests of the members of the group.
 * `access` is the array containing the allowed permissions for the group.
 The supported permission at group level are:
-** `updateSecurity`: to update the security settings of the database. Managing the users of the server is for `root`, see <<users,Users>>. This permission also gates defining a JavaScript function via `DEFINE FUNCTION ... LANGUAGE js` — see <<user-functions,User Functions>>. `BACKUP DATABASE`, `EXPORT DATABASE` and `IMPORT DATABASE` require it too, because they work on the whole database regardless of the per-type permissions and read or write files on the server, so the `crud` and `readonly` groups cannot run them.
+** `updateSecurity`: to update the security settings of the database. Managing the users of the server is for `root`, see <<users,Users>>. This permission also gates defining a JavaScript function via `DEFINE FUNCTION ... LANGUAGE js` — see <<user-functions,User Functions>>. `BACKUP DATABASE`, `EXPORT DATABASE` and `IMPORT DATABASE` require it too, because they work on the whole database regardless of the per-type permissions and read or write files on the server, so the `crud` and `readonly` groups cannot run them. _Since v27.1.1_ `backupDatabase` is enough for the first two.
+** `backupDatabase`: _(Since v27.1.1, issue #11334.)_ to run <<sql-backup-database,`BACKUP DATABASE`>> and <<sql-export-database,`EXPORT DATABASE`>> without `updateSecurity`, for example from a back-end that only triggers backups. It gives no right to change data, schema or security settings, and `IMPORT DATABASE` still requires `updateSecurity`. No built-in group lists it: `admin` can already run both statements through `updateSecurity`, and any other group needs it added. See <<groups-backup-permission,Granting the backup permission>> before you grant it.
 ** `updateSchema`: to update the database schema (create, modify and drop buckets, types and indexes, including every `ALTER TYPE` form and the `REBUILD TYPE` and `REBUILD INDEX` maintenance commands). _Since v26.12.1_ it also gates the repairs of `CHECK DATABASE`, `FIX` and `COMPRESS`, so the `crud` and `readonly` groups can run `CHECK DATABASE` only to report. Creating a trigger needs `updateSchema` too, and so does restoring the triggers, views, function libraries and extensions of a file with `IMPORT DATABASE`; a `JAVASCRIPT` or `JAVA` trigger needs `updateSecurity` as well.
 ** `updateDatabaseSettings`: to change per-database settings — e.g. `ALTER DATABASE`, `ALTER TYPE ... BUCKETSELECTIONSTRATEGY`, materialized-view / continuous-aggregate refresh and downsampling policies. The LOAD CSV access settings (`arcadedb.opencypher.loadCsv.allowRemoteUrls`, `allowFileUrls`, `importDirectory` and `blockedIpRanges`) are security controls, so changing them with `ALTER DATABASE` also requires `updateSecurity`.
 _(Since v26.12.1.)_ Any other name in `access` is refused when the group is saved: `POST /api/v1/server/groups` answers HTTP `400` naming the unknown value and the allowed ones, and the group is not created. The record-level permissions (`createRecord`, `readRecord`, `updateRecord`, `deleteRecord`) belong under `types`, not under `access`. A name that is already stored this way, for example in a hand-edited `server-groups.json`, grants nothing and is logged as a warning.
@@ -46,6 +47,19 @@ Both limits apply only to the users of the group: other users running the same s
 A user can belong to several groups of the same database. The `access` lists of all of them are added up, in whatever order the groups are listed: a user in `["admin", "readonly"]` and a user in `["readonly", "admin"]` both get `updateSecurity`, `updateSchema` and `updateDatabaseSettings` from `admin`, and `readonly` takes nothing away. The permissions of each type are added up the same way, while `resultSetLimit` and `readTimeout` keep the most restrictive (lowest) value of the groups.
 The default group "`*`" is used only when none of the user's groups has an `access` list. A group with `"access": []` has one, so it does not bring in the access of "`*`".
 _(Since v27.1.1, issue #14437.)_ Before, only the `access` list of the last group of the user that had one counted, so a user in `["admin", "readonly"]` could not update the schema or the security, while one in `["readonly", "admin"]` could.
+
+[[groups-backup-permission]]
+.Granting the backup permission
+[IMPORTANT]
+====
+Grant `backupDatabase` only to users you trust with the backups of the server:
+
+* A backup always holds the whole database, whatever the per-type permissions of the user. An export reads the records with those permissions, so it also needs `readRecord` on the types it exports, and is refused with HTTP `403` otherwise.
+* When automatic backups are enabled, every `BACKUP DATABASE` applies the configured retention, so repeated backups can delete older archives. The caller can also encrypt a backup with a key of their own. Keep a copy of the archives where the user cannot reach it.
+* The `exports` directory is shared by all the databases of the server. `EXPORT DATABASE ... WITH overwrite = true` replaces the file it names, also when it was exported from another database.
+
+In a cluster, a group or an API token with `backupDatabase` is refused with HTTP `409` until every node runs v27.1.1 or later.
+====
 
 You can profile the access of each group up to the type level.
 
@@ -161,7 +175,7 @@ In this way if there are any errors, it's easy to restore the previous file.
 ====
 A change to a group takes effect immediately for users that are already connected,
 whether it is made through the `/api/v1/server/groups` endpoints or by editing `config/server-groups.json`.
-This covers the database-level permissions (`updateSchema`, `updateSecurity`, `updateDatabaseSettings`)
+This covers the database-level permissions (`updateSchema`, `updateSecurity`, `updateDatabaseSettings`, `backupDatabase`)
 and the `resultSetLimit` / `readTimeout` limits too: no server restart is needed.
 ====
 
