@@ -150,6 +150,12 @@ A pattern is matched starting from the vertices of the database the query runs o
 |`+MATCH (p:Product)-[:Has]->(q)+`
 |No linked product: no local vertex leads to one. Run the query on the target database, or start the pattern from a local vertex
 
+|`+MATCH (p:Product) WHERE id(p) IN $ids+`
+|Complete, linked products included: a node given by its id is read wherever it is. The same holds for `=` with any value
+
+|`+WITH collect(id(p)) AS ids MATCH (x) WHERE id(x) IN ids+`
+|No linked vertex: a list computed by the query is compared with the local vertices. Use `UNWIND ids AS i MATCH (x) WHERE id(x) = i`
+
 |`+MATCH (p:Product)<-[:Contains]-(o:Order)+` run on the target, with `Contains` bidirectional
 |Complete: it starts from the `Product` vertices, and the edges are known there
 
@@ -170,14 +176,16 @@ A linked record cannot be changed or deleted through a link. Neither can an edge
 ===== Edges stored on both sides
 
 * A `LIGHTWEIGHT` edge type has to be `UNIDIRECTIONAL` too, to cross a link.
-* A vertex with incoming edges from another database cannot be moved to another type or bucket.
-* Without a link back, creating an edge of a bidirectional type is refused. Dropping one of the two links leaves the edges as they are, and they can no longer be changed.
+* A vertex with incoming edges from another database cannot be moved to another type or bucket, and its label cannot be changed in openCypher. Delete those edges, make the change, and create the edges again.
+* Without a link back, creating an edge of a bidirectional type is refused. After one of the two links is dropped, the edges that use it can still be deleted, on both sides if the other database is open, or only here if it is not. Creating the link again makes them work as before.
 * `CHECK DATABASE` does not check the edges that cross a link. If `CHECK DATABASE FIX` has to rebuild the incoming edges of a damaged vertex, the ones from other databases are not restored.
 
 ===== Links hold physical positions
 
 A link stores the position of the target record. If the target database is exported and imported again, dropped and created again, or restored from a backup of another moment, the edges into it can be broken or point to *a different record*, and this is not detected.
-Links are not repaired: create the edges again after rebuilding the target. A backup covers one database, so back up and restore linked databases together.
+Links are not repaired: create the edges again after rebuilding the target. This includes dropping a link and creating it again: a link to a database with the same name uses the same number, and the old edges are followed again. A backup covers one database, so back up and restore linked databases together.
+
+`EXPORT DATABASE` leaves out the edges into other databases, and reports how many as `linkedEdges`. Link properties that point to other databases are empty after the import.
 
 The target of a `UNIDIRECTIONAL` edge is checked when the edge is created, but not at commit, and deleting it later leaves the edge behind, as nothing in the target knows about it.
 
