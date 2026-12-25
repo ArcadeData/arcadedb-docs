@@ -37,7 +37,14 @@ CREATE DATABASE LINK catalog TO products;
 
 The answer holds the number of the link (`id`), the first number of the RIDs that go through it. `SELECT FROM schema:databaseLinks` lists the links, and <<sql-drop-database-link,`DROP DATABASE LINK`>> removes one. See <<sql-create-database-link,`CREATE DATABASE LINK`>> for the syntax and the permissions.
 
-Creating a link writes nothing in the target database: the link, and its number, belong to the source only. To start a query from either database, create a link in each of them.
+Creating a link writes nothing in the target database: the link, and its number, are saved in the schema of the source only, and replicated with it in a cluster. *Each database has its own links*, and they can be different: `orders` can call `products` `catalog` and use number 1, while `products` calls `orders` `sales` and uses number 3. The numbers do not have to match, because a RID that goes from one database to the other is translated. To start a query from either database, create a link in each of them.
+
+A link finds the other database by name:
+
+* A copy of a database under another name keeps the links of the original, so it reads the same targets. They have no link to the copy: deleting vertices and edges in the copy, or checking it, changes nothing in them.
+* After renaming a database, the links to it no longer find it: create them again with the new name. They get a new number, so the edges created before are not followed.
+
+In Studio, the *Links* tab of a database lists its links, creates them, optionally with the one in the opposite direction, and drops them.
 
 From Java, `DatabaseLinks.newRID()` builds the RID of a linked record:
 
@@ -92,6 +99,30 @@ Changing an edge across a link can fire triggers in both databases, for example 
 
 * While a commit is being completed, for a moment another transaction can see an edge from one side only.
 * This covers a crash of the server process. A power failure, or a crash of the operating system, can also lose the last commits of one of the databases when <<wal-flush-durability,`arcadedb.txWalFlush`>> is 0, and the two sides of an edge can then disagree. Set it to 1 or 2 if you need this guarantee.
+
+[[database-links-check]]
+===== Checking the edges
+
+<<sql-check-database,`CHECK DATABASE`>> also checks the edges that cross a link, comparing the two databases. `FIX` repairs them:
+
+[cols="2,2",options="header"]
+|===
+|Problem|Repair
+|The target vertex no longer exists|The edge is deleted
+|The target vertex does not know the edge|The edge is added to its incoming edges, in the other database. The user needs the `updateSchema` permission there
+|A vertex knows an edge of another database that no longer exists|It is removed from the incoming edges of the vertex
+|===
+
+The result has four counters: `linkedEdgesChecked`, `linkedEdgesNotChecked`, `brokenLinkedEdges` and `repairedLinkedEdges`. An edge is not checked, and never changed, when the other database is not open, the user has no access to it, or it has no link back.
+
+Run the check on each of the linked databases: one run covers the edges stored in the database and the ones its vertices know. In a cluster, run it on the leader.
+
+WARNING: `FIX` deletes the edges into vertices that are not in the target. If the target was restored from an older backup, or is still being loaded, complete it before running `FIX`.
+
+[[database-links-batch]]
+===== Loading many edges
+
+<<java-batch-importer,`GraphBatch`>>, and the batch load over HTTP and gRPC, accept edges whose target is in a linked database: give its RID of three numbers. They are written at the end of the load, or when a full batch of them is waiting, at the speed of ordinary edges and not of a bulk load. Load an edge in the database of its source: one that starts from a linked vertex is refused.
 
 [[database-links-query]]
 ==== Querying across a link
@@ -180,12 +211,11 @@ A linked record cannot be changed or deleted through a link. Neither can an edge
 * A `LIGHTWEIGHT` edge type has to be `UNIDIRECTIONAL` too, to cross a link.
 * A vertex with incoming edges from another database cannot be moved to another type or bucket, and its label cannot be changed in openCypher. Delete those edges, make the change, and create the edges again.
 * Without a link back, creating an edge of a bidirectional type is refused. After one of the two links is dropped, the edges that use it can still be deleted, on both sides if the other database is open, or only here if it is not. Creating the link again makes them work as before.
-* `CHECK DATABASE` does not check the edges that cross a link. If `CHECK DATABASE FIX` has to rebuild the incoming edges of a damaged vertex, the ones from other databases are not restored.
 
 ===== Links hold physical positions
 
-A link stores the position of the target record. If the target database is exported and imported again, dropped and created again, or restored from a backup of another moment, the edges into it can be broken or point to *a different record*, and this is not detected.
-Links are not repaired: create the edges again after rebuilding the target. This includes dropping a link and creating it again: a link to a database with the same name uses the same number, and the old edges are followed again. A backup covers one database, so back up and restore linked databases together.
+A link stores the position of the target record. If the target database is exported and imported again, dropped and created again, or restored from a backup of another moment, the edges into it can be broken or point to *a different record*, and this is not detected. `CHECK DATABASE` finds only the edges into positions that hold no vertex.
+Create the edges again after rebuilding the target. This includes dropping a link and creating it again: a link to a database with the same name uses the same number, and the old edges are followed again. A backup covers one database, so back up and restore linked databases together.
 
 `EXPORT DATABASE` leaves out the edges into other databases, and reports how many as `linkedEdges`. Link properties that point to other databases are empty after the import.
 
@@ -222,7 +252,7 @@ A client that does not know RIDs of three numbers would read `#1:12:0` as `#1:12
 |gRPC, any language|Send the metadata `x-arcade-linked-rids: true`
 |Bolt (Neo4j drivers)|Works with no declaration
 |WebSocket change events|Send `"linkedRids": true` in the <<websocket-streaming,subscribe message>>. Without it, a change that holds such a RID is replaced by an error message
-|Studio|Shows and expands linked records, read-only
+|Studio|Shows and expands linked records, read-only, and manages the links
 |===
 
 A query that follows a link and returns only plain values needs no declaration.
@@ -230,5 +260,4 @@ A query that follows a link and returns only plain values needs no declaration.
 ===== Not supported yet
 
 * *Other query languages*: only SQL, openCypher and the Java API are tested with links.
-* *Batch loading*: `GraphBatch` refuses an edge with a linked end.
 * *Earlier versions*: do not open a database that has links with a version earlier than v27.1.1.
