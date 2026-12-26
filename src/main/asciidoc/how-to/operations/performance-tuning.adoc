@@ -249,6 +249,69 @@ Studio shows the queue in the Server tab, under Executor Pools, as "Query Admiss
 * **Snapshot compression** -- A follower that falls too far behind is resynced with a full snapshot of the database, compressed by the leader on a single thread per transfer. At the Deflater default (level 6) this can cap a resync at a few MB/s on a fast private network. Since v26.10.2 `arcadedb.ha.snapshotCompressionLevel` defaults to `1` (fastest DEFLATE), which keeps most of the size reduction of database pages at a fraction of the CPU. Use `0` to ship the files stored on very fast links, or `-1` to restore the previous level on a WAN or metered link where bytes cost more than CPU
 * **Concurrent followers** -- Two followers of the same database are served at the same time, up to `arcadedb.ha.snapshotMaxConcurrent` (default 2). Raise it only if more than two followers can resync together and the leader has I/O and CPU to spare
 
+[[ha-raft-log-metadata]]
+===== High Availability Write Speed
+
+_(Since v27.1.1)_ By default the leader writes two entries to the Raft log for a commit: the transaction, then a small entry that records that the transaction is committed. Both are replicated and forced to disk on every node. Under load, one such entry covers several commits.
+
+Set `arcadedb.ha.raftLogMetadata` to `false` to stop writing the second entry:
+
+[source,properties]
+----
+# Default: true
+arcadedb.ha.raftLogMetadata=false
+----
+
+Commits then wait for fewer disk writes and the Raft log holds fewer entries. In a benchmark with three nodes on one laptop, throughput was 1.4 to 1.6 times higher, with 1 to 32 concurrent writers. The gain depends on your disks and network, so measure it with your own workload.
+
+*What does not change*
+
+* A commit is acknowledged only after a majority of the nodes has forced it to disk, or every node with `arcadedb.ha.quorum=all`.
+* After a crash, even of every node at once, all the acknowledged commits come back as soon as a majority of the nodes is running again with its Raft storage intact.
+* Replicas learn of each commit right away, through a message that needs no disk write.
+
+*The risk of turning it off*
+
+The entry lets a node that restarts *without a majority* know which transactions in its log are committed. Without it, the node replays nothing after its last Raft checkpoint until a leader is elected.
+
+[cols="2,2,2"]
+|===
+| After a crash | `true` (default) | `false`
+
+| A majority of the nodes comes back
+| No acknowledged commit is lost
+| No acknowledged commit is lost
+
+| Only a minority comes back, and the others return later
+| The node replays its log up to the last commit recorded in it, and catches up on the rest when a leader is elected
+| The node waits, and catches up when a leader is elected
+
+| The majority is lost for good, and you rebuild from a surviving node
+| The surviving node replays its log up to the last commit recorded in it. The most recent commits can be missing
+| *You can lose the commits made after the last checkpoint of that node*, and its database files can be inconsistent if a power loss or an operating system crash stopped it
+|===
+
+A node takes a checkpoint when it shuts down cleanly and every `arcadedb.ha.snapshotInterval` (5 minutes by default), but skips the periodic one while fewer than `arcadedb.ha.snapshotMinEntries` entries (64 by default) were applied since the last. On a cluster with few writes, the commits at risk can therefore go back further than 5 minutes.
+
+WARNING: Turning the setting back on after a crash does not help: the entries that were not written cannot be recovered.
+
+*When to turn it off*
+
+* The workload is limited by the latency of its commits, typically many small transactions, and grouping writes in larger transactions is not possible.
+* The cluster has at least three nodes, in separate availability zones or on separate power sources, so that losing a majority for good is very unlikely.
+* You have regular, tested backups, and in that worst case you would restore one rather than rebuild from a surviving node.
+
+*When to leave it on*
+
+* All the nodes share a rack, a host, a storage system or a power source, so one failure can take the majority.
+* The cluster has two nodes: losing either one loses the majority.
+* You rely on being able to recover from a single surviving node.
+* Writes are not your bottleneck. The setting does not make reads faster.
+
+*How to change it*
+
+The setting is read when the server starts. Change it with a rolling restart, one node at a time, and use the same value on every node. Only the leader writes these entries, so while the values differ the one of the current leader applies. Nodes with different values replicate to each other correctly.
+
 ===== Further Reading
 
 * <<arcadedb-settings,Server Settings>> -- Complete list of all configuration parameters
