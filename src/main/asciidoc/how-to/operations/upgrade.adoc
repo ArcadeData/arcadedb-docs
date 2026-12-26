@@ -382,6 +382,22 @@ A unique index made with `createIndexes` over the MongoDB protocol took an array
 *Action:* for a collection with a warning, fix the reported documents and send `createIndexes` again. Do not send MongoDB writes for a converted collection to a 26.12.1 server, for example during a rolling upgrade or after going back to that version: they are not checked for uniqueness.
 
 [discrete]
+[[upgrade-mongodb-unique-keys]]
+====== 27.1.1 - The unique indexes of a MongoDB collection cover the records written through every protocol
+
+A record written through SQL, the HTTP API, Studio, Gremlin or an importer was left out of the unique indexes made by the MongoDB protocol: a filter on `_id` did not find it, and its `_id` was not checked for uniqueness (issue #12592). The indexes now cover the writes of every protocol. Records stored by an earlier version are corrected by the first insert, update or delete sent to the collection through the MongoDB protocol, by a user who may change the schema and read and update the records of the collection. See <<mongodb-query-language,MongoDB Query Language>>.
+
+*Impact:*
+
+* A SQL `INSERT` or `UPDATE` that repeats the `_id` or a uniquely indexed value of another record now fails with a duplicated key error.
+* The first MongoDB write to each collection reads all its records once, and the other MongoDB writes to that collection wait for it.
+* A record that already repeats a unique value, or holds arrays in two fields of a compound unique index, is logged as a warning. Every update of it is refused, also of another field, until that value is corrected or the record is deleted.
+* A write that ran while a unique index was being built can fail with a retryable error.
+* If a listener stores another `_id` than the one the client sent, for example an encrypted one, a filter on the original `_id` no longer finds the record.
+
+*Action:* after the first write to each collection, look for the warnings in the server log and correct the reported records. During a rolling upgrade, do not write to these collections through a node that still runs an earlier version: the keys of its records are not kept.
+
+[discrete]
 ====== 27.1.1 - A MongoDB update with `multi: true` and a replacement document is refused
 
 Over the MongoDB protocol, an `update` statement with `multi: true` and a replacement document (no `$` operators) replaced every matched document, so the fields the statement did not name were lost (issue #15095). It is now refused with write error `9` (`FailedToParse`, `multi update is not supported for replacement-style update`), as MongoDB does, and no document is changed. See <<mongodb-protocol-update-delete,Updating and deleting documents>>.
