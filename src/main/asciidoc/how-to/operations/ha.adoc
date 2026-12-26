@@ -844,6 +844,16 @@ _(Since v26.12.1.)_ The copy of a database a replica installs from the leader al
 
 _(Since v26.12.1.)_ A `create database` server command creates the database only once a quorum has committed it: every server, the one that ran the command included, creates the database when it applies that change, and the command answers once the server that ran it has the database. If the quorum is not confirmed in time, the command fails with an unknown outcome (see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>) and no server has the database yet: it appears on every server if the change commits later (this can take a few seconds more, when the leader steps down and a new one is elected), and on none if it never commits. Check with `GET /api/v1/exists/<dbname>` before sending the command again. Before v26.12.1 the server that ran the command created the database first, so a creation that never committed, for example because the leader was lost right after it, left the database on that server only: it listed the database and answered reads of it, while the other servers answered `Database not found` and the cluster still reported itself in sync (issue #11848).
 
+[[ha-restore-import-outcome]]
+===== Restoring or importing a database in a cluster
+
+_(Since v27.1.1, issue #15760.)_ `restore database`, `restore backup` and `import database` first prepare the database on the leader and then install it on the other servers. The leader deletes its new copy only when the installation definitely failed. Before v27.1.1 it deleted the copy on every failure, so an installation that committed anyway left no server with the database, and after `restore backup ... overwrite` without the previous one either.
+
+* *Unknown outcome* (`504`, see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>): the leader keeps the copy, which for an import is empty because nothing was loaded yet. Check the database on every server before retrying. If it stays on the leader only, drop it and repeat the command.
+* *Committed, but not confirmed by every server* (only with `arcadedb.ha.quorum=all`): a restore keeps the copy and answers `409` (see <<ha-remote-commit-contract,Committed-remotely response contract>>), so do not send it again. An import goes on and loads the data. With `overwrite`, a drop of the previous database that is committed but not confirmed by every server no longer stops the restore.
+
+Two cases are not covered. If leadership moves and the installation then commits under a new leader, that leader has no copy to send to the other servers, while the restored copy stays on the old leader's disk. With `overwrite`, a restore still stops when the outcome of dropping the previous database is unknown. The backup archive is not affected in either case.
+
 [[ha-create-drop-database-on-replica]]
 ===== Creating or dropping a database through a replica
 
