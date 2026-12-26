@@ -6,7 +6,7 @@ _(Since v27.1.1, issue #15819.)_
 A *database link* lets an edge, or a link property, of one database point to a record stored in another database of the same server or process.
 A query that follows it carries on in the other database, so a graph split over several databases can be traversed with one query.
 
-The database that holds the link is the *source*, the one it points to is the *target*. A link goes one way: to follow references in both directions, each database needs a link to the other.
+The database that holds the link is the *source*, the one it points to is the *target*. Creating one links the two databases in both directions, unless you ask for one only.
 
 WARNING: This is the first version of the feature. Read the <<database-links-limitations,limitations>> before you design a data model around it: some patterns return fewer rows than the same graph kept in one database, with no error.
 
@@ -32,27 +32,36 @@ The numeric Cypher `id()` of a linked record is negative. The one of a local rec
 
 [source,sql]
 ----
-CREATE DATABASE LINK catalog TO products;
+CREATE DATABASE LINK TO products;
 ----
 
 The answer holds the number of the link (`id`), the first number of the RIDs that go through it. `SELECT FROM schema:databaseLinks` lists the links, and <<sql-drop-database-link,`DROP DATABASE LINK`>> removes one. See <<sql-create-database-link,`CREATE DATABASE LINK`>> for the syntax and the permissions.
 
-Creating a link writes nothing in the target database: the link, and its number, are saved in the schema of the source only, and replicated with it in a cluster. *Each database has its own links*, and they can be different: `orders` can call `products` `catalog` and use number 1, while `products` calls `orders` `sales` and uses number 3. The numbers do not have to match, because a RID that goes from one database to the other is translated. To start a query from either database, create a link in each of them.
+The command adds a link to `products` in the current database, and one back to the current database in `products`. *Each database has its own links*, saved in its schema and replicated with it in a cluster. The numbers of the two do not have to match, because a RID that goes from one database to the other is translated: `orders` can use number 1 for `products`, and `products` number 3 for `orders`.
+
+With `UNIDIRECTIONAL` nothing is written in the target:
+
+[source,sql]
+----
+CREATE DATABASE LINK TO products UNIDIRECTIONAL;
+----
+
+Use it when only the current database follows the references, and its edges into the target are of `UNIDIRECTIONAL` types. It needs no permission on the schema of the target, and keeps the target as fast as it was: see <<database-links-performance,performance>>. It fits a catalog that many databases point to.
 
 A link finds the other database by name:
 
 * A copy of a database under another name keeps the links of the original, so it reads the same targets. They have no link to the copy: deleting vertices and edges in the copy, or checking it, changes nothing in them.
 * After renaming a database, the links to it no longer find it: create them again with the new name. They get a new number, so the edges created before are not followed.
 
-In Studio, the *Links* tab of a database lists its links, creates them, optionally with the one in the opposite direction, and drops them.
+In Studio, the *Links* tab of a database lists its links, creates them, in both directions or in one only, and drops them.
 
 From Java, `DatabaseLinks.newRID()` builds the RID of a linked record:
 
 [source,java]
 ----
-DatabaseLinks.create(orders, "catalog", "products");
+DatabaseLinks.create(orders, "products");   // in both directions, createUnidirectional() for one only
 
-RID bike = DatabaseLinks.newRID(orders, "catalog", bikeInProducts.getIdentity());   // #1:12:0
+RID bike = DatabaseLinks.newRID(orders, "products", bikeInProducts.getIdentity());   // #1:12:0
 ----
 
 [[database-links-edges]]
@@ -63,18 +72,15 @@ An edge is stored in the database of its source vertex. What the other database 
 [cols="1,2,2",options="header"]
 |===
 |Edge type|What is written|Needs
-|Bidirectional (the default)|The edge in the source database, and a pointer to it in the vertex of the target. The edge is found from both ends, in either database|A link in each direction, and the permission to update the target vertex
+|Bidirectional (the default)|The edge in the source database, and a pointer to it in the vertex of the target. The edge is found from both ends, in either database|A link in each direction, the default, and the permission to update the target vertex
 |`UNIDIRECTIONAL`|The edge in the source database, nothing in the target|A link from the source to the target
 |===
 
 [source,sql]
 ----
 -- in orders
-CREATE DATABASE LINK catalog TO products;
--- in products
-CREATE DATABASE LINK sales TO orders;
+CREATE DATABASE LINK TO products;
 
--- in orders
 CREATE EDGE TYPE Contains;
 CREATE EDGE Contains FROM #3:0 TO #1:12:0;
 ----
@@ -151,10 +157,10 @@ A query can go through any number of databases, and come back to the first one. 
 [source,sql]
 ----
 -- in orders
-CREATE DATABASE LINK catalog TO products;
-CREATE DATABASE LINK makers TO makers;
+CREATE DATABASE LINK TO products;
+CREATE DATABASE LINK TO makers;
 -- in products, whose edges point to makers
-CREATE DATABASE LINK makers TO makers;
+CREATE DATABASE LINK TO makers;
 ----
 
 [source,cypher]
@@ -162,7 +168,7 @@ CREATE DATABASE LINK makers TO makers;
 MATCH (o:Order)-[:Contains]->(p)-[:MadeBy]->(m) RETURN o.name, p.name, m.name
 ----
 
-The link numbers do not have to match: the RIDs of the answer always use the numbers of the starting database, so a record has the same RID whatever way the query reached it. To start from any of the databases, link each of them to all the others.
+The link numbers do not have to match: the RIDs of the answer always use the numbers of the starting database, so a record has the same RID whatever way the query reached it. To start from any of the databases, link every pair of them, as the example does.
 
 The incoming edges of a linked vertex are searched in all the databases linked from the starting one that have a link to the vertex's database. A database the user has no access to is left out. If one of them is not open the query fails. Path searches (`shortestPath`, `allShortestPaths`) search them for the local vertices too.
 
@@ -210,7 +216,7 @@ A linked record cannot be changed or deleted through a link. Neither can an edge
 
 * A `LIGHTWEIGHT` edge type has to be `UNIDIRECTIONAL` too, to cross a link.
 * A vertex with incoming edges from another database cannot be moved to another type or bucket, and its label cannot be changed in openCypher. Delete those edges, make the change, and create the edges again.
-* Without a link back, creating an edge of a bidirectional type is refused. After one of the two links is dropped, the edges that use it can still be deleted, on both sides if the other database is open, or only here if it is not. Creating the link again makes them work as before.
+* Without a link back, creating an edge of a bidirectional type is refused. `DROP DATABASE LINK` removes the link of the current database only. After one of the two links is dropped, the edges that use it can still be deleted, on both sides if the other database is open, or only here if it is not. Creating the link again makes them work as before.
 
 ===== Links hold physical positions
 
@@ -238,7 +244,8 @@ A query started in `a` that reaches `c` through `b` needs a link from `a` to `c`
 ===== Graph algorithms and performance
 
 * Graph algorithms work on the vertices of one database. One that meets a linked vertex fails: restrict the relationship types to the local ones.
-* A database with links does not use its <<graph-olap,Graph Analytical Views>>, nor most of the shortcuts that count edges without reading them, because neither knows the linked vertices. Queries that relied on them are slower, also when they stay in the source database.
+[[database-links-performance]]
+* A database with links does not use its <<graph-olap,Graph Analytical Views>>, nor most of the shortcuts that count edges without reading them, because neither knows the linked vertices. Queries that relied on them are slower, also when they stay in one database. This holds for both databases when they are linked in both directions.
 
 ===== Clients
 
