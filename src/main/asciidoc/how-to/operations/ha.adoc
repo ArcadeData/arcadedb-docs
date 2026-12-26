@@ -876,6 +876,13 @@ _(Since v26.12.1.)_ When a server applies a database drop but its filesystem ref
 
 _(Since v26.12.1.)_ A replica forwards a statement to the leader over HTTP/1.1, so the replica's client gets the answer however long the statement runs on the leader, as when the statement is sent to the leader directly. Before v26.12.1 the forward used HTTP/2, and the leader closed the connection `arcadedb.network.socketTimeout` (30 s by default) into any longer statement, such as a `CHECK DATABASE` on a large database: the client got `500` with `java.io.EOFException: EOF reached while reading` while the leader kept running the statement, and a retry ran it again (issue #12442).
 
+[[ha-forwarded-row-limits]]
+===== Rows returned by a command forwarded to the leader
+
+_(Since v27.1.1.)_ A command a replica forwards for a caller that is not an HTTP client (the Java API, Bolt, the PostgreSQL protocol, gRPC) is not cut at <<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> (20,000 rows by default). It returns up to the leader's <<setting-table,`arcadedb.server.httpQueryMaxResultRows`>> rows (1,000,000 by default), or all of them when that setting is `-1` or `0`. A longer result is cut there: the write is applied in full, the caller gets no flag, and the replica logs a warning, at most once every five minutes for each database. A command whose own `LIMIT` is above the ceiling is refused and writes nothing. Both nodes hold the returned rows in memory, so lower the ceiling if that is too much for the heap. Before v27.1.1, and until the leader is upgraded during a rolling upgrade, these callers receive at most the default limit, with no error, while a write still applies to every matching record (issue #15996).
+
+HTTP clients are not affected by this change. A command an HTTP client sends to a replica without an `X-Request-Id` header is still cut at the default limit there, even when the request asks for a higher `limit`. To get more rows, send the request to the leader.
+
 [[ha-forwarded-client-errors]]
 ===== A write the leader refuses as a client error, sent through a replica
 
