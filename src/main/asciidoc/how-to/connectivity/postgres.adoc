@@ -206,6 +206,24 @@ simple protocol the connection stays usable; on the extended protocol it is clos
 not fit. A statement text that is not terminated within its message still gets `08P01`. A statement of up to 32767 bytes
 is accepted whatever the value of the setting, and the names of prepared statements and portals keep their limit of 32 KiB.
 
+[[postgres-memory]]
+_Since v27.1.1_, what a connection holds in memory counts against the heap budget the running queries share,
+`arcadedb.queryMaxHeapRAM` (see <<setting-table,Settings>>):
+
+* the rows read ahead of the client and the portals, until the last row is sent or the portal, the transaction block or
+the connection ends;
+* the prepared statements, until they are closed (`Close`, `DEALLOCATE`, `DISCARD ALL`), replaced, or the connection ends.
+An idle connection keeps the memory of its prepared statements, so size a driver's statement cache with that in mind.
+
+What does not fit is refused and the connection stays usable: with SQLSTATE `54000` (`program_limit_exceeded`) when it is
+larger than the whole budget or than a fixed limit, and with `53200` (`out_of_memory`) when other queries hold the budget.
+Neither is a code drivers retry on their own, because a write outside a `BEGIN` block can already be committed when its
+answer is refused: check before running it again. A `COMMIT`, `ROLLBACK` or `DISCARD` is let through also when the budget
+is full, up to 64 KB of them per connection.
+
+Two fixed limits apply: a row can be up to 512M characters (bytes, for binary values) and, when the budget is disabled, a
+single list, map or record up to 100 million characters.
+
 ===== System catalog and schema introspection
 
 Queries against `pg_catalog` and `information_schema` - the ones a client's driver sends to
@@ -421,7 +439,7 @@ default and no longer needs `adbc.postgresql.use_copy=false`.
 The option list (`FORMAT`, `DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`, `FORCE_QUOTE`, `ENCODING`) and the
 older keyword spelling (`BINARY`, `CSV HEADER`, `DELIMITER AS`, `NULL AS`, `QUOTE AS`, `ESCAPE AS`,
 `FORCE QUOTE`) are both accepted, with the same restrictions PostgreSQL applies to their combinations. The output
-is always UTF-8.
+is always UTF-8. The `NULL` marker can be up to 1024 characters _(since v27.1.1)_.
 
 The exported columns are fixed before the first row goes out, the way `RowDescription` fixes them for a query. For
 a whole type they are every property the type declares, inherited ones included, plus whatever a sample row adds on

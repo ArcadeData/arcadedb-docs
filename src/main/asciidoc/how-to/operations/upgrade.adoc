@@ -18,8 +18,22 @@ A request field read as an integer, such as `k`, `limit`, `efSearch` or `timeout
 
 *Action:* send a value within the documented limits of the field. A client that sends a very large number to mean "everything" must send the documented maximum instead.
 
+[[upgrade-half-written-edges]]
+[discrete]
+====== 27.1.1 - A failed `newEdge()` or `moveToType()` can no longer be committed
+
+When `newEdge()`, `newEdges()` or `moveToType()` failed after writing a part of its work, an application that caught the error and committed stored that part, for example an edge that only one of its two vertices knew about. The commit is now refused with a `TransactionException` (issue #16036). An update of a record that another transaction deleted is now refused by `save()`, no longer by the commit, with the same retryable `ConcurrentModificationException` (issue #16033).
+
+*Impact:* code that catches an error of these methods and then commits now fails at the commit. Code that expects the conflict on a deleted record only from `commit()` now receives it from `save()`.
+
+*Action:* roll back after such an error and run the transaction again. `database.transaction(...)` rolls back when the error leaves its block, and retries the conflict. See <<half-written-edges,Transactions>>.
+
 [[upgrade-user-statements]]
 [discrete]
+====== 27.1.1 - `vector.rerank()`, `vector.boost()` and `vector.discover()` no longer rank a NaN score first
+
+A score that is not a number (NaN) sorted above every number, so such a candidate took the first place and, with a small `k` or `limit`, could be the only row returned (issue #15786). Now `vector.rerank()` and `vector.discover()` drop a NaN-scored candidate, and `vector.boost()` returns it after every row with a numeric score. `vector.rerank()` also refuses a query vector holding a NaN or infinite element, where it used to return rows scored NaN. See <<vector-rerank-ext,vector.rerank()>>.
+
 ====== 27.1.1 - The openCypher user statements are for the server administrator
 
 `SHOW USERS`, `CREATE USER`, `ALTER USER` and `DROP USER` follow the same rule as the `/api/v1/server/users` routes: on a server they are for `root`. They needed the `updateSecurity` permission before. `SHOW CURRENT USER` is unchanged.
@@ -27,6 +41,15 @@ A request field read as an integer, such as `k`, `limit`, `efSearch` or `timeout
 *Impact:* a user other than `root` is refused, whatever its groups. The statements are also refused inside a function or a trigger, whoever calls or fires it. A script no longer reaches the members of `database.getSecurity()`. On a replica server, a function or a trigger cannot run a script command that would be forwarded to the leader.
 
 *Action:* manage the users as `root`. In a script that `root` runs, replace the calls on `database.getSecurity()` with `database.command('opencypher', 'CREATE USER ...')`. See <<cypher-show-users,Cypher User Management>>.
+
+[discrete]
+====== 27.1.1 - `DatabaseFactory.open()` refuses a directory that holds no database
+
+Opening a directory that exists but holds no database, such as an empty one, created database files in it in the default read-write mode (issue #14365). It now throws `DatabaseNotFoundException`, as for a path that does not exist, and writes nothing.
+
+*Impact:* embedded code that relied on `open()` to create a database in an existing directory fails.
+
+*Action:* call `create()` when `exists()` returns `false`. See <<factoryopen,open()>>.
 
 [discrete]
 ====== 27.1.1 - The line protocol write refuses a `Content-Encoding` other than gzip with `415`
@@ -45,6 +68,33 @@ A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement en
 *Impact:* a statement doing a very large number of label changes can now be refused by the budget. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
 
 *Action:* none for most installations. If a label change is refused, split the statement into smaller ones, or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
+[discrete]
+====== 27.1.1 - Texts and lists built by expressions count against the query memory limits
+
+The texts and lists that SQL and openCypher expressions, `LET` variables and text and list functions build count against `arcadedb.queryMaxHeapRAM` from 64KB or 8192 elements on, and lists also against `arcadedb.queryMaxHeapElementsAllowedPerOp` from 8192 elements on. A single text built by an expression can be up to 100 million characters. No new setting is involved.
+
+*Impact:* a query that builds a text or list larger than these limits allow fails with a query error. The limit on the length of a single text applies also when the heap budget is disabled.
+
+*Action:* none for most installations. If a query is refused by a setting, raise it when the heap allows, or build smaller values, for example by returning the elements as separate rows. See <<setting-table,`queryMaxHeapRAM`>>.
+
+[discrete]
+====== 27.1.1 - HTTP and MCP answers count against the query memory budget while they are built
+
+The rows of a buffered HTTP answer count against `arcadedb.queryMaxHeapRAM` while their JSON is built, no longer only once it is complete. The answers of the MCP tools and of the `/api/v1/vector` search endpoints now count against the same budget until they have been sent. When the budget is disabled, the JSON of a single value is limited to 100 million characters. `arcadedb.command.timeout` also covers the time spent building a buffered HTTP answer.
+
+*Impact:* an MCP call or a vector, hybrid or full-text search whose answer does not fit the budget is refused, and a command whose answer takes long to build can now reach its timeout. The vector and hybrid searches report a timeout or a memory refusal as such, no longer as an invalid search expression.
+
+*Action:* none for most installations. If an answer is refused or times out, ask for fewer rows or properties, or raise `arcadedb.queryMaxHeapRAM` or `arcadedb.command.timeout`. See <<http-answer-memory,Memory taken by an answer>>.
+
+[discrete]
+====== 27.1.1 - What a Postgres connection holds counts against the query memory budget
+
+The rows a Postgres connection holds until they are sent, its portals and its prepared statements count against `arcadedb.queryMaxHeapRAM`. A row is limited to 512M characters, and the `NULL` marker of a `COPY` to 1024 characters. When the budget is disabled, a single list, map or record is limited to 100 million characters. No new setting is involved.
+
+*Impact:* a result, a row or a value that does not fit is refused with SQLSTATE `54000`, or `53200` when other queries hold the budget, and the connection stays usable. In a simple query of several statements outside a `BEGIN`, the writes are committed after the rows of the last statement, not before them.
+
+*Action:* none for most installations. If a result is refused, fetch it in chunks, ask for fewer rows or columns, or raise `arcadedb.queryMaxHeapRAM` when the heap allows. Close the prepared statements an application no longer uses. See <<postgres-memory,Memory held by a connection>>.
 
 [[upgrade-index-key-too-big]]
 [discrete]
@@ -305,6 +355,15 @@ A string method (`toUpperCase()`, `toLowerCase()`, `trim()`, `length()`, `charAt
 *Action:* recompute a `hash()` that was stored for a `BINARY` or an array value. A query on a `String` value needs no change.
 
 [discrete]
+====== 27.1.1 - A MongoDB aggregation evaluates a computed value once
+
+Over the MongoDB protocol, an aggregation stage whose expression answered a document evaluated its fields a second time, and a `let` variable of a `$lookup` was evaluated again when read, so a stored string such as `"$t"` was answered as the value of the field `t`, and one such as `"$$foo"` failed the command (issue #15687). Values are now evaluated once, as in MongoDB. Three related behaviors of `$addFields` and `$lookup` follow MongoDB too: the expressions of an `$addFields` read the document the stage is given, not the fields the same stage adds; a computed document replaces the field instead of being merged into it; and a `let` variable with no value is read as a missing value instead of failing the command. The stages in the `pipeline` of a `$unionWith` are not changed. See <<mongodb-query-language,MongoDB Query Language>>.
+
+*Impact:* a pipeline that read, in an `$addFields`, a field added by the same stage, or that relied on a computed document being merged into the existing one, answers differently.
+
+*Action:* add the dependent field in a second `$addFields` stage. To keep the old fields of a document, set them with a document written in the stage, or with `$mergeObjects`.
+
+[discrete]
 ====== 27.1.1 - A MongoDB unique index keys each element of an array
 
 A unique index made with `createIndexes` over the MongoDB protocol took an array as one value, so `{ a: [1, 2] }` and `{ a: 2 }` could both be stored (issue #12073). It now keys each element, as MongoDB does. An index built by 26.12.1 is converted on the collection's first insert or upsert, or when `createIndexes` is sent again for it: a one-time pass over the documents, logged at `INFO`, while other writes to the collection wait. If the stored documents hold duplicates under the new rule, or parallel arrays, the old index is kept, a warning is logged and arrays are still compared as one value. See <<mongodb-protocol-indexes,Index management>>.
@@ -415,6 +474,25 @@ The database-level access of a user (`updateSecurity`, `updateSchema` and `updat
 *Impact:* a user who lost a database-level access only because a group without one was listed after the group that grants it now has it. Nothing is taken away from anyone. If you relied on that order to keep a user from changing the schema, the security or the database settings, the user can now do so.
 
 *Action:* review the users that belong to several groups of a database. If one of them must not have an access that one of its groups grants, take the user out of that group, or move it to a group that does not grant it. See <<groups-several,Groups>>.
+
+[[upgrade-server-command-keyword]]
+[discrete]
+====== 27.1.1 - A server command is recognized only when its keyword is written in full
+
+The commands of `POST /api/v1/server` were recognized by how their text started, and the rest was read as the argument (issue #15052). `create databases foo` created a database named `s foo`, `drop databases` dropped a database named `s` if there was one, and `set server settings k v` stored a setting named `s`. The keyword of a command must now be followed by a space (or other whitespace) or end the text. `create user{...}`, with the JSON object attached to the keyword, is still accepted, and commands are still case insensitive.
+
+*Impact:* a command with a plural, a typo or punctuation attached to its keyword, such as `drop databases`, `create database1` or `shutdown;`, is answered `400` with `Server command not valid` and changes nothing.
+
+*Action:* check the scripts that send server commands. If one of them may have sent such a command before the upgrade, also check the list of databases and the server settings for names you did not intend. See <<http-servercommand,Send server command>>.
+
+[discrete]
+====== 27.1.1 - A failed `EXPORT DATABASE` keeps the previous export and leaves no partial file
+
+An export is now written to a temporary file next to the target and takes its name only when it is complete (issue #15976). Before, an export that failed left an incomplete file, and with `overwrite = true` it had already destroyed the previous one.
+
+*Impact:* with `overwrite = true`, a target that is a symbolic link is replaced by the new file instead of being written through. An overwrite that skips records it cannot write reports an error and keeps the previous export. An overwrite fails when the server is not allowed to give the new file the owner, the group and the permissions of the old one. While an export with `overwrite = true` runs, the disk holds both the old and the new file.
+
+*Action:* if you export through a symbolic link, export to the real location instead. If the export file belongs to another user, change its owner to the user that runs the server. Make sure the disk has room for a second copy of the export. See <<sql-export-atomic-file,`EXPORT DATABASE`>>.
 
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added
