@@ -48,6 +48,8 @@ CREATE DATABASE LINK TO products UNIDIRECTIONAL;
 
 Use it when only the current database follows the references, and its edges into the target are of `UNIDIRECTIONAL` types. It needs no permission on the schema of the target, and keeps the target as fast as it was: see <<database-links-performance,performance>>. It fits a catalog that many databases point to.
 
+A link in both directions changes the schema of both databases, so it cannot be created from inside another schema change, such as `Schema.bulkChange()` in Java. Create it outside, or one direction at a time with `UNIDIRECTIONAL`.
+
 A link finds the other database by name:
 
 * A copy of a database under another name keeps the links of the original, so it reads the same targets. They have no link to the copy: deleting vertices and edges in the copy, or checking it, changes nothing in them.
@@ -103,6 +105,8 @@ If the server stops between the two, the commit is completed when both databases
 
 Changing an edge across a link can fire triggers in both databases, for example when deleting a vertex deletes an edge stored in the other one. In each database they run with the permissions of the user who commits. No trigger runs when the engine completes an interrupted commit.
 
+If a trigger or a listener of the other database prevents the linked record from being read, the change is refused with an error and nothing is written in either database. The record is there, so it is not skipped as a missing one is.
+
 * While a commit is being completed, for a moment another transaction can see an edge from one side only.
 * This covers a crash of the server process. A power failure, or a crash of the operating system, can also lose the last commits of one of the databases when <<wal-flush-durability,`arcadedb.txWalFlush`>> is 0, and the two sides of an edge can then disagree. Set it to 1 or 2 if you need this guarantee.
 
@@ -119,7 +123,7 @@ Changing an edge across a link can fire triggers in both databases, for example 
 |A vertex knows an edge of another database that no longer exists|It is removed from the incoming edges of the vertex
 |===
 
-The result has four counters: `linkedEdgesChecked`, `linkedEdgesNotChecked`, `brokenLinkedEdges` and `repairedLinkedEdges`. An edge is not checked, and never changed, when the other database is not open, the user has no access to it, or it has no link back.
+The result has four counters: `linkedEdgesChecked`, `linkedEdgesNotChecked`, `brokenLinkedEdges` and `repairedLinkedEdges`. An edge is not checked, and never changed, when the other database is not open, the user has no access to it, it has no link back, or a trigger or a listener prevents the record there from being read.
 
 Run the check on each of the linked databases: one run covers the edges stored in the database and the ones its vertices know. In a cluster, run it on the leader.
 
