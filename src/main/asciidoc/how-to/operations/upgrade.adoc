@@ -9,6 +9,56 @@ The migration is transparent and happens lazily on first open, so the only opera
 
 This section lists behavior changes that may require action when upgrading.
 
+[[upgrade-allowed-origins]]
+[discrete]
+====== 27.1.1 - Browser requests from pages of another origin are refused unless listed
+
+The HTTP and WebSocket API answers `403` to a request that a browser marks as sent by a page of another origin, with the `Origin` and `Sec-Fetch-Site` headers, unless that origin is listed in the new setting `arcadedb.server.httpAllowedOrigins`.
+
+*Impact:* a web application served from another host or port than ArcadeDB is refused when its pages call the server directly. Behind a reverse proxy that changes the `Host` header, Studio can be refused too. A plain link from another site to an address of the API can be refused even when the origin is listed. Studio opened directly on the server, `curl`, the drivers and the nodes of a cluster need no change.
+
+*Action:* list the origins as the address bar of the browser shows them, for example `-Darcadedb.server.httpAllowedOrigins=https://app.example.com,http://localhost:3000`. See <<setting-server,Settings>>.
+
+[[upgrade-definition-creator]]
+[discrete]
+====== 27.1.1 - SQL triggers and the refresh of a materialized view run with the permissions of their creator
+
+The body of a SQL trigger, and every refresh of a materialized view or a continuous aggregate, now run with the permissions their creator has at that moment, whoever fires the trigger or changes the source.
+
+*Impact:* the user who writes the record needs no permission on what the trigger body reads or writes, and the creator does, including the read permission on the type of the record. When the creator no longer exists, the operation that fires the trigger fails with a message naming the trigger and the user. A definition with no creator recorded, such as one made by an earlier version, works as before and is named once in the log. JavaScript and Java triggers, and embedded databases, are unchanged.
+
+*Action:* before you delete a user, drop the triggers and views they created and create them again as another user. To give an existing definition a creator, drop it and create it again. Do it after every node of a cluster runs 27.1.1: an older node that saves the schema drops the creator. See <<sql-triggers-creator,Permissions of the body>> and <<materialized-view-creator,Permissions of a refresh>>.
+
+[[upgrade-postgres-language-literals]]
+[discrete]
+====== 27.1.1 - PostgreSQL protocol: `{cypher}`, `{gremlin}` and `{mongo}` statements read `'...'` as PostgreSQL does
+
+A single-quoted literal in a statement of these languages is now read with the rules SQL statements already follow on this protocol: `''` is a quote, and a backslash is an ordinary character unless `standard_conforming_strings` is `off` or the literal is written `E'...'`.
+
+*Impact:* a hand-written `'\n'` is now a backslash and an `n`, and `'it\'s'` is a syntax error. Bound parameters are not affected. A `SET standard_conforming_strings` now applies from the next message, not to the statements that follow it in the same one.
+
+*Action:* write `E'\n'` and `'it''s'`, use a double-quoted string, or bind the value as a parameter. See <<postgres-string-literals,String literals>>.
+
+[[upgrade-gremlin-channelizer]]
+[discrete]
+====== 27.1.1 - The Gremlin Server accepts the WebSocket channelizer only
+
+A channelizer other than TinkerPop's `WebSocketChannelizer`, such as `HttpChannelizer`, `WsAndHttpChannelizer` or `UnifiedChannelizer`, now stops the server from starting in every mode. It already did in production mode.
+
+*Impact:* a development or test server configured with one of them does not start.
+
+*Action:* remove the `channelizer` entry of `gremlin-server.yaml` and the `gremlin.channelizer` setting. For Gremlin over HTTP, use the HTTP API: `POST /api/v1/command/{database}` with `"language": "gremlin"`. See <<gremlin-security,Gremlin security>>.
+
+[[upgrade-grpc-limits]]
+[discrete]
+====== 27.1.1 - gRPC limits on calls and idle connections
+
+A gRPC connection can have 1000 calls open at the same time (`arcadedb.grpc.maxConcurrentCallsPerConnection`), and one without calls is closed after 10 minutes. The request of an administrative, health or reflection call has 30 seconds to arrive, and the number of these requests arriving at the same time is limited, in total and for each client address.
+
+*Impact:* the calls over 1000 on one connection wait for another to end. A request that takes too long to arrive ends with `DEADLINE_EXCEEDED`, and one over the limit with `RESOURCE_EXHAUSTED`. Clients behind the same proxy count as one address. Data calls and long streams have no new time limit, and gRPC clients open a closed connection again at their next call.
+
+*Action:* none for most installations. An application with more than 1000 calls open on one connection can raise the setting or use more connections. See <<grpc-settings,gRPC settings>>.
+
 [discrete]
 ====== 27.1.1 - A JSON number too big for an integer is refused
 
