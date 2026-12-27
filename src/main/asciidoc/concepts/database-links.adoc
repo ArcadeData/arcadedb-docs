@@ -103,7 +103,7 @@ A transaction that writes edges on both sides commits in all the databases invol
 
 If the server stops between the two, the commit is completed when both databases are open again. The information needed is kept in records of the type `DatabaseLinkPending`, created with the first link. They are deleted by the commits that follow. Only the engine writes them: on a server no user can write, change or drop this type, whatever the permissions, and `EXPORT DATABASE` leaves it out.
 
-Changing an edge across a link can fire triggers in both databases, for example when deleting a vertex deletes an edge stored in the other one. In each database they run with the permissions of the user who commits. No trigger runs when the engine completes an interrupted commit.
+Changing an edge across a link can fire triggers in both databases, for example when deleting a vertex deletes an edge stored in the other one. In each database a SQL trigger runs with the permissions its <<sql-triggers-creator,creator>> has there, and one with no creator recorded, or in another language, with the permissions of the user who commits. No trigger runs when the engine completes an interrupted commit.
 
 If a trigger or a listener of the other database prevents the linked record from being read, the change is refused with an error and nothing is written in either database. The record is there, so it is not skipped as a missing one is.
 
@@ -123,7 +123,7 @@ If a trigger or a listener of the other database prevents the linked record from
 |A vertex knows an edge of another database that no longer exists|It is removed from the incoming edges of the vertex
 |===
 
-The result has four counters: `linkedEdgesChecked`, `linkedEdgesNotChecked`, `brokenLinkedEdges` and `repairedLinkedEdges`. An edge is not checked, and never changed, when the other database is not open, the user has no access to it, it has no link back, or a trigger or a listener prevents the record there from being read.
+The result has four counters: `linkedEdgesChecked`, `linkedEdgesNotChecked`, `brokenLinkedEdges` and `repairedLinkedEdges`. An edge is not checked, and never changed, when the other database is not open, the user has no access to it, it has no link back, or the record there cannot be read, because the user has no read permission on its type or because of a trigger or a listener. The result then does not tell whether the record exists.
 
 Run the check on each of the linked databases: one run covers the edges stored in the database and the ones its vertices know. In a cluster, run it on the leader.
 
@@ -155,6 +155,8 @@ g.V().hasLabel('Order').out('Contains').out('Has').values('name')
 ----
 
 The target is read with the permissions the same user has there. A user with no access to the target database is refused.
+
+The body of a SQL trigger and the refresh of a materialized view, which run with the permissions of their <<sql-triggers-creator,creator>>, read the target with the permissions the creator has there. The user who fires the trigger or starts the refresh needs no access to the target.
 
 If the target database is not open, the query fails. If only the target record is missing, it is skipped, as a deleted vertex is.
 
@@ -235,6 +237,11 @@ Create the edges again after rebuilding the target. This includes dropping a lin
 `EXPORT DATABASE` leaves out the edges into other databases, and reports how many as `linkedEdges`. Link properties that point to other databases are empty after the import. The links themselves are not exported: a database keeps its own when it imports a file, and a new one has none.
 
 The target of a `UNIDIRECTIONAL` edge is checked when the edge is created, but not at commit, and deleting it later leaves the edge behind, as nothing in the target knows about it.
+
+[[database-links-earlier-versions]]
+===== Earlier versions cannot open the database
+
+A database that has, or had, links must not be opened with a version earlier than v27.1.1, which would read the RIDs of linked records as other records. Dropping the links is not enough, as the edges and properties that use them stay. Back up the databases before creating the first link if you may need to go back.
 
 [[database-links-ha]]
 ===== In a cluster
