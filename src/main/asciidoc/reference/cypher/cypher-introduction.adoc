@@ -151,8 +151,16 @@ The native OpenCypher implementation includes a cost-based query optimizer that:
   `WHERE` equality or `IN` list. The written order is kept for an `OPTIONAL MATCH`, a path variable, a variable-length
   hop, a relationship with no type or of a `UNIDIRECTIONAL` type, a non-unique key and a first node that has a label or
   a condition. The rows of a `MATCH` without `ORDER BY` can come in a different order
-* Drives a single-hop relationship pattern from the edge type's own index when the `WHERE` clause pins the
-  relationship's indexed properties and neither endpoint is selective, e.g.
+* Plans a fixed-length relationship with an inline property map or its own `WHERE`, as in `+-[r:R {w: 1}]->+` or
+  `+-[r:R WHERE r.w > a.id]->+`, in statements that read and in statements that write _(since v27.1.1, issue #16133)_.
+  Before, one such relationship kept the whole `MATCH` off the optimizer. A property map can also start the plan from
+  the relationship's index or type, as the same condition in the `WHERE` clause does. In a pattern of more than one
+  hop, a map does not do so when a condition narrows the node the plan would start from, or when a `LIMIT` stops the
+  walk early, unless the map pins a whole `UNIQUE` key. The plan is still step by step when the filter reads a name
+  that another part of the same pattern binds, when the map is a whole parameter (`+-[r $props]->+`), and for
+  `OPTIONAL MATCH`, path variables and quantified paths
+* Drives a single-hop relationship pattern from the edge type's own index when the `WHERE` clause or an inline property
+  map pins the relationship's indexed properties and neither endpoint is selective, e.g.
   `MATCH ()-[t:TRANSFER]->() WHERE t.transactionId IN ['A', 'B'] RETURN t`. An equality, an `IN` list or an
   `OR` of equalities on the same property all qualify, and a leading prefix of a composite index is enough:
   with an index on `(transactionId, date)`, filtering `transactionId` alone walks that prefix of the index
