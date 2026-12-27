@@ -217,12 +217,17 @@ The native OpenCypher implementation includes a cost-based query optimizer that:
   can fail, such as `1 / 0`, can fail on a row the written order would have skipped. A `c.property = expression`
   conjunct over an indexed
   property seeks the index once per row of the other part (`IndexNestedLoopJoin` in the plan), which holds nothing in
-  memory; any other `left = right` conjunct is answered by a hash join (`ValueHashJoin`). Only parts nothing relates
+  memory while the index answers every row; any other `left = right` conjunct is answered by a hash join (`ValueHashJoin`). Only parts nothing relates
   are crossed (`CartesianProduct`). The rows a join buffers count against
   <<settings-sql,`arcadedb.queryMaxHeapElementsAllowedPerOp`>> and reserve their heap from the budget all the running
   queries share, `arcadedb.queryMaxHeapRAM`, and past a few thousand rows a query that only reads, or
   only adds entities (`CREATE`, `MERGE` without `SET` actions), holds them by record identity rather than in full
   (`[compact buffer]` in the plan)
+* Reads a label at most a few times when an index join meets values its index cannot look up, such as a FLOAT against a
+  DOUBLE property with a hash index _(since v27.1.1, issue #16132)_. The first such row reads the label; from the second
+  one on, a statement that writes nothing reads it into a table keyed by the join value, which serves the following rows.
+  The table counts against the two memory limits above: past them the query does not fail, it reads the label for each of
+  those rows, as a statement that writes always does
 
 For best performance:
 
