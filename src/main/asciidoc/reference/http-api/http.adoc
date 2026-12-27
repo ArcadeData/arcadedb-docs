@@ -1782,6 +1782,8 @@ The `202` means the command was accepted, not that it is committed: an async wor
 `arcadedb.asyncTxBatchSize` operations have piled up or when it has had nothing to run for half a second. _(Since v26.12.1; before, a
 lone command stayed uncommitted, invisible to other requests and lost with a server that stopped without a clean close, until the batch
 filled or the database closed.)_
+A command that fails after the `202` is reported in the server log only. On an HA cluster this includes a command refused when it runs
+because the server's copy of the database was <<ha-quarantine,quarantined>> or is being replaced _(since v27.1.1)_.
 
 Responses:
 
@@ -2689,6 +2691,7 @@ Responses:
 * https://httpstatuses.io/401[`401`] invalid credentials
 * https://httpstatuses.io/403[`403`] the user cannot access the database, or lacks a permission the load needs, such as `createRecord` on an edge type or `updateRecord` on a vertex type the edges connect (see <<groups,Groups>>); the records committed before the refusal *stay loaded*
 * https://httpstatuses.io/409[`409`] _(since v26.12.1)_ another batch load is already running on the database (`"error": "A GraphBatch load is already in progress on this database"`, `"exception": "com.arcadedb.exception.GraphBatchInProgressException"`). A database accepts one batch load at a time, and nothing of the refused load ran. No `Retry-After` is sent, because the server cannot know when the other load ends: send the load again once it has finished. Before v26.12.1 the same refusal answered `500` `"Internal error"`
+* https://httpstatuses.io/409[`409`] with `"exception": "com.arcadedb.exception.DuplicatedKeyException"`: the load holds a duplicate, such as an edge of a `LIGHTWEIGHT UNIQUE` type that the source vertex already has _(checked against the stored edges since v27.1.1)_; the records committed before the refusal *stay loaded*
 * https://httpstatuses.io/413[`413`] the body exceeds `server.httpBodyContentMaxSize`; the load is cut short and the records loaded before the cut *stay loaded*
 * https://httpstatuses.io/503[`503`] / https://httpstatuses.io/504[`504`] the request could not be forwarded (for example from a follower to the leader); the records loaded before the failure *stay loaded*
 * https://httpstatuses.io/504[`504`] with `"exception": "com.arcadedb.exception.TransactionOutcomeUnknownException"`: a follower forwarded the load to the leader and lost the connection before the leader answered, or the leader did not answer within `ha.proxyBatchReadTimeout`. The leader may have applied the batch, in whole or in part. Check what was stored before resending it _(since v26.12.1: these cases answered an untyped `503`, or an untyped `504` on the timeout)_. A follower that cannot connect to the leader at all still answers an untyped `504` "Cannot connect", and a TLS handshake failure an untyped `503`: in both cases the load never left the follower
