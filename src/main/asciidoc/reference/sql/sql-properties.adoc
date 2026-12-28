@@ -55,6 +55,7 @@ The value is an *SQL expression*, evaluated once per new record, not a literal: 
 The expression is compiled and validated when the property is declared, so a malformed one is rejected right there rather than silently producing garbage on every record.
 A default written with literals only (a string, a number, a boolean, `null`, or arithmetic over them) is also converted to the property's type at that moment, and refused when the conversion fails, e.g. `INTEGER (default 'dflt')` or `DATE (default 'notadate')`; the property keeps the default it had. A default that calls a function, such as `sysdate()`, is still evaluated per record. _(Since v26.12.1: earlier versions accepted such a default and then refused every new record of the type.)_ A database that already holds one still opens with a warning in the server log, and `ALTER PROPERTY ... DEFAULT` repairs it.
 A default that evaluates to `null` fills in nothing, which makes it equivalent to declaring no default at all - see the note below.
+_(Since v27.1.1)_ On a server, a default that runs a query, a function or a method (`sysdate()` and `uuid()` included), or reads another record, is evaluated with the permissions of the user who defined it. See <<sql-property-default-creator,Permissions of a Default>>.
 _(Since v27.1.1, issue #14767)_ The default applies to an embedded document of the type too.
 An embedded document created by a write (an `INSERT` or `UPDATE` that gives a whole embedded value such as `a = {"@type": "Addr"}`, a batch or gRPC write, `newEmbeddedDocument()` in the Java API) takes the default of every property it does not carry when its owner is saved, as a record does, so a `mandatory` property with a default no longer refuses an embedded document that leaves it out. A property set to `NULL` on purpose stays `NULL`.
 This holds for embedded documents held by a property declared as `EMBEDDED`, `LIST` or `MAP`, the ones the other constraints are checked on.
@@ -69,6 +70,16 @@ Controls compression of the value stored in the paired bucket: `none` (default) 
 ** `IF NOT EXISTS` If specified, create the property only if not exists. The statement returns one row
 either way, carrying a `created` flag: see <<sql-if-not-exists-result,the note on `IF NOT EXISTS` results>>.
 If a property with the same name already exists in the type, then no error is returned
+
+[[sql-property-default-creator]]
+*Permissions of a Default*
+
+_(Since v27.1.1)_ On a server, a default that runs a query, a function or a method (`sysdate()` and `uuid()` included), or reads another record (for example `(#1:0).name`), is evaluated with the permissions its creator has at that moment, whoever creates the record. Its creator is the user who last set it, with `CREATE PROPERTY`, `ALTER PROPERTY ... DEFAULT` or the Java API. Other defaults, such as a constant or arithmetic over constants, need no permission and are not affected.
+
+* The user who creates the record needs no permission on what the default reads. The creator does.
+* If the creator is deleted, a record that takes the default is refused with a message naming the property and the user. Set the default again with `ALTER PROPERTY ... DEFAULT` as another user.
+* A default defined by an earlier version has no creator recorded: it is evaluated with the permissions of the user who creates the record, and the log names it. Set it again with `ALTER PROPERTY ... DEFAULT` to give it a creator.
+* The creator is an optional field of the schema file that earlier versions ignore.
 
 IMPORTANT: The `hidden` attribute was *removed* and there is *no plan to reimplement it*.
 It is still accepted by the parser and stored in the schema so that existing scripts and databases keep working, but it no longer has any effect on queries: a property flagged as `hidden` is returned by `SELECT * FROM` exactly like any other property.
