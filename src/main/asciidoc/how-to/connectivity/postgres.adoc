@@ -181,7 +181,9 @@ A live cursor is a running statement until it is drained or its portal ends: it 
 Its `arcadedb.command.timeout` (or the session's `statement_timeout`) runs from the moment the query starts to its last
 fetch, including the time the client takes between two fetches, where PostgreSQL restarts `statement_timeout` for each
 `Execute`. An idle
-cursor does not hold a slot of `arcadedb.queryMaxConcurrent`: each fetch is admitted on its own. A write the same
+cursor does not hold a slot of `arcadedb.queryMaxConcurrent`: each fetch is admitted on its own. _(Since v27.1.1)_ A large
+fetch holds a slot while it produces each batch of rows, not while it writes it: one that finds no slot for its next batch
+fails with SQLSTATE `40001` after some of its rows, and the portal is closed. A write the same
 transaction makes between two fetches can be seen by the rows not fetched yet, unless the query sorts (`ORDER BY`
 reads every row on the first fetch).
 
@@ -460,6 +462,11 @@ whose columns only its rows can name (a schemaless type with no sample row, anot
 first, within that limit, exactly as a plain query is. The streamed form holds the query's cursor open for as long as
 the client reads, which is what a bulk export needs; where that is not wanted for every user of the wire, bound the
 query itself with a `WHERE` or a `LIMIT`, as `psql \copy` users do.
+
+_(Since v27.1.1)_ A `COPY ... TO STDOUT` holds a slot of the <<query-admission-gate,query admission gate>>
+(`arcadedb.queryMaxConcurrent`) while it produces each batch of rows, not while it writes it, so a client that reads
+slowly does not keep a slot. It takes a slot again, in the queue, before it produces the next batch, and one that finds
+none ends with SQLSTATE `40001` after some of its rows: run it again.
 
 Not supported, and refused with SQLSTATE `0A000` (`feature_not_supported`): the ingest direction `COPY ... FROM
 STDIN` (use `INSERT`, or the HTTP import API), and the server-side targets `COPY ... TO 'file'` and `COPY ... TO
@@ -803,6 +810,12 @@ SELECT pg_backend_pid();          -- this connection's process id, e.g. 1042
 SELECT pg_cancel_backend(1042);   -- stop what connection 1042 is running
 SELECT pg_terminate_backend(1042);-- stop it and close the connection
 ----
+
+_(Since v27.1.1)_ `pg_terminate_backend()` closes the connection at once, without waiting for a write in progress. A
+statement that sends its rows as it produces them (`COPY ... TO STDOUT`, a fetch from a <<postgres-streamed-portals,live
+cursor>>) and is stopped in the middle of a write, by a cancel request or `terminate query`, ends with an error and
+keeps its connection when the client is reading. When the write makes no progress for `arcadedb.network.socketTimeout`,
+the connection is closed.
 
 NOTE: Before v26.10.2 a cancel request closed the whole connection, and since every connection had the backend process
 id `0`, a cancel could reach a different connection than the one it was meant for. A client that relied on a cancel
