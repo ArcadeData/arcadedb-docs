@@ -135,6 +135,14 @@ The native OpenCypher implementation includes a cost-based query optimizer that:
   called or which operator they use. Two candidates of the same cost are decided by the order the query writes them in
   _(since v26.11.1)_
 * Uses range index scans for inequality predicates (`>`, `<`, `>=`, `<=`)
+* Plans a `MATCH` with a <<cypher-named-paths,named path>>, such as `p = (a)-[:R]->(b)`, like any other `MATCH`, also in an
+  `OPTIONAL MATCH` and in a subquery body _(since v27.1.1, issue #16159)_: the walk can start from either end or from the
+  middle, for example from a node an index finds, and the path still lists its nodes and relationships in the order the
+  pattern writes them. In a statement that only reads, a path that nothing reads costs the same as no path, except on an
+  `ACYCLIC` pattern. `shortestPath()`, quantified paths, a path or relationship variable an earlier clause bound, a filter
+  that joins a path to a separate pattern of the same `MATCH`, and the inline `WHERE` of a variable-length hop that reads
+  another variable of its pattern are still planned step by step. The rows of a `MATCH` without `ORDER BY` can come in a
+  different order than in earlier releases
 * Seeks the index for an `IN` over a list the statement computes from literals and parameters, such as `WHERE p.id IN range(100, 2000)`, `[1, 2] + [3]` or `[x IN range(1, 3) | x * 10]`, like it does for a list literal _(since v26.12.1)_. A computed list with more items than the label has vertices is answered by reading the label, so a long `range()` never costs more than a scan. A list that changes from row to row, or built with `rand()` or `date()`, keeps the filter
 * Starts a pattern that has a node with no label from the index of a labelled node _(since v26.12.1)_. In
   `MATCH (p:Person)-[:KNOWS]->(q) WHERE p.id < 500` the unlabelled `q` is reached through the relationship and `p` is
@@ -189,7 +197,7 @@ The native OpenCypher implementation includes a cost-based query optimizer that:
   answer is the one the full walk gives. It applies to one `MATCH` (not `OPTIONAL`) followed by `RETURN`, over a chain of
   two or more hops whose relationships and intermediate nodes have no variable and whose far end has one, when the
   `RETURN` is a `RETURN DISTINCT` without aggregations or aggregates only with `count`, `sum` or `avg` over `DISTINCT`
-  arguments and with `min` or `max`. A path variable, `SKIP`, `LIMIT`, `WITH` or a function such as `rand()` keeps the
+  arguments and with `min` or `max`. A path variable that is read, `SKIP`, `LIMIT`, `WITH` or a function such as `rand()` keeps the
   full walk. The plan shows it as `ExpandToDistinctEnds`
 * Looks up the far end of a single hop by a `UNIQUE` index when the `WHERE` clause keys it with an `IN` list (or an
   `OR` of equalities), e.g. `MATCH (a:Entity {id: $k})-[:RELATES_TO]->(b:Entity) WHERE b.id IN $list`, instead of
