@@ -1165,7 +1165,14 @@ An id is `q<n>-<instance>`: the instance part belongs to the server that issued 
 balancer sends to another server answers `not found` there rather than stopping a different statement. The text is
 truncated to 1024 characters, and the parameters are never listed. `protocol` names how the statement reached the
 server: `http`, `postgres`, `bolt`, `grpc`, `mongodb`, `redis`, `gremlin` (the Gremlin Server), `mcp` (a tool call of the
-MCP server) or `ws` (a chunk of a WebSocket insert session). Some entries carry more fields:
+MCP server) or `ws` (a chunk of a WebSocket insert session).
+
+_(Since v27.1.1)_ A command accepted for asynchronous execution (`"awaitResponse": false`) and each run of a
+<<periodic-jobs,background job>> are listed too, while queued or running, under an id of their own and with the user,
+protocol and tag of the statement that submitted them. Terminate them by that id: terminating the submitting statement
+does not reach them. A command terminated while queued never runs, and a terminated run ends its job.
+
+Some entries carry more fields:
 
 [%header,cols="1,3"]
 |===
@@ -1524,7 +1531,9 @@ The `elapsedMs` field indicates how many milliseconds have passed since the last
 Mints a long-lived API token (`at-` prefix) for a script or service. Root only. The plaintext token is returned once, in
 `result.token`, and is never shown again: the server keeps only its hash. On a cluster the request is forwarded to the
 leader and the token is replicated to every node. `GET /api/v1/server/api-tokens` lists the tokens and
-`DELETE /api/v1/server/api-tokens?token=<hash>` revokes one. Studio's <<studio-security-tokens,API Tokens>> panel uses the
+`DELETE /api/v1/server/api-tokens?token=<hash>` revokes one. _(Since v27.1.1)_ Revoking a token also stops the statements
+and background jobs started with it, as <<users-delete-running-work,deleting a user>> does. An expired token is cleared out when the next token is created or revoked, and what it still runs stops then.
+Studio's <<studio-security-tokens,API Tokens>> panel uses the
 same routes.
 
 URL Syntax: `/api/v1/server/api-tokens`
@@ -1791,6 +1800,7 @@ The `202` means the command was accepted, not that it is committed: an async wor
 `arcadedb.asyncTxBatchSize` operations have piled up or when it has had nothing to run for half a second. _(Since v26.12.1; before, a
 lone command stayed uncommitted, invisible to other requests and lost with a server that stopped without a clean close, until the batch
 filled or the database closed.)_
+_(Since v27.1.1)_ Until it ends, the command is listed by <<http-running-queries,`list queries`>>, which also allows stopping it.
 A command that fails after the `202` is reported in the server log only. On an HA cluster this includes a command refused when it runs
 because the server's copy of the database was <<ha-quarantine,quarantined>> or is being replaced _(since v27.1.1)_.
 
