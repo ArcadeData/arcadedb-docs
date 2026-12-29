@@ -211,6 +211,14 @@ on every call, such as `uuid()` or `randomInt()`) keeps its rows as they were re
 Not covered yet (issue #13322): a condition on a variable the statement does not write, as in
 `MATCH (a), (b) WHERE a.claimed IS NULL SET b.flag = true`, where only `b` is written and so only `b` is read again.
 
+The writes of an openCypher statement do not count against its own rows: when an earlier row changes another record that the
+condition of a later row reads, as in `MATCH (a)-[:T]->(b) WHERE b.v = 1 SET a.v = 7` where one node is `b` of a row and `a` of
+another, the later row is still written _(since v27.1.1, issue #16158; before, it could fail with a
+`ConcurrentModificationException` although no other transaction was involved, on every attempt)_. It can still fail that way when
+the condition reads the written record through the graph, such as `endNode(r).v` (issue #16210), when a `MERGE` action wrote
+the other record before a later clause, or when an earlier batch of a `CALL { } IN TRANSACTIONS` wrote it and another
+transaction changed the record being written.
+
 A write to a record that a concurrent `DELETE` removed between the read and the write fails with a retryable
 `ConcurrentModificationException` too (HTTP `503`), and the retry reads the data again, finds no record and completes. This holds
 for an `UPDATE` or `SET` of a vertex whose `WHERE` or `MATCH` read it moments before, for `modify()` of a vertex found by a scan,
