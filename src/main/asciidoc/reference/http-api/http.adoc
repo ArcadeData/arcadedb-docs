@@ -119,9 +119,15 @@ the issuer once, through the cluster-internal channel protected by the cluster t
 for the following requests. The copy is confirmed with the issuer periodically (a third of
 `server.httpAuthSessionExpireTimeout`, at most every 60 seconds), which also counts as activity on the issuer,
 so a token in use anywhere in the cluster does not expire at its source. A logout served by any server drops
-the copies on every other server. If the issuer no longer holds the session (it expired there, or the server
+the copies on every other server. When the logout is served by a server other than the issuer, it is complete only
+once the issuer confirms it: until then the answer is `503` with a `Retry-After` header, and the client repeats the
+logout with the same token. If the issuer no longer holds the session (it expired there, or the server
 restarted) the copies are dropped at their next confirmation; if the issuer cannot be reached, a copy is served
 for at most one idle timeout and then dropped.
+
+A server limits how many of these confirmations it has in progress at once. When it cannot verify a token right
+now for this reason, it answers `503` with a `Retry-After` header (`UNAVAILABLE` over gRPC) rather than `401`: the
+token has been neither accepted nor refused, so the client keeps it and retries.
 
 The <<grpc-api,gRPC API>> accepts the same session tokens, sent as `authorization: Bearer <token>` call metadata,
 and the confirmation, logout and expiry rules above apply to gRPC calls too. Over gRPC, however, a server accepts only
@@ -1470,6 +1476,7 @@ URL Syntax: `/api/v1/logout`
 Responses:
 
 * https://httpstatuses.io/204[`204`] OK - token invalidated (or was already invalid)
+* https://httpstatuses.io/503[`503`] Service Unavailable - in a cluster, the logout is not complete yet: retry after the number of seconds in the `Retry-After` header, using the same token (see _Tokens in a cluster_ under <<token-authentication,Token-Based Authentication>>)
 
 Example:
 
