@@ -1366,6 +1366,23 @@ of the example returned 100, the rows of a pattern `MERGE ... ON MATCH SET` that
 held before a later row wrote it, and a `FOREACH` followed by a `RETURN` or a `WITH` streamed its rows (issues #12656
 and #13141).
 
+_(Since v27.1.1, issue #16085)_ The same holds for what the body of a `CALL { ... }` writes to existing nodes and
+relationships. When a later clause reads it, the body runs for every row before the first row is handed on, so a node
+that the body returned for an earlier row, or an outer variable of an earlier row, reads what the later runs wrote:
+
+[source,cypher]
+----
+// Both rows return 7. The run for the second row writes the node that the first row returned.
+UNWIND [1, 2] AS k
+CALL (k) { MATCH (n:A {id: 2}), (m:A {id: 4 - k}) SET m.v = 7 RETURN n }
+RETURN k, n.v
+----
+
+As for a `SET`, the rows are held in memory meanwhile and count against the query memory limits. Rows keep streaming
+when no later clause reads what the body writes, and when the body only creates or deletes records. With
+`IN TRANSACTIONS`, a row reads the later writes of its own batch only. The rows returned by the last run of the body are
+left as the body returned them.
+
 This includes an aggregation that groups by the written node. _(Since v26.12.1)_ In
 `MATCH (n:T) UNWIND range(1, 250) AS i SET n.v = i WITH n, sum(n.v) AS s RETURN s`, with one `:T` node, every row is
 written before `sum()` reads, so `s` is 62500 (250 times 250). Up to 26.11.1 it was 42500 (issue #15218).
