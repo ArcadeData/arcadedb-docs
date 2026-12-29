@@ -294,6 +294,34 @@ A request field read as an integer, such as `k`, `limit`, `efSearch` or `timeout
 
 *Action:* send a value within the documented limits of the field. A client that sends a very large number to mean "everything" must send the documented maximum instead.
 
+[[upgrade-java-client-http1]]
+[discrete]
+====== 27.1.1 - `Result.toJSON()` writes the dates of a projection as numbers
+
+In the Java API, `Result.toJSON()` wrote a date differently when a query selected columns (`SELECT day, ts FROM T`) and when it returned whole records (`SELECT FROM T`). Both now write the same numbers (issue #13129):
+
+[%header,cols="2,1,1"]
+|===
+| Column of a projection | Before | Now
+| `DATE` of `2026-01-02` | `1767312000000` | `20455` (days since 1970-01-01)
+| `DATETIME` of `2026-01-02 03:04:05.678` | `"2026-01-02 03:04:05"` | `1767323045678` (milliseconds since 1970-01-01)
+|===
+
+A `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` column of a projection, and a date inside a list or a map, are written in milliseconds too. The SQL method `asJSON()` applied to such a row returns the same numbers. The rows of the HTTP API and of the PostgreSQL protocol do not change.
+
+*Impact:* code that reads the text or the milliseconds from the JSON of a projection gets a number in another unit.
+
+*Action:* read a `DATE` column as days and a datetime as milliseconds. To keep a text, format it in the query, for example `SELECT ts.format('yyyy-MM-dd HH:mm:ss') AS ts FROM T`, or read the value with `getProperty()` instead of the JSON.
+
+[discrete]
+====== 27.1.1 - The Java client uses HTTP/1.1 on `http://` connections
+
+The Java remote client (`RemoteDatabase` and `RemoteServer`) now talks HTTP/1.1 on `http://` and keeps HTTP/2 on `https://`. On `http://`, a bug of Java's HTTP client could make a request on a new or reopened connection fail with "exceeds MAX_FRAME_SIZE", even when the server had already run it (issue #16200).
+
+*Impact:* a client on `http://` that closes its connection while a statement runs now terminates that statement on the server, as any other HTTP/1.1 client does. An application with many threads that send very small queries over `http://` can see a lower throughput when the client machine is short of CPU.
+
+*Action:* none in most cases. To let a statement run on after its client has gone, set `arcadedb.server.httpTerminateOnClientDisconnect` to `false` on the server.
+
 [[upgrade-half-written-edges]]
 [discrete]
 ====== 27.1.1 - A failed `newEdge()`, `moveToType()` or `delete()` can no longer be committed
