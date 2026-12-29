@@ -19,6 +19,60 @@ A `DELETE` behind a `WITH`, and a `FOREACH` or `CALL { ... }` body that deletes,
 *Action:* none for most installations. If such a statement is refused, delete with a plain `DELETE` outside the `FOREACH` or `CALL { ... }`, split the statement into smaller ones, or raise the setting the error names when the heap allows. See <<cypher-delete,`DELETE`>>.
 
 [discrete]
+====== 27.1.1 - Maximum length of a statement
+
+A SQL or openCypher statement, or a SQL script, longer than `arcadedb.queryMaxStatementLength` characters is refused before it is parsed. The default is the maximum heap in bytes divided by 2048, about 1 million characters with a 2 GB heap, and text inside quotes counts. The statements of an import, and what the database already stores (functions, triggers, materialized views), are not limited.
+
+*Impact:* a client that sends a very long statement, for example thousands of records written as literals or a large encoded value, now gets an error.
+
+*Action:* none for most installations. Send the data as parameters, in several statements or through a bulk import, or raise the setting (`0` disables the limit).
+
+[discrete]
+====== 27.1.1 - Server information and metrics follow the grants of the user
+
+For a user other than `root`, `GET /api/v1/server` shows `defaultDatabases` as `*****`, and `/prometheus`, the metrics of the sparse vector indexes and the step details of a running operation cover only the databases and types that user can read. Series that name no database are returned to every authenticated user. `root` sees everything, as before.
+
+*Impact:* a Prometheus scraper that authenticates as a user with limited grants gets fewer series.
+
+*Action:* grant the scraping user access to the databases to monitor.
+
+[discrete]
+====== 27.1.1 - Transactions follow the query memory limit
+
+What a transaction holds in memory until it ends, that is the records it creates, changes and deletes and the index entries they need, now counts against `arcadedb.queryMaxHeapRAM`. The write that would exceed it is refused. A commit, a recovery and a change replicated from another node are never refused. Bulk loads, imports and index builds commit earlier when their records are large.
+
+*Impact:* a transaction that needs more memory than the setting allows (by default half of the maximum heap) now fails with an error that names the setting, where before it could exhaust the heap.
+
+*Action:* none for most installations. If a transaction is refused, roll it back and do its work again in smaller transactions (`CALL { ... } IN TRANSACTIONS` in openCypher), or raise the setting when the heap allows. If the refresh of a continuous aggregate is refused, use wider buckets or raise the setting.
+
+[discrete]
+====== 27.1.1 - A remote `ArcadeGraph` over `https://` uses the HTTP API
+
+A remote `ArcadeGraph` over a database opened with `https://` runs `traversal()` through the HTTP API, not through the Gremlin Server driver. Its writes belong to the transaction of the graph. Databases opened with `http://` are unchanged.
+
+*Impact:* on `https://`, the writes of a traversal are lost unless the transaction is committed. Traversals are slower than with the driver, and `arcadedb.gremlin.client.port` is not used.
+
+*Action:* call `graph.tx().commit()` after the traversals that write.
+
+[discrete]
+====== 27.1.1 - HA: a server that is not in step with the cluster refuses writes
+
+A server that is not a member of the cluster, or that was added back and has not caught up yet, answers a write with an error that can be retried, instead of forwarding it to the leader. Logins and local reads keep working on it. A request forwarded for a user the leader does not have answers `403`, not `500`.
+
+*Impact:* a client that writes through such a server gets a retryable error until the server has rejoined.
+
+*Action:* none if the client retries or switches to another server.
+
+[discrete]
+====== 27.1.1 - Time series queries follow the group and query memory limits
+
+Time series queries over HTTP, Grafana, PromQL, Prometheus `remote_read` and gRPC now apply the `resultSetLimit` and `readTimeout` of the user's groups, and the rows and buckets they hold count against `arcadedb.queryMaxHeapRAM`. One aggregation can name at most as many requests as the type has columns times the five aggregation types. See <<timeseries-query-limits,Query limits>>.
+
+*Impact:* for a user whose groups set these limits, a long answer is cut and flagged, and a slow read is stopped. A query that finds no room in the heap budget, or an aggregation with more requests than allowed, is refused.
+
+*Action:* none for most installations. Check the `truncated` flag of the answers, and raise the limits of the group where a dashboard needs more. If a query is refused for memory, narrow the range or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
+[discrete]
 ====== 27.1.1 - Gremlin traversals follow the query memory limits
 
 The collections and the traversers the steps of a Gremlin traversal hold now count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, as in the other query languages. See <<gremlin-memory-limits,Memory limits>>.
@@ -526,6 +580,16 @@ The new database setting `arcadedb.dictionaryMaxRAM` caps the RAM the schema dic
 *Impact:* once the dictionary holds that much, a record that uses a property name not registered yet is refused. This matters for applications that generate property names from data, for example one property per id or per date.
 
 *Action:* none for most databases. If yours needs more distinct property names, raise the setting, or set it to `0` to disable the limit, for example with `+ALTER DATABASE `arcadedb.dictionaryMaxRAM` 256+`. See <<settings-sql,settings>>.
+
+[[upgrade-async-new-edge-callback]]
+[discrete]
+====== 27.1.1 - The callback of `async().newEdge()` can run after the commit
+
+For a bidirectional edge between two vertices handled by two different workers, a rollback could leave the destination with an incoming edge that was never stored (issue #15856). The edge is now added to its destination only after the batch that created it has committed.
+
+*Impact:* for such an edge the callback runs after the commit, and never for an edge that was rolled back. Without a `waitCompletion()` it can arrive about half a second later.
+
+*Action:* none, unless your code relied on the callback running before the commit. Run `CHECK DATABASE FIX` to repair what an earlier version may have left. See <<asyncpendingrecords,Using uncommitted records from a callback>>.
 
 [[upgrade-async-wait-completion-from-worker]]
 [discrete]
