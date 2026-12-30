@@ -305,6 +305,18 @@ vertex that another transaction deleted and committed between the moment the cou
 the moment it read it, and counts no path through that vertex _(since v26.12.1, issues #14052 and #14615; before, such a count
 failed with `RecordNotFoundException`, HTTP `404`, while another transaction ran `DETACH DELETE`)_.
 
+[[index-created-during-transaction]]
+*An index created while a transaction is open.* When another request creates an index, or drops and creates it again, on a
+type your transaction has already written to, the new index does not hold your uncommitted changes, so your transaction does
+not use it until it commits _(since v27.1.1, issue #14689; before, its lookups through that index missed its own inserts and
+updates, and could return an updated record under its old value)_. SQL, openCypher, Gremlin and Java `select()` queries read
+the records instead, so they answer correctly but more slowly, and `CONTAINSTEXT` and geospatial predicates are evaluated on
+each record. What only the index can answer is refused with a retryable `ConcurrentModificationException`: `lookupByKey`, a
+direct lookup on the index in Java, `SELECT` and `DELETE` on an `index:` target, `SEARCH_INDEX`, `SEARCH_FIELDS` and their
+`_MORE` forms, the full-text and vector procedures and functions, Java `nearestTo()`, and `INSERT ... ON DUPLICATE KEY SKIP`
+when the new index is unique. A Redis key lookup answers `TRYAGAIN`. The retried transaction uses the index from its first
+write. In an HA cluster, a transaction open on a follower may not be covered.
+
 [[writes-during-index-ddl]]
 *Writes during an index change.* A SQL write (`INSERT`, `UPDATE`, `DELETE`, `CREATE VERTEX`, `CREATE EDGE`, and the writes of a
 SQL script) that reads through an index another request drops or rebuilds meanwhile fails with a retryable
