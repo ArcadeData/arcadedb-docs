@@ -12,7 +12,8 @@ ArcadeDB uses both JVM heap and off-heap memory. Key settings:
 # JVM heap (set via JAVA_OPTS or bin/server.sh)
 JAVA_OPTS="-Xms2g -Xmx4g"
 
-# Page cache size in MB (default: 25% of the maximum heap, so 4096 MB under -Xmx16g)
+# Page cache size in MB (default: 25% of the maximum heap, so 4096 MB under -Xmx16g,
+# or of the memory of the machine or container when that is lower)
 arcadedb.maxPageRAM=8192
 ----
 
@@ -52,6 +53,27 @@ to start ("Multiple garbage collectors selected"). To run G1 in the image, repla
 or set it to an empty value to take the JVM default.
 The image runs on Java 25, where ZGC is always generational, so `-XX:+ZGenerational` is obsolete: adding it only prints a
 warning at every start.
+
+[[memory-pressure]]
+====== When the memory of the machine or container runs short
+
+_(Since v27.1.1)_ When `-Xmx` is larger than the memory the process can really get, the operating system can kill it long before the heap is full, with no `OutOfMemoryError`. The server writes a warning at startup when it sees such a heap. A scan of a bucket much larger than the page cache reads through a small set of buffers it uses again, so the cache stays at `arcadedb.maxPageRAM` and the scan leaves little to collect.
+
+If memory still runs short, queries give way in steps. `arcadedb.queryMemoryPressureThreshold` (default 30) sets where they start, as a percentage of memory left. Nothing happens while the memory available covers everything the heap may still grow by.
+
+[%header,cols="1,3"]
+|===
+|Memory left |What happens
+|Below the threshold (30%) |A scan asks for a garbage collection. The page cache gives back half of its memory, scans read the smallest batches, and a parallel scan goes on with one worker
+|Below half of it (15%) |The page cache gives back three quarters. Every scan waits for the collection, and new requests wait in the <<query-admission-gate,queue>>, unless `arcadedb.queryMaxConcurrent` is 0
+|Below a quarter of it (7.5%) |A scan waits up to one second for memory to come back, then its query fails with a retryable error (`503` over HTTP)
+|===
+
+* A commit, a recovery and a change replicated from another node are never refused.
+* The collection is an explicit one (`System.gc()`). A collector that is not concurrent stops the JVM while it runs, and `-XX:+DisableExplicitGC` turns the collection off while the other steps still apply.
+* The memory available is known on Linux, where the limit of the container counts too, and on Windows. It is not known on macOS, where nothing of this applies.
+* ZGC takes all of `-Xms` when the JVM starts. If `-Xms` is larger than the container, the process is killed before ArcadeDB runs.
+* The reaction is a safety net. The fix is an `-Xmx` that fits the machine or container, as in the table above.
 
 ===== Index Selection
 
