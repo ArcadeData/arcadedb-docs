@@ -1980,6 +1980,23 @@ A `RETURN *` branch answers the variables in scope, so `MATCH (a) RETURN * UNION
 
 The columns are matched by name, so the queries may list them in a different order: the first query decides the column order of the result, and the rows of the others are lined up to it. `RETURN 1 AS x, 2 AS y UNION RETURN 2 AS y, 1 AS x` answers one row, `{x: 1, y: 2}`. Queries with different column names, or a different number of columns, are refused.
 
+A branch can itself be a `UNION` written in braces, at any depth. One level cannot mix `UNION` and `UNION ALL` (`InvalidClauseComposition`), so braces are the way to combine the two: each `UNION` removes the duplicates of its own branches only.
+
+[source,cypher]
+----
+// Answers 1, 2 and 3
+CALL {
+  { RETURN 1 AS i UNION ALL RETURN 2 AS i }
+  UNION
+  RETURN 3 AS i
+}
+RETURN i
+----
+
+_(Since v27.1.1, issue #16026: before, a braced `UNION` used as a branch inside a `CALL { }` body was refused with `UnsupportedOperationException`.)_
+
+_(Since v27.1.1, issue #16124)_ A node or relationship that a query of a `UNION` writes and returns is answered as that query returned it, also when a later query writes to the same one, including inside lists, maps and paths. It is still the same node or relationship, so `UNION` removes duplicates as before. Before v27.1.1 the row could answer the values the later query wrote. A later change of the node's labels still shows in the earlier row, see https://github.com/ArcadeData/arcadedb/issues/16145[#16145].
+
 *Examples:*
 
 [source,cypher]
@@ -2012,6 +2029,7 @@ MATCH (c:Company) WHERE c.employees > 100 RETURN c.name AS name, 'company' AS ty
 * `UNION` removes duplicate rows from the combined result (like `SELECT DISTINCT` in SQL)
 * `UNION ALL` preserves all rows, including duplicates (more efficient when duplicates are acceptable)
 * Results are returned in the order they are produced by each query
+* A node or relationship returned by a query holds the content that query read, also when a later query of the `UNION` deletes it or changes it with `SET`, including inside lists, maps and paths. Such content is loaded as the rows are produced and counts against the query heap limits (`arcadedb.queryMaxHeapElementsAllowedPerOp`, `arcadedb.queryMaxHeapRAM`) _(since v27.1.1, issue #16027; before, reading a deleted one failed with `RecordNotFoundException`, and a changed one could answer the new value)_
 
 ---
 
