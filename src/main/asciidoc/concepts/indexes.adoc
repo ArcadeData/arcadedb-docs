@@ -106,8 +106,9 @@ returned with its new value, so an `ORDER BY` answered from the index can show i
 The range check is not made on a case-insensitive index or an index on the items of a list (`BY ITEM`), whose records are
 returned as loaded, nor for `SEARCH_INDEX` on a full-text index.
 
-When the index order is what answers the `ORDER BY` of a SQL statement, so that no sort follows, the rows stay in that
-order while other transactions commit _(since v27.1.1, issue #16020)_. A record that now has another key makes the query
+When the index order is what answers the `ORDER BY` of a SQL or OpenCypher statement, so that no sort follows, the rows
+stay in that order while other transactions commit _(since v27.1.1, issue #16020 for SQL, issue #16288 for OpenCypher)_.
+This covers OpenCypher ordered reads of nodes and of relationships. A record that now has another key makes the query
 reopen the index after the last key it returned, and each record is returned at most once:
 
 * a record that moved ahead of the read is returned at its new position;
@@ -117,8 +118,14 @@ reopen the index after the last key it returned, and each record is returned at 
   from a later ordered read.
 
 On data rewritten faster than it can be read, the query stops reopening the index (after 64 times, or once it has to
-remember more than 262,144 returned records) and leaves such records out: the rows stay in order, a warning is logged and
-`PROFILE` counts them. Ranges on case-insensitive and `BY ITEM` indexes are not covered.
+remember more than 262,144 returned records) and leaves such records out: the rows stay in order and a warning is logged
+(in SQL, `PROFILE` also counts them). Ranges on case-insensitive and `BY ITEM` indexes are not covered.
+
+Two OpenCypher cases remain. A statement that writes the property it orders by reads all its index entries before it loads
+the records, so a commit in between can still put a row out of order. Under `REPEATABLE_READ`, a relationship read in index
+order whose vertex was created on a page the transaction already holds is refused with a `ConcurrentModificationException`:
+retry the transaction. The unfiltered OpenCypher `min()` and `max()` answered from an index also check the record against
+its key _(since v27.1.1, issue #16288)_.
 
 An OpenCypher `ORDER BY` on the indexed property itself, under a `LIMIT`, is answered from the index order instead, so
 the scan stops at the first rows rather than reading the whole range (see <<cypher-keyset-pagination,keyset pagination>>).
