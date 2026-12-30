@@ -102,9 +102,23 @@ therefore never returns a row that breaks its own `WHERE`, and a `DELETE` or `UP
 a record that has just left the range. This holds however the records are loaded, in index order or in physical order,
 on one thread or on the workers of a parallel scan, and `PROFILE` counts the rows under the same
 `rows checked against their key after a commit`. A record a commit moved to another key still inside the range is
-returned with its new value, so an `ORDER BY` answered from the index can show it out of order. The check is not made on
-a case-insensitive index or an index on the items of a list (`BY ITEM`), whose records are returned as loaded, nor for
-`SEARCH_INDEX` on a full-text index.
+returned with its new value, so an `ORDER BY` answered from the index can show it out of order, except in the case below.
+The range check is not made on a case-insensitive index or an index on the items of a list (`BY ITEM`), whose records are
+returned as loaded, nor for `SEARCH_INDEX` on a full-text index.
+
+When the index order is what answers the `ORDER BY` of a SQL statement, so that no sort follows, the rows stay in that
+order while other transactions commit _(since v27.1.1, issue #16020)_. A record that now has another key makes the query
+reopen the index after the last key it returned, and each record is returned at most once:
+
+* a record that moved ahead of the read is returned at its new position;
+* a record that moved behind it before being read is *not returned*, which can happen for example with
+  `ORDER BY updatedAt DESC` on records that are being updated;
+* under `REPEATABLE_READ`, a record the transaction read before another transaction changed its sort key can be missing
+  from a later ordered read.
+
+On data rewritten faster than it can be read, the query stops reopening the index (after 64 times, or once it has to
+remember more than 262,144 returned records) and leaves such records out: the rows stay in order, a warning is logged and
+`PROFILE` counts them. Ranges on case-insensitive and `BY ITEM` indexes are not covered.
 
 An OpenCypher `ORDER BY` on the indexed property itself, under a `LIMIT`, is answered from the index order instead, so
 the scan stops at the first rows rather than reading the whole range (see <<cypher-keyset-pagination,keyset pagination>>).
