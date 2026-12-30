@@ -1134,6 +1134,24 @@ MATCH (a:Person)-[:KNOWS]->(b:Person) CREATE (a)-[:SCORED]->(b)
 A call to a procedure that writes (`merge.node`, `merge.relationship`, the `refactor.*` procedures) always
 counts as a conflicting write, because what it creates is only known once it runs.
 
+Type inheritance counts between two writes too: a node or a relationship of a type that extends another one is also an
+entity of that type. _(Since v27.1.1, issue #16291)_ When a `MERGE` follows a `MERGE`, `CREATE` or `CALL { ... }` body of
+the statement that creates a subtype of what it looks up, the earlier write runs for every row before the `MERGE` runs for
+the first one. The same holds when the `MERGE` comes first and a later write creates, or labels a node with, a subtype of
+what it looks up. In both cases the rows are held in memory meanwhile:
+
+[source,cypher]
+----
+// With Employee extending Person and neither type holding any node: 250 Person nodes, because every Employee is a Person.
+UNWIND range(1, 250) AS i
+MERGE (:Employee {id: 251 - i})
+MERGE (:Person {id: i})
+RETURN count(*)
+----
+
+Two `MERGE` clauses on unrelated types, or on the same type by the same keys, keep streaming, and so does a
+`CREATE (:Person)` next to a `MERGE (:Employee)`, since a `Person` is not an `Employee`.
+
 A pattern is read wherever it appears, not only in a `MATCH`. _(Since v26.12.1)_ A `MATCH` inside a `CALL { ... }`
 body, an `EXISTS { ... }`, `COUNT { ... }` or `COLLECT { ... }` subquery, a pattern predicate and a pattern
 comprehension are weighed against a later `CREATE` or `MERGE` too:
