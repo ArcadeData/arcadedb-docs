@@ -492,6 +492,15 @@ A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement en
 *Action:* none for most installations. If such a statement is refused, split it into smaller ones, or raise the setting the error names when the heap allows.
 
 [discrete]
+====== 27.1.1 - A commit is checked against properties and constraints declared while the transaction was open
+
+`CREATE PROPERTY` and `ALTER PROPERTY ... MANDATORY`, `NOTNULL`, `MIN`, `MAX` and `REGEXP` check the records already committed. A record another transaction had written and not yet committed was not seen, and its commit stored a value the schema forbids, after which every update of that record was refused (issue #14770). Such a commit now checks its records against what was declared since it wrote them. `ALTER PROPERTY` also checks the stored records and declares the constraint as one step, so no commit can land between the two.
+
+*Impact:* a commit can now fail with a `ValidationException` (`400` over HTTP) when a property or constraint was declared while the transaction was open, including one the transaction declared itself through the Java API over records it had already written. `ALTER PROPERTY` now holds the schema write lock while it reads the records of the type, so other work on the database waits for it (TIMESERIES types excepted).
+
+*Action:* none for most installations. Correct the values the error names before running the transaction again, and on large types run `ALTER PROPERTY` when a pause is acceptable. See <<sql-alter-property,`ALTER PROPERTY`>>.
+
+[discrete]
 ====== 27.1.1 - `CREATE INDEX` over a value the property type cannot read is a validation error
 
 A stored record can hold a value that the declared type of the property cannot read, for example the string `'abc'` in an `INTEGER` property. `CREATE INDEX` over it failed with an `IndexException`, which HTTP answered with `500`, without naming the record (issue #15035). It now raises a `ValidationException` of kind `TYPE`, answered `400` over HTTP, that names the record and the value. No index is created, as before.
