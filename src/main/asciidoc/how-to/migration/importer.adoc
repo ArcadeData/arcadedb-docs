@@ -193,6 +193,8 @@ _(Since v27.1.1, issue #15125: a last name without a value was ignored, and `-do
 
 By default an import manages its own transactions, committing every `commitEvery` records, so nothing is left open when it finishes.
 This holds for a JSON array too. With `onRowError = skip` every record commits in its own transaction instead, so one record can be discarded alone.
+A JSONL import given no `commitEvery` commits every 1,000 records instead of 5,000. Under HA one transaction is one replicated entry, limited to 32 MB, so keep the value moderate when the records are large.
+_(Since v27.1.1, issue #15982: a JSONL import ignored `commitEvery` and always committed every 1,000 records.)_
 An import that fails with the default `onRowError = abort` keeps the batches it already committed and rolls back only the batch in flight; a JSON import and a CSV import of documents log a WARNING saying that the import is partial.
 _(Since v26.12.1, issue #12739: a JSON array import committed every record in its own transaction, in both modes, and ignored `commitEvery`, which made a large one several times slower than the same rows as CSV. An aborted one kept every record before the failing one.)_
 _(Since v26.12.1, issue #12637: a CSV import of documents ignored `commitEvery` and saved the whole file in one transaction, so a large file ran out of heap. It now commits every `commitEvery` rows, and an aborted one keeps the batches already committed instead of rolling back the whole file; a file with fewer rows than `commitEvery` behaves as before.)_
@@ -293,6 +295,19 @@ This is checked for the elements read by the analysis before any type or propert
 met only while loading, for example one beyond the analysis limits, stops the import at that point, and the records
 loaded before it are kept. _(Since v27.1.1.)_
 
+[[importer-jsonl-partitioned-links]]
+===== Links of a type partitioned on a link
+
+A JSONL export can hold a link to a record that appears later in the file, for example a vertex that links to a document.
+When that link is part of the partition key of a type (`BucketSelectionStrategy partitioned('<property>')`), the importer creates the record only after the linked one, so the record lands in the bucket its link belongs to.
+An edge of such a vertex is created after the vertex.
+
+* A record whose partition key leads back to itself (a self link, or A -> B -> A) has no bucket it can be placed in. It is a row error, which `onRowError = skip` can skip.
+* A link of the partition key to a record that is not imported (not in the file, skipped, or beyond `parsingLimitEntries`) is set to null and counted in `danglingLinks`. If the property does not accept null, it is a row error.
+* The importer holds a waiting record in memory until the linked one is read. An export lists the vertices before the documents, so a large vertex type partitioned on links to documents needs more heap during the import.
+
+_(Since v27.1.1, issue #16009: such an import failed with `Cannot modify the partition key`.)_
+
 ===== TimeSeries samples in a JSONL file
 
 The samples of a TimeSeries type are read back through the conversion every other way of writing to such a type shares
@@ -369,7 +384,7 @@ Below you can find all the supported settings for the Importer.
 | database | ./databases/imported | Path of the final imported database
 | forceDatabaseCreate|false | If true, the database is created brand new at every import
 | wal | false | Use the WAL (journal) for the importing. If the WAL is enabled the importing process will be much slower and will require much more RAM
-| commitEvery | 5000 | Create transactions that commit every X records
+| commitEvery | 5000 (1000 for JSONL) | Create transactions that commit every X records
 | onRowError | abort | `abort` fails the whole import as soon as one record (document, vertex or edge) cannot be imported. `skip` logs the error, counts it in the `errors` result, and continues with the next record instead - trading import throughput (each record then commits in its own transaction) for the guarantee that a bad record can never take a good one down with it, nor leave a partially-written record behind. Applies to the JSON, JSONL, CSV and RDF importers. It also governs a CSV row with more columns than the header - see <<importer-csv-column-count,CSV rows and the header>>. It does not rescue a source from which the analysis could derive no property at all: that fails either way, since the alternative is an import that completes having produced nothing.
 | parallel| Half of the available cores - 1. If you have 8 cores, the default is 3 | The number of concurrent threads used, and the number of buckets of every type the import creates. It must be at least 1: a lower value is refused _(since v27.1.1, issue #14273)_. The maximum is 1024: a higher value is reduced to it with a warning _(since v27.1.1)_
 | typeIdProperty| | Property that represents the ID of the vertex. Also used by an RDF/N-Triples source to key its subjects and objects, where it defaults to `id`. An explicit value is honoured for RDF too. In an import of documents only (no `vertices` or `edges` source), a CSV or TSV header must have this column, and `documentPropertiesInclude` must not leave it out, otherwise the import is refused and neither the property nor its index is created _(since v27.1.1, issue #14273)_

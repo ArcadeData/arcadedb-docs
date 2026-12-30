@@ -858,7 +858,7 @@ There is one exception. If the Raft client had already sent the same write again
 
 _(Since v26.12.1.)_ While a replica's copy of a database is replaced from the leader (`POST /api/v1/cluster/resync/{database}`, a resync the leader starts, a bootstrap reinstall), a write sent to that replica over HTTP `POST /command` and forwarded to the leader is answered with the leader's `200` answer once the leader committed it, even when something on the replica fails afterwards because its copy is being replaced. Before v26.12.1 such a write was answered `503 Cannot execute command`, although the leader had committed it, so a client that retried it applied it twice.
 
-The leader's answer is used only for a request outside a session that forwarded exactly one write. Its body is the leader's rendering of the statement: in the client's own `serializer`, `limit` and `typeHints` when the forward carried the whole request, otherwise in the default rendering (`record` serializer, default row limit, no type hints). A request that wrote or ran a command on the replica, or forwarded several writes, keeps the retryable `503`, and so does a write refused with `Server is installing a snapshot, please retry`, which is refused before anything is forwarded.
+The leader's answer is used only for a request outside a session that forwarded exactly one write. Its body is the leader's rendering of the statement: in the client's own `serializer`, `limit` and `typeHints` when the forward carried the whole request, otherwise in the default rendering (`record` serializer, no default row limit, no type hints). A request that wrote or ran a command on the replica, or forwarded several writes, keeps the retryable `503`, and so does a write refused with `Server is installing a snapshot, please retry`, which is refused before anything is forwarded.
 
 [[ha-schema-after-resync]]
 ===== Schema and settings after a resync
@@ -869,6 +869,16 @@ _(Since v26.12.1.)_ The copy of a database a replica installs from the leader al
 ===== Creating a database in a cluster
 
 _(Since v26.12.1.)_ A `create database` server command creates the database only once a quorum has committed it: every server, the one that ran the command included, creates the database when it applies that change, and the command answers once the server that ran it has the database. If the quorum is not confirmed in time, the command fails with an unknown outcome (see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>) and no server has the database yet: it appears on every server if the change commits later (this can take a few seconds more, when the leader steps down and a new one is elected), and on none if it never commits. Check with `GET /api/v1/exists/<dbname>` before sending the command again. Before v26.12.1 the server that ran the command created the database first, so a creation that never committed, for example because the leader was lost right after it, left the database on that server only: it listed the database and answered reads of it, while the other servers answered `Database not found` and the cluster still reported itself in sync (issue #11848).
+
+[[ha-restore-import-outcome]]
+===== Restoring or importing a database in a cluster
+
+_(Since v27.1.1, issue #15760.)_ `restore database`, `restore backup` and `import database` first prepare the database on the leader and then install it on the other servers. The leader deletes its new copy only when the installation definitely failed. Before v27.1.1 it deleted the copy on every failure, so an installation that committed anyway left no server with the database, and after `restore backup ... overwrite` without the previous one either.
+
+* *Unknown outcome* (`504`, see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>): the leader keeps the copy, which for an import is empty because nothing was loaded yet. Check the database on every server before retrying. If it stays on the leader only, drop it and repeat the command.
+* *Committed, but not confirmed by every server* (only with `arcadedb.ha.quorum=all`): a restore keeps the copy and answers `409` (see <<ha-remote-commit-contract,Committed-remotely response contract>>), so do not send it again. An import goes on and loads the data. With `overwrite`, a drop of the previous database that is committed but not confirmed by every server no longer stops the restore.
+
+Two cases are not covered. If leadership moves and the installation then commits under a new leader, that leader has no copy to send to the other servers, while the restored copy stays on the old leader's disk. With `overwrite`, a restore still stops when the outcome of dropping the previous database is unknown. The backup archive is not affected in either case.
 
 [[ha-create-drop-database-on-replica]]
 ===== Creating or dropping a database through a replica
@@ -894,12 +904,24 @@ _(Since v26.12.1.)_ When a server applies a database drop but its filesystem ref
 
 _(Since v26.12.1.)_ A replica forwards a statement to the leader over HTTP/1.1, so the replica's client gets the answer however long the statement runs on the leader, as when the statement is sent to the leader directly. Before v26.12.1 the forward used HTTP/2, and the leader closed the connection `arcadedb.network.socketTimeout` (30 s by default) into any longer statement, such as a `CHECK DATABASE` on a large database: the client got `500` with `java.io.EOFException: EOF reached while reading` while the leader kept running the statement, and a retry ran it again (issue #12442).
 
+[[ha-forwarded-row-limits]]
+===== Rows returned by a command forwarded to the leader
+
+_(Since v27.1.1.)_ A command a replica forwards for a caller that is not an HTTP client (the Java API, Bolt, the PostgreSQL protocol, gRPC) is not cut at <<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> (20,000 rows by default). It returns up to the leader's <<setting-table,`arcadedb.server.httpQueryMaxResultRows`>> rows (1,000,000 by default), or all of them when that setting is `-1` or `0`. A longer result is cut there: the write is applied in full, the caller gets no flag, and the replica logs a warning, at most once every five minutes for each database. A command whose own `LIMIT` is above the ceiling is refused and writes nothing. Both nodes hold the returned rows in memory, so lower the ceiling if that is too much for the heap. Before v27.1.1, and until the leader is upgraded during a rolling upgrade, these callers receive at most the default limit, with no error, while a write still applies to every matching record (issue #15996).
+
 [[ha-forwarded-client-errors]]
 ===== A write the leader refuses as a client error, sent through a replica
 
 _(Since v26.12.1.)_ A write a replica forwards to the leader, and that the leader refuses because of the statement itself, is answered by the replica with the leader's own status and exception class, so a client gets the same answer from every node. This covers a name that is already taken (`409` `AlreadyExistsException`, for example `CREATE TYPE`, `CREATE PROPERTY`, `CREATE INDEX`, `CREATE BUCKET` or `CREATE TRIGGER` of an existing name), a value that does not convert to the property type or a setting `ALTER DATABASE` does not know (`400` `IllegalArgumentException`), a division by zero (`400` `ArithmeticErrorException`), a record that does not exist, such as an endpoint of `CREATE EDGE` (`404` `RecordNotFoundException`), and an openCypher `CALL` of a procedure that does not exist (`400` `UnknownProcedureException`). Before v26.12.1 the replica answered `500` with `Error on transaction commit` (`TransactionException`) for every such refusal whose class it had not been told about one by one, so a tool that reads `409` as "already exists" failed on a replica, and the replica logged a server fault with a stack trace for a mistake of the client (issue #12931).
 
 Only a `4xx` answer of the leader is rebuilt this way, and an exception class the replica does not know is still answered `500` `TransactionException`.
+
+[[ha-http-limit-through-replica]]
+===== HTTP row limits through a replica
+
+_(Since v27.1.1.)_ An HTTP `POST /command` write sent to a replica, outside a session and without a streamed response, is answered as the leader would answer it, with or without an `X-Request-Id` header: the `limit` of the request counts, `truncated` is correct, and a result above <<setting-table,`arcadedb.server.httpQueryMaxResultRows`>> is refused with HTTP `413` and nothing is written. The leader's row limit settings apply to such a request, so keep them the same on every server. Before v27.1.1 a request without the header was cut at <<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> (20,000 rows by default) whatever its `limit` and reported `"truncated": false`, although the write applied to every matching record, and with the header a result above the ceiling was answered `500` (issue #16079).
+
+A write inside a session, with a streamed response, or one that is only a part of the request, is forwarded differently: the replica applies the request's row limit itself, but a result above the leader's ceiling is cut there, with the write applied in full and only a warning in the replica's log.
 
 [[ha-leader-refusal]]
 ===== When a replica refuses a write and names the leader
@@ -973,6 +995,7 @@ The bootstrap protocol handles the following cases automatically:
 * *Identical pre-staged databases*: every peer's fingerprint matches the elected source, all peers bootstrap locally with zero bytes transferred.
 * *Different-age peers*: the peer with the highest `lastTxId` is elected as the source. Older peers reinstall the leader-shipped full snapshot; subsequent transactions are picked up by native Raft replication.
 * *Late newer joiner*: a peer with a strictly newer `lastTxId` than the cluster's chosen baseline refuses to start and logs a SEVERE with the recovery procedure. This prevents a misconfigured rolling deploy from silently overwriting newer data with older data.
+* *A copy whose files are not complete* _(Since v27.1.1.)_: when a committed change could not be written to the database files of a node (a page write failed, or the page flush did not finish in time), the fingerprint of that node counts neither as a match nor as a mismatch. A peer with the same `lastTxId` as the baseline keeps its copy, raises the `bootstrap-diverged-databases` alert, and compares the copy with the leader's again later. If the incomplete copy is the one of the elected source, and it still cannot be written after a further wait, no baseline is committed for that database: the peers keep their own copies, which are *not* verified, and the source logs a SEVERE message. Once its disk accepts writes again, run `POST /api/v1/cluster/resync/{database}` on each peer that should adopt its copy.
 * *Cluster restart*: the bootstrap path is gated on every peer's Raft log being empty. After the cluster has committed at least one Raft entry, restarts use the regular Raft log replay or leader-shipped snapshot path; the bootstrap path does not engage, and stale local data on a single pod cannot cause divergence.
 * *Databases created while the cluster forms*: an application that creates and seeds its databases right after the first leader election is not baselined against them. The peer that sourced the baseline is never refused for its own copy advancing past the sampled `lastTxId`, and a baseline committed for a database that already has Raft history on a node is ignored on every node alike, because replication - not bootstrap - keeps those copies in step.
 
@@ -991,7 +1014,7 @@ Two are not, and `GET /api/v1/cluster` says so directly:
 
 Both are `null` on a healthy node, and both raise a matching entry in `alerts`. A third field, `crashLoopEscalated`, is `true` once the node has given up restarting itself and needs to be restarted by hand.
 
-`alerts` also distinguishes two situations that used to look the same. `bootstrap-diverged-databases` means this node *kept* a copy that the cluster never adopted - the data is here and intact. `bootstrap-database-missing` means the opposite: this node is *missing* a database the cluster has. Do not copy a node's database directory to the other nodes when it is the one missing the database; run `POST /api/v1/cluster/resync/{database}` on it instead, transferring leadership first if that node is the leader.
+`alerts` also distinguishes two situations that used to look the same. `bootstrap-diverged-databases` means this node *kept* a copy that the cluster never adopted, or one it could not yet compare with the cluster's (see <<ha-offline-bootstrap,Offline Cluster Bootstrap>>) - the data is here and intact. `bootstrap-database-missing` means the opposite: this node is *missing* a database the cluster has. Do not copy a node's database directory to the other nodes when it is the one missing the database; run `POST /api/v1/cluster/resync/{database}` on it instead, transferring leadership first if that node is the leader.
 
 NOTE: The full text of the error behind `criticalHalt` and `raftLogFailure` is shown to the `root` user only. Other users see the condition, the position and the time, which is what a monitoring rule needs.
 

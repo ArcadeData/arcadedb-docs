@@ -98,6 +98,13 @@ read the index and has not been removed since, also when the index is compacted 
 automatic compaction after writes, or `COMPACT INDEX`). _(Since v26.12.1; before, keys moved by an incremental compaction
 could be missing from the transaction's lookups, and a duplicate of one of them could be committed.)_
 
+An index page the transaction read earlier can also name a record that another transaction has since deleted, and whose
+RID a new record has taken. A lookup by key or range on an `LSM_TREE` or `HASH` index does not answer the new record when
+it does not match what was searched _(since v27.1.1; before, it could be returned although it did not match the `WHERE`,
+and `ORDER BY ... LIMIT 1` could answer the wrong row)_. Two cases remain: a range on a case-insensitive or `BY ITEM`
+index can still return such a record, and in a lookup of more than 256 entries or an ordered range, a new record that does
+match can be returned at the deleted record's position in the order, once the first rows have been returned.
+
 *Unique keys.* The uniqueness check of a commit does not use the transaction's view: at both levels it reads the latest
 committed data. A `REPEATABLE_READ` transaction that takes a key another transaction committed in the meantime fails with
 `DuplicatedKeyException`, and one that takes a key another transaction has freed succeeds. _(Since v26.12.1; before, the
@@ -208,8 +215,22 @@ importing `WITH r`, `CALL (*)`). A `SELECT` source whose rows cannot be made aga
 aggregate, `UNWIND`, `LET`, `expand()` or `$parent`, reads an index or the schema, or calls a function that answers differently
 on every call, such as `uuid()` or `randomInt()`) keeps its rows as they were read.
 
+The condition is also checked again when the statement created or deleted a relationship of the record before writing it, as
+in `MATCH (j:Job {id: $id}) WHERE j.claimed IS NULL MERGE (j)-[:RUN_BY]->(:Worker {id: $me}) ON CREATE SET j.claimed = $me`.
+A condition that reads the relationships of the record, such as `WHERE NOT (j)-[:RUN_BY]->()`, then sees what the statement
+itself did, so a concurrent change to the properties of the record can ask for a retry that was not strictly needed
+_(since v27.1.1, issue #15831; before, two such claims could both commit)_.
+
 Not covered yet (issue #13322): a condition on a variable the statement does not write, as in
 `MATCH (a), (b) WHERE a.claimed IS NULL SET b.flag = true`, where only `b` is written and so only `b` is read again.
+
+The writes of an openCypher statement do not count against its own rows: when an earlier row changes another record that the
+condition of a later row reads, as in `MATCH (a)-[:T]->(b) WHERE b.v = 1 SET a.v = 7` where one node is `b` of a row and `a` of
+another, the later row is still written _(since v27.1.1, issue #16158; before, it could fail with a
+`ConcurrentModificationException` although no other transaction was involved, on every attempt)_. It can still fail that way when
+the condition reads the written record through the graph, such as `endNode(r).v` (issue #16210), when a `MERGE` action wrote
+the other record before a later clause, or when an earlier batch of a `CALL { } IN TRANSACTIONS` wrote it and another
+transaction changed the record being written.
 
 A write to a record that a concurrent `DELETE` removed between the read and the write fails with a retryable
 `ConcurrentModificationException` too (HTTP `503`), and the retry reads the data again, finds no record and completes. This holds
@@ -304,6 +325,18 @@ failed with `RecordNotFoundException`, HTTP `404`)_. A record that a filter of t
 vertex that another transaction deleted and committed between the moment the count found it, in a scan or through an edge, and
 the moment it read it, and counts no path through that vertex _(since v26.12.1, issues #14052 and #14615; before, such a count
 failed with `RecordNotFoundException`, HTTP `404`, while another transaction ran `DETACH DELETE`)_.
+
+[[index-created-during-transaction]]
+*An index created while a transaction is open.* When another request creates an index, or drops and creates it again, on a
+type your transaction has already written to, the new index does not hold your uncommitted changes, so your transaction does
+not use it until it commits _(since v27.1.1, issue #14689; before, its lookups through that index missed its own inserts and
+updates, and could return an updated record under its old value)_. SQL, openCypher, Gremlin and Java `select()` queries read
+the records instead, so they answer correctly but more slowly, and `CONTAINSTEXT` and geospatial predicates are evaluated on
+each record. What only the index can answer is refused with a retryable `ConcurrentModificationException`: `lookupByKey`, a
+direct lookup on the index in Java, `SELECT` and `DELETE` on an `index:` target, `SEARCH_INDEX`, `SEARCH_FIELDS` and their
+`_MORE` forms, the full-text and vector procedures and functions, Java `nearestTo()`, and `INSERT ... ON DUPLICATE KEY SKIP`
+when the new index is unique. A Redis key lookup answers `TRYAGAIN`. The retried transaction uses the index from its first
+write. In an HA cluster, a transaction open on a follower may not be covered.
 
 [[writes-during-index-ddl]]
 *Writes during an index change.* A SQL write (`INSERT`, `UPDATE`, `DELETE`, `CREATE VERTEX`, `CREATE EDGE`, and the writes of a
