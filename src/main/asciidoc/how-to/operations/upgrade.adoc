@@ -9,6 +9,97 @@ The migration is transparent and happens lazily on first open, so the only opera
 
 This section lists behavior changes that may require action when upgrading.
 
+[[upgrade-27-1-1-tiered-external-buckets]]
+[discrete]
+====== 27.1.1 - External values on another path that is not configured are refused, and are deleted with the database
+
+A database with external buckets in `arcadedb.externalPropertyBucketPath`, opened without that setting, used to read their values as `null`, and an update of such a record lost the value. Reading or writing one is now refused with an error that names the setting (issue #16270). `DROP DATABASE` now deletes the files in that directory, and a restore that overwrites the database replaces them (issues #16271, #16272). The `restore:` startup command replaces the database on disk only once the backup is restored (issue #16273).
+
+*Impact:* queries that read an external value fail when the server is started without the directory. A restore is refused, with the names of the files, when files left there by an earlier drop would keep the restored database from opening.
+
+*Action:* start the server with the same `arcadedb.externalPropertyBucketPath` the buckets were created with. Delete by hand the files an earlier version left in `<path>/<database>` after a drop.
+
+[discrete]
+====== 27.1.1 - An openCypher `FOREACH` or `CALL { }` that deletes may hold its rows in memory
+
+A `DELETE` behind a `WITH`, and a `FOREACH` or `CALL { ... }` body that deletes, could process only the first 200 rows when several rows matched the same node or relationship (issue #15817). They now process every row. To do so, a `FOREACH` or `CALL { ... }` that deletes, fed by a `MATCH` that runs once per incoming row or follows another `MATCH`, reads its rows into memory first.
+
+*Impact:* a very large statement of this shape counts against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, and past them it fails.
+
+*Action:* none for most installations. If such a statement is refused, delete with a plain `DELETE` outside the `FOREACH` or `CALL { ... }`, split the statement into smaller ones, or raise the setting the error names when the heap allows. See <<cypher-delete,`DELETE`>>.
+
+[discrete]
+====== 27.1.1 - `set database setting` refuses server and JVM settings, and `configuration.json` can be shared
+
+`set database setting`, over HTTP and gRPC, now refuses a setting that is not a database-level one, as `ALTER DATABASE` does (issue #15541). A new `configuration.json` that holds no secret is created with the normal file permissions of the process (its umask) instead of owner-only. One that may hold a secret is owner-only, also after a restore or an HA snapshot install. See <<factoryopenmode,opening a database>>.
+
+*Impact:* a script that stored a server or JVM setting on a database now gets an error (HTTP 400, gRPC `INVALID_ARGUMENT`). Another operating system user can read a new `configuration.json` that holds no secret.
+
+*Action:* set server settings with `set server setting` or at server startup. Existing owner-only files are not changed.
+
+[discrete]
+====== 27.1.1 - An `ORDER BY` answered from an index stays in order during commits
+
+A SQL `ORDER BY` that an index answers without a sort could return a row out of order when another transaction moved its record to another key, or reused the slot of a deleted record, during the query. The query now returns such a record at its new position, or leaves it out when that position has already passed. See <<index-large-ranges,Large ranges: physical order and the scan fallback>>.
+
+*Impact:* a record updated during the query can be missing from its result, where it was returned out of order before.
+
+*Action:* none for most applications. If a query has to return records that are being updated, order by a property that the updates do not change.
+
+[discrete]
+====== 27.1.1 - Maximum length of a statement
+
+A SQL or openCypher statement, or a SQL script, longer than `arcadedb.queryMaxStatementLength` characters is refused before it is parsed. The default is the maximum heap in bytes divided by 2048, about 1 million characters with a 2 GB heap, and text inside quotes counts. The statements of an import, and what the database already stores (functions, triggers, materialized views), are not limited.
+
+*Impact:* a client that sends a very long statement, for example thousands of records written as literals or a large encoded value, now gets an error.
+
+*Action:* none for most installations. Send the data as parameters, in several statements or through a bulk import, or raise the setting (`0` disables the limit).
+
+[discrete]
+====== 27.1.1 - Server information and metrics follow the grants of the user
+
+For a user other than `root`, `GET /api/v1/server` shows `defaultDatabases` as `*****`, and `/prometheus`, the metrics of the sparse vector indexes and the step details of a running operation cover only the databases and types that user can read. Series that name no database are returned to every authenticated user. `root` sees everything, as before.
+
+*Impact:* a Prometheus scraper that authenticates as a user with limited grants gets fewer series.
+
+*Action:* grant the scraping user access to the databases to monitor.
+
+[discrete]
+====== 27.1.1 - Transactions follow the query memory limit
+
+What a transaction holds in memory until it ends, that is the records it creates, changes and deletes and the index entries they need, now counts against `arcadedb.queryMaxHeapRAM`. The write that would exceed it is refused. A commit, a recovery and a change replicated from another node are never refused. Bulk loads, imports and index builds commit earlier when their records are large.
+
+*Impact:* a transaction that needs more memory than the setting allows (by default half of the maximum heap) now fails with an error that names the setting, where before it could exhaust the heap.
+
+*Action:* none for most installations. If a transaction is refused, roll it back and do its work again in smaller transactions (`CALL { ... } IN TRANSACTIONS` in openCypher), or raise the setting when the heap allows. If the refresh of a continuous aggregate is refused, use wider buckets or raise the setting.
+
+[discrete]
+====== 27.1.1 - A remote `ArcadeGraph` over `https://` uses the HTTP API
+
+A remote `ArcadeGraph` over a database opened with `https://` runs `traversal()` through the HTTP API, not through the Gremlin Server driver. Its writes belong to the transaction of the graph. Databases opened with `http://` are unchanged.
+
+*Impact:* on `https://`, the writes of a traversal are lost unless the transaction is committed. Traversals are slower than with the driver, and `arcadedb.gremlin.client.port` is not used.
+
+*Action:* call `graph.tx().commit()` after the traversals that write.
+
+[discrete]
+====== 27.1.1 - HA: a server that is not in step with the cluster refuses writes
+
+A server that is not a member of the cluster, or that was added back and has not caught up yet, answers a write with an error that can be retried, instead of forwarding it to the leader. Logins and local reads keep working on it. A request forwarded for a user the leader does not have answers `403`, not `500`.
+
+*Impact:* a client that writes through such a server gets a retryable error until the server has rejoined.
+
+*Action:* none if the client retries or switches to another server.
+
+[discrete]
+====== 27.1.1 - Time series queries follow the group and query memory limits
+
+Time series queries over HTTP, Grafana, PromQL, Prometheus `remote_read` and gRPC now apply the `resultSetLimit` and `readTimeout` of the user's groups, and the rows and buckets they hold count against `arcadedb.queryMaxHeapRAM`. One aggregation can name at most as many requests as the type has columns times the five aggregation types. See <<timeseries-query-limits,Query limits>>.
+
+*Impact:* for a user whose groups set these limits, a long answer is cut and flagged, and a slow read is stopped. A query that finds no room in the heap budget, or an aggregation with more requests than allowed, is refused.
+
+*Action:* none for most installations. Check the `truncated` flag of the answers, and raise the limits of the group where a dashboard needs more. If a query is refused for memory, narrow the range or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
 [discrete]
 ====== 27.1.1 - Gremlin traversals follow the query memory limits
 
@@ -383,13 +474,31 @@ Opening a directory that exists but holds no database, such as an empty one, cre
 *Action:* compress with gzip once and declare `Content-Encoding: gzip`, or send plain text without the header. See <<timeseries-line-protocol-content-encoding,Content encoding>>.
 
 [discrete]
+====== 27.1.1 - A `CALL { }` subquery that writes can hold its rows in memory
+
+When a later clause reads what the body of a `CALL { }` writes to existing nodes or relationships, the body now runs for every row before the first row is handed on, so every row reads the latest values. Before, a row could show the value a property had before a later row changed it (issue #16085).
+
+*Impact:* such a statement holds its rows in memory, and fails with an error that names the setting when they exceed the query memory limits.
+
+*Action:* none for most installations. If a query is refused, raise the setting the error names when the heap allows, leave out the read of the written values, or commit in batches with `CALL { } IN TRANSACTIONS`. See <<setting-table,`queryMaxHeapElementsAllowedPerOp`>>.
+
+[discrete]
 ====== 27.1.1 - openCypher label writes count against the query heap budget, and a read `CALL` runs as its rows are read
 
-A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement ends, and that memory was counted by no limit, so a statement changing labels many times could end the server with an `OutOfMemoryError`. It now counts against `arcadedb.queryMaxHeapRAM`. A procedure that only reads, called once for each incoming row, also ran for every row before the first result was handed on. It now runs as the rows are read, except where a later write needs every call to be made first (issue #15421; see <<cypher-set,`SET`>>).
+A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement ends, and that memory was counted by no limit, so a statement changing labels many times could end the server with an `OutOfMemoryError`. It now counts against `arcadedb.queryMaxHeapRAM`. A procedure that only reads, called once for each incoming row, also ran for every row before the first result was handed on. It now runs as the rows are read, except where a later write needs every call to be made first (issue #15421; see <<cypher-set,`SET`>>). In that case the rows the calls answer could be held counted by no limit either. They now count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, except the rows of the last call, which are read as the statement hands them on (issue #15499).
 
-*Impact:* a statement doing a very large number of label changes can now be refused by the budget. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
+*Impact:* a statement doing a very large number of label changes can now be refused by the budget. A statement that calls a read-only procedure for many incoming rows and then writes can be refused with `HeapLimitExceededException`, and then writes nothing. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
 
-*Action:* none for most installations. If a label change is refused, split the statement into smaller ones, or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+*Action:* none for most installations. If such a statement is refused, split it into smaller ones, or raise the setting the error names when the heap allows.
+
+[discrete]
+====== 27.1.1 - A commit is checked against properties and constraints declared while the transaction was open
+
+`CREATE PROPERTY` and `ALTER PROPERTY ... MANDATORY`, `NOTNULL`, `MIN`, `MAX` and `REGEXP` check the records already committed. A record another transaction had written and not yet committed was not seen, and its commit stored a value the schema forbids, after which every update of that record was refused (issue #14770). Such a commit now checks its records against what was declared since it wrote them. `ALTER PROPERTY` also checks the stored records and declares the constraint as one step, so no commit can land between the two.
+
+*Impact:* a commit can now fail with a `ValidationException` (`400` over HTTP) when a property or constraint was declared while the transaction was open, including one the transaction declared itself through the Java API over records it had already written. `ALTER PROPERTY` now holds the schema write lock while it reads the records of the type, so other work on the database waits for it (TIMESERIES types excepted).
+
+*Action:* none for most installations. Correct the values the error names before running the transaction again, and on large types run `ALTER PROPERTY` when a pause is acceptable. See <<sql-alter-property,`ALTER PROPERTY`>>.
 
 [discrete]
 ====== 27.1.1 - `CREATE INDEX` over a value the property type cannot read is a validation error
@@ -454,6 +563,15 @@ A `BulkSet` given as a property value, nested ones included, is stored as a list
 
 *Action:* none for most installations. Store fewer elements, or keep the distinct elements and their counts.
 
+[discrete]
+====== 27.1.1 - A SQL `GROUP BY` counts the values of its non-key columns against the query memory budget
+
+A group keeps, until the aggregation is over, the value of every projection that is neither a key nor an aggregate, as `bigText` in `SELECT g, bigText FROM T GROUP BY g`, and of an `ORDER BY` expression that is not projected. Only the keys and a fixed overhead per group were counted, so such a query could hold much more heap than `arcadedb.queryMaxHeapRAM` allowed for (issue #16012). Those values now count too.
+
+*Impact:* a `GROUP BY` over many groups with large values in such columns can now be refused by the budget.
+
+*Action:* none for most installations. If such a query is refused, group or select fewer large values, or raise `arcadedb.queryMaxHeapRAM` when the heap allows. See <<setting-table,`queryMaxHeapRAM`>>.
+
 [[upgrade-index-key-too-big]]
 [discrete]
 ====== 27.1.1 - The `LOAD CSV` record length limit applies to every record
@@ -483,6 +601,15 @@ A `BYTE`, `SHORT`, `INTEGER`, `FLOAT`, `DOUBLE` or `DECIMAL` property compared w
 *Action:* none, unless a query relied on the indexed lookup finding nothing.
 
 [discrete]
+====== 27.1.1 - A `FLOAT` value finds the same rows on an indexed `DOUBLE` property as without the index
+
+Without an index, a `FLOAT` value compared with a `DOUBLE` property is equal to every double that rounds to it, so `0.1f` equals both `0.1` and `0.10000000149011612`. An index on the property looked up `0.1` only, so SQL, openCypher and the Java select API answered differently once the property was indexed (issue #15884). They now answer as the scan does.
+
+*Impact:* a query with a `FLOAT` parameter on an indexed `DOUBLE` property can return different rows: an equality, `IN`, `<=` or `>=` can find more, and `<` or `>` fewer. A `HASH` index cannot be read by range, so a `FLOAT` value on it is now answered by a scan of the type. In an openCypher join where the `FLOAT` comes from an undeclared property, a statement that writes repeats that scan for each such row.
+
+*Action:* none for most installations. On a `HASH` index, pass the value as a `DOUBLE` to keep the point lookup.
+
+[discrete]
 ====== 27.1.1 - `BACKUP DATABASE` refuses a name ending in `.partial`
 
 The archive `BACKUP DATABASE 'weekly.partial'` wrote was later deleted as the leftover of an interrupted backup (issue #15387). Such a name is now refused, and an existing complete archive with that suffix is kept, with a warning in the log.
@@ -509,6 +636,16 @@ The new database setting `arcadedb.dictionaryMaxRAM` caps the RAM the schema dic
 
 *Action:* none for most databases. If yours needs more distinct property names, raise the setting, or set it to `0` to disable the limit, for example with `+ALTER DATABASE `arcadedb.dictionaryMaxRAM` 256+`. See <<settings-sql,settings>>.
 
+[[upgrade-async-new-edge-callback]]
+[discrete]
+====== 27.1.1 - The callback of `async().newEdge()` can run after the commit
+
+For a bidirectional edge between two vertices handled by two different workers, a rollback could leave the destination with an incoming edge that was never stored (issue #15856). The edge is now added to its destination only after the batch that created it has committed.
+
+*Impact:* for such an edge the callback runs after the commit, and never for an edge that was rolled back. Without a `waitCompletion()` it can arrive about half a second later.
+
+*Action:* none, unless your code relied on the callback running before the commit. Run `CHECK DATABASE FIX` to repair what an earlier version may have left. See <<asyncpendingrecords,Using uncommitted records from a callback>>.
+
 [[upgrade-async-wait-completion-from-worker]]
 [discrete]
 ====== 27.1.1 - `async().waitCompletion()` called from a worker thread is refused
@@ -528,16 +665,6 @@ The new database setting `arcadedb.dictionaryMaxRAM` caps the RAM the schema dic
 *Impact:* a query that sorts or filters on the old sign, for example with `ORDER BY ... DESC`, a leading minus or a score threshold, now gives the opposite result.
 
 *Action:* sort ascending and remove the negation you added. A threshold `> t` becomes `< -t`.
-
-[[upgrade-cypher-undeclared-local-datetime]]
-[discrete]
-====== 27.1.1 - In openCypher a local datetime in an undeclared property no longer matches a `datetime()`
-
-A property the schema does not declare that holds a local datetime (written by `localdatetime()`, or as a `LocalDateTime` from the Java API) was read as an instant in UTC, so it equalled a `datetime()` with the same wall clock. openCypher now keeps the two types apart, as Neo4j does (issue #13816). A property declared as `DATETIME`, `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` still compares by instant.
-
-*Impact:* a filter such as `WHERE n.ts > datetime(...)` on such a property returns no row for those values, and `=` against a `datetime()` or a stored zoned value is `false`. `DISTINCT` and grouping in openCypher no longer merge them with zoned values of the same instant.
-
-*Action:* compare with `localdatetime()`, or declare the property as `DATETIME`. See <<cypher-temporal-comparison,Temporal comparison>>.
 
 [discrete]
 ====== 27.1.1 - openCypher `toInteger()` trims a text, and `toInteger()` and `toFloat()` read hexadecimal
@@ -589,6 +716,17 @@ These four openCypher functions refused a value of the wrong kind that reaches t
 *Impact:* a schema script that declares such a property over existing texts fails, naming the first offending record. A type constraint `IS :: STRING` placed over a numeric property can be dropped, restoring the numeric declaration, only once the texts written under it are converted or removed. An integer under `LONG`, `DOUBLE` or `DECIMAL`, a `DOUBLE` that fits an `INTEGER`, an epoch `LONG` under `DATETIME` and `ALTER PROPERTY ... MIN`, `MAX` and `REGEXP` are unchanged.
 
 *Action:* convert the values first, for example `UPDATE T SET n = n.convert('INTEGER')`, then declare the property. See <<sql-create-property,`CREATE PROPERTY`>>.
+
+[discrete]
+====== 27.1.1 - `FLOAT`, `DOUBLE` and `DECIMAL` are refused over stored values of one of the other two
+
+`CREATE PROPERTY T.m DECIMAL` now fails when records of `T` or its subtypes already hold `m` as a `FLOAT` or a `DOUBLE`, and likewise `DOUBLE` over a `FLOAT` or a decimal, and `FLOAT` over a `DOUBLE` or a decimal (issue #15826). `DOUBLE` and `FLOAT` also fail over an integer they would read as another number (possible past 2^53 and 2^24). Before, the declaration was accepted, the record kept its value, and a query could find it with a scan and miss it through an index. The same refusal applies to a property rename, to `ALTER TYPE ... SUPERTYPE +` and to the openCypher `REQUIRE n.p IS :: FLOAT`.
+
+Two kinds of write that were silently skipped are now performed. SQL `UPDATE ... SET` writes a value whose only change is its type among `FLOAT`, `DOUBLE` and `DECIMAL` (on a declared property the new value is first converted to the declared type). SQL `UPDATE ... SET` and openCypher `MERGE ... ON MATCH SET` write a decimal that differs from the stored one only past the 17th digit.
+
+*Impact:* a schema script that declares one of these types over such values fails, naming the first offending record. A database that already holds such a declaration opens as before and is not changed.
+
+*Action:* convert the values first, for example `UPDATE T SET m = m.convert('DECIMAL')`, then declare the property. The same statement repairs a declaration made before the upgrade, with no index rebuild. See <<sql-create-property,`CREATE PROPERTY`>>.
 
 [discrete]
 ====== 27.1.1 - `MIN` and `MAX` of a date property are no longer shifted by the database time zone
@@ -904,6 +1042,25 @@ An export is now written to a temporary file next to the target and takes its na
 *Impact:* with `overwrite = true`, a target that is a symbolic link is replaced by the new file instead of being written through. An overwrite that skips records it cannot write reports an error and keeps the previous export. An overwrite fails when the server is not allowed to give the new file the owner, the group and the permissions of the old one. While an export with `overwrite = true` runs, the disk holds both the old and the new file.
 
 *Action:* if you export through a symbolic link, export to the real location instead. If the export file belongs to another user, change its owner to the user that runs the server. Make sure the disk has room for a second copy of the export. See <<sql-export-atomic-file,`EXPORT DATABASE`>>.
+
+[[upgrade-cypher-comprehension-repeated-variable]]
+[discrete]
+====== 27.1.1 - A node variable repeated in an openCypher pattern comprehension is one node
+
+A pattern comprehension that named a node variable twice, without the surrounding query binding it, let each occurrence match a different node (issue #16169): `RETURN [p = (a)-[]->(a) | p]` returned every edge of the graph instead of the self-loops. The same went for `[(a)-[*1..3]->(a) | ...]`, `[(a)-[]->(b)-[]->(a) | ...]` and `MATCH (a) RETURN [(a)-[]->(b)-[]->(b) | ...]`. A repeated variable is now the same node, as in `MATCH` and in Neo4j.
+
+*Impact:* such a comprehension returns fewer elements, and a `size()` over it is smaller.
+
+*Action:* none, unless a query relied on the old answer: give the two nodes different names, as in `[(a)-[]->(b) | ...]`.
+
+[discrete]
+====== 27.1.1 - The `WHERE` of an openCypher relationship pattern reads the node its hop reaches
+
+In the `WHERE` written inside a fixed-length relationship pattern, the node the hop reaches was read as null (issue #16133), so `+MATCH (a)-[r:R WHERE r.w = b.id]->(b)+` returned no row. It now returns the rows that match.
+
+*Impact:* such a statement can return rows it did not return before, and a `SET` or `DELETE` behind it changes them. A condition written to be true on a null, such as `b.id IS NULL`, no longer is. An expression that cannot be evaluated, such as `6 / r.w` on a `0`, fails the statement when the chosen plan reads that relationship.
+
+*Action:* review the statements whose relationship `WHERE` names the node on the far side of the hop, above all the ones that write.
 
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added

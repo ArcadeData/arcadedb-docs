@@ -101,7 +101,11 @@ Deleting the edge, or either of its vertices, updates both databases. Deleting a
 
 A transaction that writes edges on both sides commits in all the databases involved or in none: a conflict in any of them rolls all of them back. The databases are prepared first, then the one the transaction belongs to is committed, then the others.
 
-If the server stops between the two, the commit is completed when both databases are open again. The information needed is kept in records of the type `DatabaseLinkPending`, created with the first link. They are deleted by the commits that follow. Only the engine writes them: on a server no user can write, change or drop this type, whatever the permissions, and `EXPORT DATABASE` leaves it out.
+If the server stops between the two, the commit is completed when both databases are open again. The information needed is kept in records of the type `DatabaseLinkPending`, created with the first link. They are deleted by the commits that follow. Only the engine writes them: on a server no user can write, change or drop this type, whatever the permissions, and `EXPORT DATABASE` leaves it out. A database that already has a type of yours with that name cannot be linked: rename or drop the type first.
+
+If the other database fails after the first one is committed, the caller gets a `LinkedCommitIncompleteException` (HTTP status 409). The transaction *is* committed and the missing side is completed by the engine, so *do not run the transaction again*: its edges would be created twice.
+
+A commit is completed only against the database it was made with. If another copy has its name by then, with no link back or without the vertices of the new edges, the edges are left as they are and the server log says so. The commit is completed when the right copy is open again. If the copy you have is the one to keep, run `CHECK DATABASE FIX` on the database that stores the edges.
 
 Changing an edge across a link can fire triggers in both databases, for example when deleting a vertex deletes an edge stored in the other one. In each database a SQL trigger runs with the permissions its <<sql-triggers-creator,creator>> has there, and one with no creator recorded, or in another language, with the permissions of the user who commits. No trigger runs when the engine completes an interrupted commit.
 
@@ -156,6 +160,12 @@ g.V().hasLabel('Order').out('Contains').out('Has').values('name')
 
 The target is read with the permissions the same user has there. A user with no access to the target database is refused.
 
+In openCypher, the labels and relationship types a pattern names need the read permission in the linked database too, as those of the current database do. This includes negated ones, and patterns in `COUNT { }`, `EXISTS { }`, `WHERE` and pattern comprehensions:
+
+* A type that only the linked database has, and the user cannot read there, is refused before anything is read (HTTP 403).
+* A name both databases have is not refused upfront, so a query that stays in the current database needs no permission in the other one. A label is refused when the pattern reaches a record of the linked database, and a relationship type in `COUNT { }` and `EXISTS { }` when it meets a linked relationship.
+* A fixed-length hop checks the labels of a linked vertex before reading it: `(a)-[:R]->(b:B)` returns the `B` neighbors also when the user cannot read another neighbor.
+
 The body of a SQL trigger and the refresh of a materialized view, which run with the permissions of their <<sql-triggers-creator,creator>>, read the target with the permissions the creator has there. The user who fires the trigger or starts the refresh needs no access to the target.
 
 If the target database is not open, the query fails. If only the target record is missing, it is skipped, as a deleted vertex is.
@@ -196,6 +206,15 @@ A pattern is matched starting from the vertices of the database the query runs o
 
 |`+MATCH (o:Order)-[:Contains]->(p)-[:Has]->(q)+`
 |Complete: it starts from the local `Order` vertices
+
+|`+MATCH (x)-[:Shares]->(o:Order)+`, with `Shares` a type of both databases
+|Complete: it starts from the local `Order` vertices and finds the edges of both databases that end in them
+
+|`+MATCH (x)-[:Contains]->(p:Product)+`, with `Product` a type of both databases
+|It starts from the local `Product` vertices, so the edges into linked products are left out. Give `x` a label, such as `(x:Order)`, to get the edges stored here into both
+
+|`+MATCH (x)-[:Shares]->(o:Order)-[:Holds]->(b:Bike)+`, with `Shares` a type of both databases and `Bike` in the target
+|Complete: it starts from the local `Order` vertices and goes to both ends. A pattern comprehension over such a chain can leave out the matches that start in the target: use `COLLECT { MATCH ... RETURN ... }` instead
 
 |`+MATCH (p:Product)-[:Has]->(q)+`
 |No linked product: no local vertex leads to one. Run the query on the target database, or start the pattern from a local vertex

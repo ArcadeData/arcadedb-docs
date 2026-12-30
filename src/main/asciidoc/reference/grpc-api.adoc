@@ -242,7 +242,7 @@ is answered `RESOURCE_EXHAUSTED` before the method runs. The limit is fixed and 
 
 *Leader routing.* On a replicated cluster, `CreateDatabase`, `DropDatabase`, `CreateUser`, `UpdateUser`,
 `DeleteUser`, `SaveGroup`, `DeleteGroup`, `CreateApiToken`, `DeleteApiToken`, `TriggerBackup`, `ListBackups`,
-`DeleteBackup`, `RestoreBackup`, `RestoreDatabase`, and `ImportDatabase` are refused on a follower with
+`DeleteBackup`, `RestoreBackup`, `RestoreDatabase`, `ImportDatabase`, `ExportSecurity` and `ImportSecurity` are refused on a follower with
 `FAILED_PRECONDITION` and the leader's address in the `+arcadedb-leader-*+` trailers. gRPC has no request proxy, so the
 client redirects itself. _(Since v26.10.2; `TriggerBackup`, `ListBackups` and `DeleteBackup` since v26.12.1, before
 which a follower answered them from its own backup directory.)_ The
@@ -314,7 +314,32 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 | `ListApiTokens` | `ListApiTokensRequest` | `ListApiTokensResponse` | List API tokens as `ApiTokenInfo` (hash, last four characters, expiry, `expired` flag), never the token itself
 | `CreateApiToken` | `CreateApiTokenRequest` | `CreateApiTokenResponse` | Mint an API token. The plaintext `token` is returned once only. Refused with `FAILED_PRECONDITION` unless the channel uses TLS or the client is on loopback; a duplicate name is `ALREADY_EXISTS`
 | `DeleteApiToken` | `DeleteApiTokenRequest` | `DeleteApiTokenResponse` | Revoke a token by its `token_hash` (the plaintext token is not accepted)
+| `ExportSecurity` | `ExportSecurityRequest` | `ExportSecurityResponse` | _Since v27.1.1._ Users, groups and API tokens as one JSON document in `document_json`, password and token hashes included
+| `ImportSecurity` | `ImportSecurityRequest` | `ImportSecurityResponse` | _Since v27.1.1._ Install an exported document (`document_json`, `mode` = `merge` or `replace`, `include_root`). Answers the counts of `users`, `groups` and `api_tokens` imported
 |===
+
+[[grpc-security-export-import]]
+_(Since v27.1.1, issue #15716.)_ `ExportSecurity` and `ImportSecurity` are the RPC twins of the HTTP calls, with the same
+document, modes and rules: see <<http-security-export-import,Export and import users, groups and API tokens>> before you
+use them. The differences on gRPC:
+
+* A follower does not forward them: it refuses with `FAILED_PRECONDITION` and names the leader, see _Leader routing_
+  above.
+* Both are refused with `FAILED_PRECONDITION` unless the channel uses TLS, the client is on loopback, or a proxy listed
+  in `arcadedb.server.apiTokenTrustedProxies` reports `https`, whatever `arcadedb.server.apiTokenRequireSecureTransport`
+  says.
+* A request of the admin service is limited to 1 MiB, so a larger document is refused with `RESOURCE_EXHAUSTED`: import
+  it over HTTP.
+* The server does not limit the size of the exported document, but a gRPC client refuses an answer over its own inbound
+  message limit, 4 MiB by default, with `RESOURCE_EXHAUSTED`. The Java client `RemoteGrpcServer` accepts 150 MiB. With
+  any other client, raise that limit or export over HTTP.
+* A document that cannot be imported is `INVALID_ARGUMENT`. An import that did not complete is `UNAVAILABLE`, and its
+  description names what was applied, what is unconfirmed and what was not applied. Send the same request again. When
+  something is unconfirmed, do it before you make any other security change, because the unconfirmed one may still be
+  applied.
+* When a node of the cluster is down, or has not proved that it can read the change, `ImportSecurity` is refused with
+  `FAILED_PRECONDITION`, as `SaveGroup` is. The description names the node. Nothing was changed: send the request again
+  when all the nodes are upgraded and reachable.
 
 *Settings*
 
@@ -323,7 +348,7 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 | RPC | Request | Response | Description
 
 | `SetServerSetting` | `SetServerSettingRequest` | `SetServerSettingResponse` | Set a server setting. `key` and `value` are separate fields, so a value with spaces needs no quoting
-| `SetDatabaseSetting` | `SetDatabaseSettingRequest` | `SetDatabaseSettingResponse` | Set a setting of one database
+| `SetDatabaseSetting` | `SetDatabaseSettingRequest` | `SetDatabaseSettingResponse` | Set a setting of one database. A server or JVM setting is refused with `INVALID_ARGUMENT` _(since v27.1.1)_
 |===
 
 *Backup, restore, and import*
