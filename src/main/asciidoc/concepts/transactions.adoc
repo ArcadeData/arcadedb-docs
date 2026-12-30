@@ -296,6 +296,13 @@ _(since v26.11.1)_. Likewise, a transaction deleting a vertex fails and can be r
 transaction committed an edge of a `UNIDIRECTIONAL` type ending in that bucket after the delete looked for its incoming
 edges.
 
+*Removing edges during concurrent commits.* A transaction that removes an edge while another transaction's commit is still
+being applied can meet a state where one side of a relationship is visible and the other is not yet. The removal then fails
+with a retryable `ConcurrentModificationException`, so `database.transaction(...)` and the HTTP API retry it. This applies to
+`delete()` of a vertex or an edge, `MOVE VERTEX` and an openCypher label change _(since v27.1.1, issue #16313; before, such a
+removal could leave a link to a deleted edge, or later an extra relationship)_. The upgrade does not repair links broken by an
+earlier version: run <<sql-check-database,`CHECK DATABASE FIX`>> to repair them.
+
 *Traversals during concurrent deletes.* A traversal (a Cypher `MATCH`, a SQL `out()`/`in()`, or `getVertices()`/`getEdges()`
 in Java) that reaches a vertex or an edge another transaction deletes and commits before the traversal reads it fails with a
 retryable `ConcurrentModificationException`, so `database.transaction(...)` and the HTTP API retry it. A record looked up by
@@ -336,7 +343,13 @@ each record. What only the index can answer is refused with a retryable `Concurr
 direct lookup on the index in Java, `SELECT` and `DELETE` on an `index:` target, `SEARCH_INDEX`, `SEARCH_FIELDS` and their
 `_MORE` forms, the full-text and vector procedures and functions, Java `nearestTo()`, and `INSERT ... ON DUPLICATE KEY SKIP`
 when the new index is unique. A Redis key lookup answers `TRYAGAIN`. The retried transaction uses the index from its first
-write. In an HA cluster, a transaction open on a follower may not be covered.
+write.
+
+The same applies in an HA cluster to a transaction open on a follower when the index is created on the leader _(since v27.1.1,
+issue #16289; before, its queries through the new index missed its own writes, and if the follower became the leader before the
+commit, the records were stored without their entries in the index, on every server: run <<sql-rebuild-index,`REBUILD INDEX`>>
+on an index affected this way)_. The commit on a follower is still refused with a retryable error, as for any write prepared
+before a schema change (see <<ha-concepts,High Availability>>).
 
 [[writes-during-index-ddl]]
 *Writes during an index change.* A SQL write (`INSERT`, `UPDATE`, `DELETE`, `CREATE VERTEX`, `CREATE EDGE`, and the writes of a
