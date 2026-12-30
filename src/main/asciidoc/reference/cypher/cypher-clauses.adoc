@@ -933,10 +933,25 @@ node holds is still a `DuplicatedKeyException`. `database.transaction(...)` and 
 conflict, and the retry runs against the new state. _(Since v26.12.1, issue #14071; before, the second commit failed with a
 `DuplicatedKeyException`, HTTP `409`, which a client cannot tell from a real duplicate.)_
 
+A write also processes each matched relationship once when the `MATCH` reads its relationships through an index whose
+property the statement writes. With an index on `E(k1, k2)`, `MATCH ()-[r:E {k1: 1}]->() SET r.k2 = r.k2 + 1000` reads the
+matching index entries first, then updates. Only the record addresses are held, and they count against
+xref:reference/settings.adoc#settings-sql[`arcadedb.queryMaxHeapRAM`]. A read-only statement, and a write that touches no
+property of the index, still walk the index as they go. _(Since v27.1.1, issue #15858; before, such a statement could run
+without end, or repeat or miss relationships.)_
+
 A `SET` updates each matched node once, even when it writes the indexed property the `MATCH` reads its nodes by:
 `MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000` with an index on `A.k` reads the range of the index first, then
 updates. Only the record addresses are held, a few bytes per node. Before v26.11.1 such a statement met the nodes it had
 just updated again further on in the index and ran out of memory. _(Since v26.11.1)_
+
+The same holds for a composite index searched by its leading properties: with an index on `C(k1, k2)`,
+`MATCH (n:C {k1: 1}) SET n.k2 = n.k2 + 1000` reads the matching entries first, then updates, and so does a statement that
+writes `k2` through another variable. A statement that writes and contains a `CALL` or a subquery reads first whatever
+properties it writes. The addresses count against
+xref:reference/settings.adoc#settings-sql[`arcadedb.queryMaxHeapRAM`]. A read-only statement, and a write that touches no
+property of the index, still walk the index as they go, so a `LIMIT` stops them early. _(Since v27.1.1, issue #15815;
+before, such a statement could run without end or skip nodes.)_
 
 A property value must be a scalar, a list of scalars, or a `point()` value. A map value (`SET p.address =
 {city: 'Rome'}`), or a right-hand side of `=` / `+=` that is neither a map nor an entity (`SET p = 5`), is
@@ -1024,6 +1039,8 @@ NOTE: _(Since v26.12.1)_ `id()` and `elementId()` of a node or relationship dele
 NOTE: _(Since v26.12.1)_ A `DETACH DELETE` that follows a relationship pattern (`MATCH (a)-[r]->(b) DETACH DELETE a, b`, directly, behind a `WITH` that neither aggregates nor sorts, or inside a `FOREACH` or `CALL { ... }` body) reads every matched row into memory before the first deletion, so removing the relationships of `a` cannot cut short the walk of `a`'s relationships. The rows count against the query memory limits (`queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`): past them the statement fails and nothing is deleted. A plain `DELETE`, a `DETACH DELETE` of the matched relationship variables only, and a `DETACH DELETE` after a node-only `MATCH` are not read first by this rule (a delete of a relationship can be, see the next note). Up to 26.11.1 such a statement could silently process only part of the rows once `a` had more than about 100 relationships, so it deleted, set or returned only some of the matched nodes (issue #12254).
 
 NOTE: _(Since v26.12.1)_ A `DELETE r` or `DETACH DELETE r` of a relationship also reads every matched row into memory before the first deletion when a later expansion could reach the same relationship again: the part of the query since the last `WITH` holds more than one relationship pattern (two `MATCH` clauses, two patterns of one `MATCH`, or a path of two hops), a relationship without a direction (`-[r]-`), or rows that come ahead of the pattern from an `UNWIND`, `LOAD CSV`, `CALL`, `CALL { ... }` or an earlier `WITH` (unless that `WITH` aggregates everything into one row). The same holds inside a `FOREACH` or `CALL { ... }` body that deletes. The rows count against `queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`, as above. A bulk delete over one relationship pattern with a direction, fed by the `MATCH` alone (`MATCH ()-[r:T]->() DELETE r`), reaches each relationship once and keeps streaming. Up to 26.11.1 the first rows deleted the relationship before the later rows expanded again, so `MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DELETE r RETURN i` answered 100 rows instead of 500, and every clause after the `DELETE` ran for those rows only (issue #12521).
+
+NOTE: _(Since v27.1.1)_ A `WITH` that neither aggregates nor sorts hands its rows on one at a time, so a delete behind it also weighs the `MATCH` in front of it. `UNWIND range(1, 250) AS k MATCH (n:T {id: k % 7}) WITH n, k DELETE n RETURN k` answers all 250 rows, and so does the same delete of a relationship. A plain `DELETE` of a node deletes once every row has been read, or reads the rows first when a later clause reads the graph. A `FOREACH` or `CALL { ... }` body that deletes a node or a relationship reads the rows first when the `MATCH` that feeds it can bind the same one for more than one row (it runs once per incoming row, or follows another `MATCH`), with or without a `WITH`, and those rows count against `queryMaxHeapElementsAllowedPerOp` and `queryMaxHeapRAM`. A bulk delete such as `MATCH (n) WITH n DELETE n` keeps streaming. Before, such a statement could stop after the first 200 rows, and every clause after the delete ran for those rows only (issue #15817).
 
 NOTE: This includes the incoming edges of a unidirectional edge type, which the node itself does not store: `DELETE` refuses a node they still point to, and `DETACH DELETE` removes them. Deleting a vertex through the Java API or SQL `DELETE VERTEX` removes them too. The first vertex deleted in a transaction scans the unidirectional edge types to find them, so on a very large unidirectional type prefer deleting many vertices in one transaction.
 
@@ -1349,6 +1366,23 @@ of the example returned 100, the rows of a pattern `MERGE ... ON MATCH SET` that
 held before a later row wrote it, and a `FOREACH` followed by a `RETURN` or a `WITH` streamed its rows (issues #12656
 and #13141).
 
+_(Since v27.1.1, issue #16085)_ The same holds for what the body of a `CALL { ... }` writes to existing nodes and
+relationships. When a later clause reads it, the body runs for every row before the first row is handed on, so a node
+that the body returned for an earlier row, or an outer variable of an earlier row, reads what the later runs wrote:
+
+[source,cypher]
+----
+// Both rows return 7. The run for the second row writes the node that the first row returned.
+UNWIND [1, 2] AS k
+CALL (k) { MATCH (n:A {id: 2}), (m:A {id: 4 - k}) SET m.v = 7 RETURN n }
+RETURN k, n.v
+----
+
+As for a `SET`, the rows are held in memory meanwhile and count against the query memory limits. Rows keep streaming
+when no later clause reads what the body writes, and when the body only creates or deletes records. With
+`IN TRANSACTIONS`, a row reads the later writes of its own batch only. The rows returned by the last run of the body are
+left as the body returned them.
+
 This includes an aggregation that groups by the written node. _(Since v26.12.1)_ In
 `MATCH (n:T) UNWIND range(1, 250) AS i SET n.v = i WITH n, sum(n.v) AS s RETURN s`, with one `:T` node, every row is
 written before `sum()` reads, so `s` is 62500 (250 times 250). Up to 26.11.1 it was 42500 (issue #15218).
@@ -1459,6 +1493,13 @@ RETURN p.name, movies
 repeats one of those variables (`WITH *, count(*) AS p`) is refused as a column defined twice, and when the variables in
 scope are only known at run time (see <<cypher-return,RETURN>>) the grouping keys must be listed explicitly.
 _(Since v26.12.1: before, such a `WITH` grouped by nothing and answered a single row with those variables `null`, issue #13879.)_
+
+`WITH DISTINCT *` compares every variable in scope, named relationships included, also when no other clause reads them:
+two rows that differ only in which of two parallel relationships they matched are two rows. A relationship written without
+a variable (`-[:KNOWS]->`) is not part of the row. The same applies to `CALL (*) { ... }` and `CALL { WITH * ... }`, whose
+body sees every outer relationship variable, also in its `MATCH` patterns, their `WHERE` and the `ORDER BY` of its `RETURN`.
+_(Since v27.1.1: before, such a relationship could be missing from the row, so `WITH DISTINCT *` merged those rows and a
+subquery body matched any relationship or returned no rows, issue #15829.)_
 
 ---
 
@@ -2323,6 +2364,11 @@ was returned, and a `UNION` inside it compared values by their text.)_
 to `null` on it, the same columns a matching row carries (with `RETURN *`, the variables in scope at the subquery's
 `RETURN`). An outer variable the subquery imports keeps its value. _(Since v26.12.1: before, those columns were left
 out of the row, so `RETURN *` answered fewer columns than the query declared.)_
+
+NOTE: _(Since v27.1.1, issue #16131)_ When the body of a `CALL { }` writes existing nodes or relationships, a later clause writes
+too and no later clause reads what the body writes, the rows run one at a time, in order, as they do for a `SET`: the body and the
+writes after it run for one row before the body runs for the next one. Before, the body could run for up to 100 rows first, so the
+write of an earlier row replaced the write of a later one. This does not apply to `CALL { } IN TRANSACTIONS`.
 
 TIP: In a statement that does not write, the body of a `CALL { }`, `EXISTS { }`, `COUNT { }` or `COLLECT { }` is
 planned once per execution of the statement and run again for each outer row, instead of being planned again for every
