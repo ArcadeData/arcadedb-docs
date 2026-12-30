@@ -1342,6 +1342,24 @@ bulk upsert: a `MERGE` of a single node by the same label and the same keys as a
 them with an `ON CREATE SET` or `ON MATCH SET` (`UNWIND $rows AS row MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})`),
 because a key finds the one node whichever of the two `MERGE` clauses created it.
 
+A `MERGE` inside a `FOREACH` or a `CALL { ... }` body is weighed the same way against the `MERGE` clauses before it.
+_(Since v27.1.1, issue #16298)_ Where the two conflict, the `MERGE` in front runs for every row before the body runs for the
+first one, and the rows are held in memory meanwhile. The bulk upsert still keeps streaming, also across the body
+(`MERGE (a:P {id: row.id}) FOREACH (x IN row.friends | MERGE (b:P {id: x}) MERGE (a)-[:R]->(b))`):
+
+[source,cypher]
+----
+// 500 :P nodes: the first MERGE creates 250 without `g`, so the body finds none with g = 1 and creates 250 more.
+UNWIND range(1, 250) AS i
+MERGE (p:P {id: i})
+FOREACH (_ IN [1] | MERGE (:P {id: 251 - i, g: 1}))
+RETURN count(*)
+----
+
+Before, the `MERGE` of a later row could find the nodes the body had created for an earlier one, so the example left 400
+nodes. A path `MERGE` that creates a node with no label, or with a dynamic label, after the start of its pattern is now
+weighed against an earlier single-node `MERGE` too.
+
 The same holds for what the body of a `CALL { ... }` that runs once per row creates (with `CREATE` or `MERGE`, also inside
 a `FOREACH`, a nested `CALL { ... }` or any branch of a `UNION`, or through a write procedure). _(Since v26.12.1)_ A
 `MERGE` or `MATCH` after the subquery that names such a label or relationship type starts only once the body has run for
