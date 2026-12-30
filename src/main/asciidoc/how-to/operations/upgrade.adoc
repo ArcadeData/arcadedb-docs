@@ -564,6 +564,15 @@ A `BYTE`, `SHORT`, `INTEGER`, `FLOAT`, `DOUBLE` or `DECIMAL` property compared w
 *Action:* none, unless a query relied on the indexed lookup finding nothing.
 
 [discrete]
+====== 27.1.1 - A `FLOAT` value finds the same rows on an indexed `DOUBLE` property as without the index
+
+Without an index, a `FLOAT` value compared with a `DOUBLE` property is equal to every double that rounds to it, so `0.1f` equals both `0.1` and `0.10000000149011612`. An index on the property looked up `0.1` only, so SQL, openCypher and the Java select API answered differently once the property was indexed (issue #15884). They now answer as the scan does.
+
+*Impact:* a query with a `FLOAT` parameter on an indexed `DOUBLE` property can return different rows: an equality, `IN`, `<=` or `>=` can find more, and `<` or `>` fewer. A `HASH` index cannot be read by range, so a `FLOAT` value on it is now answered by a scan of the type. In an openCypher join where the `FLOAT` comes from an undeclared property, a statement that writes repeats that scan for each such row.
+
+*Action:* none for most installations. On a `HASH` index, pass the value as a `DOUBLE` to keep the point lookup.
+
+[discrete]
 ====== 27.1.1 - `BACKUP DATABASE` refuses a name ending in `.partial`
 
 The archive `BACKUP DATABASE 'weekly.partial'` wrote was later deleted as the leftover of an interrupted backup (issue #15387). Such a name is now refused, and an existing complete archive with that suffix is kept, with a warning in the log.
@@ -680,6 +689,17 @@ These four openCypher functions refused a value of the wrong kind that reaches t
 *Impact:* a schema script that declares such a property over existing texts fails, naming the first offending record. A type constraint `IS :: STRING` placed over a numeric property can be dropped, restoring the numeric declaration, only once the texts written under it are converted or removed. An integer under `LONG`, `DOUBLE` or `DECIMAL`, a `DOUBLE` that fits an `INTEGER`, an epoch `LONG` under `DATETIME` and `ALTER PROPERTY ... MIN`, `MAX` and `REGEXP` are unchanged.
 
 *Action:* convert the values first, for example `UPDATE T SET n = n.convert('INTEGER')`, then declare the property. See <<sql-create-property,`CREATE PROPERTY`>>.
+
+[discrete]
+====== 27.1.1 - `FLOAT`, `DOUBLE` and `DECIMAL` are refused over stored values of one of the other two
+
+`CREATE PROPERTY T.m DECIMAL` now fails when records of `T` or its subtypes already hold `m` as a `FLOAT` or a `DOUBLE`, and likewise `DOUBLE` over a `FLOAT` or a decimal, and `FLOAT` over a `DOUBLE` or a decimal (issue #15826). `DOUBLE` and `FLOAT` also fail over an integer they would read as another number (possible past 2^53 and 2^24). Before, the declaration was accepted, the record kept its value, and a query could find it with a scan and miss it through an index. The same refusal applies to a property rename, to `ALTER TYPE ... SUPERTYPE +` and to the openCypher `REQUIRE n.p IS :: FLOAT`.
+
+Two kinds of write that were silently skipped are now performed. SQL `UPDATE ... SET` writes a value whose only change is its type among `FLOAT`, `DOUBLE` and `DECIMAL` (on a declared property the new value is first converted to the declared type). SQL `UPDATE ... SET` and openCypher `MERGE ... ON MATCH SET` write a decimal that differs from the stored one only past the 17th digit.
+
+*Impact:* a schema script that declares one of these types over such values fails, naming the first offending record. A database that already holds such a declaration opens as before and is not changed.
+
+*Action:* convert the values first, for example `UPDATE T SET m = m.convert('DECIMAL')`, then declare the property. The same statement repairs a declaration made before the upgrade, with no index rebuild. See <<sql-create-property,`CREATE PROPERTY`>>.
 
 [discrete]
 ====== 27.1.1 - `MIN` and `MAX` of a date property are no longer shifted by the database time zone
