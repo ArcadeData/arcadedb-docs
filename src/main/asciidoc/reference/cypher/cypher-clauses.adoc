@@ -1349,6 +1349,19 @@ read from `LOAD CSV` rows or from a literal list are not graph properties and ne
 NOTE: Up to 26.10.2 the rows were projected in batches of 100, so the rows after the first 100 could see the write and
 return the new value; adding a `WITH *` changed the result (issue #11005).
 
+_(Since v27.1.1, issue #16267)_ A `MATCH` that comes after a `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` or `FOREACH`, or after a procedure or a `CALL { }` subquery that writes, can be planned by the cost-based optimizer, so it can start from the most selective end of its pattern:
+
+[source,cypher]
+----
+MATCH (a:Person {id: $id})
+SET a.seen = true
+WITH a
+MATCH (a)-[:KNOWS]->(b:Person)
+RETURN b
+----
+
+It sees everything the statement wrote before it. Where a write can change what the `MATCH` reads, every row is written first, behind the `EAGER (read/write barrier)` step, and otherwise the rows keep streaming. Such a `MATCH` reads no <<graph-olap,Graph Analytical View>>, because a view holds the graph from before the statement. Two answers differ from earlier releases: a node that gets its second label in the statement no longer lets one relationship serve two hops of a pattern, and a `MATCH` that finds nothing from a node the statement deleted answers no row instead of being able to fail with a `DeletedEntityException`. A `MATCH` after a `CALL { } IN TRANSACTIONS` that writes, or before a `CALL { }` or `FOREACH` body that writes, is not planned this way, and neither is a pattern the optimizer does not support, such as `shortestPath` or a quantified path.
+
 The other way round, a clause after a write reads the write of every row, as in Neo4j. _(Since v26.12.1)_ A `SET`, a
 `REMOVE`, a `MERGE` with `ON CREATE SET` / `ON MATCH SET`, or a `FOREACH` that another clause follows (a `RETURN`, a
 `WITH` or a read) runs for every row before it hands the first row on, so when several rows hold the same node they all
@@ -2346,6 +2359,8 @@ RETURN a, b, sum
 ----
 
 Subqueries allow you to isolate complex query logic, perform computations on imported variables, and return results back to the outer query.
+
+NOTE: _(Since v27.1.1, issue #16221)_ A `MATCH` before or after a `CALL` that only reads, of a procedure or of a subquery, is planned by the cost-based optimizer, so it can use indexes and start from the most selective end of its pattern. Before, such a statement ran step by step as a whole. The rows are the same, but without an `ORDER BY` they can come in another order. A `MATCH` still runs step by step after a `CALL` whose columns are known only when it runs: `YIELD *`, or no `YIELD`, of a function or of a procedure the engine does not know, and a subquery whose `RETURN *` hands on the columns of a procedure called without a `YIELD`. Two wrong answers are also fixed: after `CALL { MATCH (x)-[r:T]->(y) RETURN * }`, a later `MATCH (p)-[r:T]->(q)` matches the relationship `r` the row holds, instead of answering too many rows; and a relationship that only the `WHERE` of a `SEARCH` clause reads is no longer taken for an unused one, which made the search find nothing.
 
 NOTE: _(Since v26.12.1, issue #13282)_ In a `CALL { }` without a scope list, the leading `WITH` imports an outer variable only as a plain reference: `WITH x` or `WITH x AS x` (or `WITH *` for all of them). A leading `WITH` that reads an outer variable inside an alias or an expression (`WITH x AS q`, `WITH x + 1 AS q`), or in its own `WHERE` or `ORDER BY`, without also naming it as a plain reference, is refused with an `UndefinedVariable` error that names the rule, as Neo4j does. Import it first and compute afterwards (`WITH x WITH x AS q`, or `WITH x, x * 2 AS d`), or list it in the scope clause (`CALL (x) { WITH x AS q ... }`). Before v26.12.1 such a statement ran and the body read the variable as `null`, so a writing body such as `CALL { WITH x AS q CREATE (:C {q: q}) } IN TRANSACTIONS` created nodes without the property.
 
