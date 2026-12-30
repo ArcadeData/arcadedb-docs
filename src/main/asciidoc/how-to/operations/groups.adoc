@@ -31,6 +31,7 @@ _(Since v26.12.1.)_ Any other name in `access` is refused when the group is save
 If set, all the read operations (lookups and queries) will be limited to maximum `<readTimeout>` milliseconds.
 This is useful to limit users to execute expensive commands and queries impacting the performance of the server and therefore other connected users.
 _(Since v26.12.1.)_ A statement stopped by this limit answers HTTP `400` with `"error": "Timeout"`, not `500`.
+_(Since v27.1.1)_ It also applies to <<timeseries-query-limits,time series queries>> made through the time series, Grafana, PromQL, Prometheus `remote_read` and gRPC endpoints.
 * `resultSetLimit` if present, specify the maximum number of rows a SQL or openCypher query or command answers. -1 means no limits.
 It caps the rows the statement returns, not the records it reads: a `WHERE`, an aggregate or an `ORDER BY` runs over every record the user may read, and only the rows it answers are cut at the limit.
 In openCypher the limit applies to the statement as a whole, a `UNION` included; the subqueries, procedures and functions the statement runs to compute its rows are not limited on their own.
@@ -40,6 +41,7 @@ _(Since v26.12.1)_ It also caps the rows a query answers through Gremlin and the
 The Java record API (`iterateType()`, `iterateBucket()`) does not apply it, by design: `resultSetLimit` caps the rows a query engine answers, not a scan, so only `readTimeout` bounds these iterators.
 Since every record is read, set `readTimeout` together with `resultSetLimit` to bound the work of a scan.
 _(Since v26.12.1, issue #12888. Before, the limit cut every bucket scan short, so a filter, an aggregate or an `ORDER BY` could silently answer from part of the data.)_
+_(Since v27.1.1)_ It also caps <<timeseries-query-limits,time series queries>> made through the time series, Grafana, PromQL, Prometheus `remote_read` and gRPC endpoints, and a cut answer is flagged.
 A `LIMIT` (or `TIMEOUT`) in the statement that is lower than the group's limit is kept, also when the `LIMIT` is a parameter (`LIMIT :n`, `LIMIT ?`).
 Both limits apply only to the users of the group: other users running the same statement are not affected.
 
@@ -58,7 +60,11 @@ Grant `backupDatabase` only to users you trust with the backups of the server:
 * When automatic backups are enabled, every `BACKUP DATABASE` applies the configured retention, so repeated backups can delete older archives. The caller can also encrypt a backup with a key of their own. Keep a copy of the archives where the user cannot reach it.
 * The `exports` directory is shared by all the databases of the server, so `EXPORT DATABASE ... WITH overwrite = true` still requires `updateSecurity`. With `backupDatabase` only, an export always creates a new file: give each one its own name, or no name, as the default one is unique.
 
-In a cluster, a group or an API token with `backupDatabase` is refused with HTTP `409` until every node runs v27.1.1 or later.
+In a cluster, a change that adds a `backupDatabase` grant (to a new or an existing group or API token, or on another database) is refused with HTTP `409` until every node runs v27.1.1 or later. Changes that add no grant, such as revoking a token or removing access from a group, are not refused because of the grants already there. While some nodes are older:
+
+* A change that is accepted still carries the existing grants to every node. A node older than 26.12.1 that receives them fails the requests of the users who hold the permission, so upgrade it.
+* A node that joins is not sent the groups or the API tokens while they grant the permission, until a later change is accepted.
+* A grant added by editing `server-groups.json` by hand on one node is not checked: the next group change made from that node sends it to the others.
 ====
 
 You can profile the access of each group up to the type level.

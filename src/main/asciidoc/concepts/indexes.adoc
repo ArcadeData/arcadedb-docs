@@ -47,6 +47,8 @@ ArcadeDB's default index uses a https://en.wikipedia.org/wiki/Log-structured_mer
 
 NOTE: _(Since v26.12.1)_ A compaction, and the <<index-sorted-bulk-build,sorted bulk build>>, forces the files it publishes to disk (fsync) before it drops the files they replace, so a power loss or an OS crash cannot leave an index pointing at files that never reached the disk. Each compaction round pays that fsync. When the pages are not on the disk within `arcadedb.flushAllPagesTimeout` (a backup holding the flush, for example) or a file cannot be forced, a compaction is not published and is retried later, and a sorted bulk build fails and leaves the index it replaces as it was.
 
+NOTE: _(Since v27.1.1, issue #15871)_ A compaction that becomes due while it cannot start, because the queues of the asynchronous workers are full or a backup has suspended page flushing, is kept and scheduled again by an idle worker once that is over, so an LSM Tree or dense vector index does not wait for its next write to be compacted. Before, it was left to the next commit, and an LSM Tree compaction scheduled before a backup and run during it left the index without compaction until the database was reopened.
+
 NOTE: _(Since v26.12.1)_ A compaction stops when a page of an LSM Tree index file (the full-text and geospatial indexes use one too) reads as blank, all zeros: ArcadeDB never leaves such a page, so the storage returned wrong data. The compaction fails, keeps the old files and logs a `SEVERE` message starting with `Refusing to compact index` that names the file and the page; <<sql-compact-index,`COMPACT INDEX`>> returns it as an error. Before, the page was merged as an empty one and its keys were silently lost from the index while the records stayed. Check the storage, then run <<sql-rebuild-index,`REBUILD INDEX`>> on the affected index, for example ``REBUILD INDEX `Profile[email]` ``, or `REBUILD INDEX *` if you cannot tell from the message which one it is. Until then the message comes back at every retry, and lookups, `UPSERT` and unique checks included, can miss the keys held by that page. `REBUILD INDEX` also recreates the entries an earlier version lost this way.
 
 Why ArcadeDB picks LSM by default:
@@ -100,9 +102,23 @@ therefore never returns a row that breaks its own `WHERE`, and a `DELETE` or `UP
 a record that has just left the range. This holds however the records are loaded, in index order or in physical order,
 on one thread or on the workers of a parallel scan, and `PROFILE` counts the rows under the same
 `rows checked against their key after a commit`. A record a commit moved to another key still inside the range is
-returned with its new value, so an `ORDER BY` answered from the index can show it out of order. The check is not made on
-a case-insensitive index or an index on the items of a list (`BY ITEM`), whose records are returned as loaded, nor for
-`SEARCH_INDEX` on a full-text index.
+returned with its new value, so an `ORDER BY` answered from the index can show it out of order, except in the case below.
+The range check is not made on a case-insensitive index or an index on the items of a list (`BY ITEM`), whose records are
+returned as loaded, nor for `SEARCH_INDEX` on a full-text index.
+
+When the index order is what answers the `ORDER BY` of a SQL statement, so that no sort follows, the rows stay in that
+order while other transactions commit _(since v27.1.1, issue #16020)_. A record that now has another key makes the query
+reopen the index after the last key it returned, and each record is returned at most once:
+
+* a record that moved ahead of the read is returned at its new position;
+* a record that moved behind it before being read is *not returned*, which can happen for example with
+  `ORDER BY updatedAt DESC` on records that are being updated;
+* under `REPEATABLE_READ`, a record the transaction read before another transaction changed its sort key can be missing
+  from a later ordered read.
+
+On data rewritten faster than it can be read, the query stops reopening the index (after 64 times, or once it has to
+remember more than 262,144 returned records) and leaves such records out: the rows stay in order, a warning is logged and
+`PROFILE` counts them. Ranges on case-insensitive and `BY ITEM` indexes are not covered.
 
 An OpenCypher `ORDER BY` on the indexed property itself, under a `LIMIT`, is answered from the index order instead, so
 the scan stops at the first rows rather than reading the whole range (see <<cypher-keyset-pagination,keyset pagination>>).
@@ -166,9 +182,13 @@ Two modes are available: `UNIQUE_HASH` (rejects duplicates) and `NOTUNIQUE_HASH`
 
 A hash index answers an equality on its whole key only. A composite hash index on `(a, b)` is used when a query holds both `a` and `b` equal to a value, never for a condition on `a` alone: such a query is answered by a scan or by another index, without an error. With `NULL_STRATEGY INDEX`, a unique index (`UNIQUE` or `UNIQUE_HASH`) accepts any number of records whose key is entirely null, and `WHERE p IS NULL` returns all of them.
 
+On a `DECIMAL` property, a SQL lookup by a `DOUBLE` or `FLOAT` value (`WHERE price = 0.1`, `price IN [0.1]`) cannot be answered by a hash index: the value equals every decimal of at most 17 significant digits that rounds to it, and an index with no key order cannot find them all. Such a lookup reads every record of the type instead, so it returns the same rows as without the index, at the cost of a full scan. Pass a `DECIMAL` value (from Java, a `BigDecimal`), or use an `LSM_TREE` index, to keep the index lookup. `EXPLAIN` names the possible scan, and `PROFILE` shows whether the index or the scan answered. Querying the index itself (`SELECT FROM index:<name> WHERE key = 0.1`) still reads only the one key the value converts to. _(Since v27.1.1, issue #15853)_ Before, the lookup returned only the rows of that one key.
+
 On a list item or a map value with no declared type, a hash index keys a number by its value, as an `LSM_TREE` index does: `2` and `2.0` are one key, and `UNIQUE_HASH` refuses `[2.0]` once `[2]` is stored _(since v27.1.1, issue #14794)_. A hash index of this kind created before v27.1.1 keeps its old keys until `REBUILD INDEX`, see <<upgrade-hash-index-untyped-keys,the upgrade notes>>.
 
 The entries of a bucket page are not kept in key order, so an insert appends the entry and one slot instead of shifting the slot directory. The page size defaults to 4 KB for fixed-width keys (numbers, dates, links) and 16 KB when a key column is a `STRING`, `BINARY` or `DECIMAL`; on the workloads measured this made hash inserts as fast as LSM or faster, and point lookups about three times faster. Since 26.10.2 a `NOTUNIQUE_HASH` key keeps its record ids inline in its entry while they take up to a quarter of a page; past that they move to pages of their own, and adding a record to the key writes the last of those pages only. Inserting into a key costs the same whether it holds ten record ids or millions, so `NOTUNIQUE_HASH` also suits low-cardinality columns, and the pages freed by deletions are reused. Hash indexes created before 26.10.2 keep every record id inline, where a key with thousands of records is slow to insert into, until `REBUILD INDEX` moves them to the current layout. An older server refuses to open a database holding a hash index created or rebuilt by 26.10.2 or later, naming the unknown layout version: before such a downgrade, drop the hash indexes and recreate them after it. Hash indexes created by an earlier version with sorted pages keep those pages (and their page size) and keep working; `REBUILD INDEX` moves them to the current layout. The layout version is part of the index file name, and a server that predates it does not check it: it would read the new pages as sorted ones and corrupt the index. Never open a database holding a hash index in the current layout with an older server; after a downgrade, drop and recreate the hash indexes first (the bucket pages also carry a bit in the header that older servers misread). Smaller pages mean more of them (about 16 times more than at 64 KB for the same data), so expect more, smaller files, and a lookup scans the tags of the page, so an explicit page size above 16 KB makes hash lookups slower than the default, not faster; the directory is copied on every doubling and the previous copy stays in the file until the next rebuild.
+
+NOTE: _(Since v27.1.1, issue #16249)_ A hash index whose first (metadata) page is missing, because it was lost in a crash and the write-ahead log does not hold it either, stays in the schema but is reported as not valid. Queries scan the type instead of using it, and writes that need the index are refused with a message naming <<sql-rebuild-index,`REBUILD INDEX`>>. Repair it with ``REBUILD INDEX `Doc[code]` `` (with the name of your index), `REBUILD INDEX *` or `CHECK DATABASE FIX`; `DROP INDEX` works on it too. A manual index has to be dropped and created again. On an HA cluster, a node that opens with such a `UNIQUE_HASH` index on a type handles it as an unavailable unique index (`UNAVAILABLE_UNIQUE_INDEX`) and resyncs the database from the leader. When the write-ahead log does hold the page, crash recovery restores it and the index works as soon as the database is open.
 
 [[index-vector]]
 ==== Dense Vector Index (LSM_VECTOR)
@@ -339,6 +359,8 @@ NOTE: An embedded document has no order, so it cannot be an `LSM_TREE` index key
 NOTE: A `MAP` value indexed as a whole (without `BY KEY`/`BY VALUE`) is ordered by its sorted (key, value) pairs, independently of the insertion order of the entries. An index of this kind created with an earlier version must be rebuilt after upgrading (<<sql-rebuild-index,`REBUILD INDEX`>>).
 
 NOTE: An index on a `DURATION` property serves equality, `IN` and prefix lookups on a composite index, but not a range (`<`, `<=`, `>`, `>=`, `BETWEEN`), an `ORDER BY` or `min()` / `max()`: those are answered by a scan, which orders durations by average length (a month counts as 2,629,746 seconds, so `PT24H` sorts before `P1D`), whereas the index keys are ordered by months, days, seconds and nanoseconds. Since v26.12.1 a query returns the same rows with or without the index; before, a range or sort on an indexed `DURATION` property could answer differently from the scan. No index needs rebuilding.
+
+NOTE: In SQL, an `LSM_TREE` index on `DECIMAL` items, keys or values (`BY ITEM`, `BY KEY`, `BY VALUE`), or one that pairs a `DECIMAL` property with a `COLLATE CI` one, returns the same rows as without the index when searched by a `DOUBLE` or `FLOAT`: `l CONTAINS 0.3` finds both `0.3` and `0.30000000000000001` (see <<datatypes,Data Types>>). An index on the items of a `LIST OF DOUBLE` likewise matches nothing for a value no `DOUBLE` equals, such as `9007199254740993`. Where a composite index holds several decimals equal to the value searched, `ORDER BY` on the following indexed properties sorts the rows instead of relying on the index order. No index needs rebuilding. _(Since v27.1.1, issue #15882)_
 
 NOTE: An `LSM_TREE` or `FULL_TEXT` index key must fit in one index page (256 KB by default for `LSM_TREE`). A write of a bigger value is refused with a validation error (`ValidationException`, HTTP 400, gRPC `INVALID_ARGUMENT`) and nothing is stored; `CREATE INDEX` over such a value already stored fails the same way. Since v27.1.1; before, it was an `IndexException`, answered with HTTP 500.
 
