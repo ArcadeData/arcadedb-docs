@@ -884,6 +884,10 @@ run at the same time by several transactions claims the record once. The same ch
 before a `WITH r AS x` renaming the variable. See <<conditional-updates,conditional updates>>, which also lists what this does
 not cover yet. _(Since v26.12.1, issues #11818 and #12593; before, two such statements could both claim the record.)_
 
+Those conditions are not turned against the statement by its own writes: a row stays selected when an earlier row of the same
+statement changed another record they read _(since v27.1.1, issue #16158)_. <<conditional-updates,Conditional updates>> lists the cases that can still
+fail.
+
 The node or relationship written can also come from an expression in parentheses, in `SET` and in `REMOVE` alike:
 `SET (head(ns)).v = 10`, `REMOVE (head(ns)).s`, `REMOVE (head(ns))[key]`. A target that is null is skipped, and a value
 that is not a node or a relationship is refused. A map is refused too, including a map projection such as
@@ -943,6 +947,13 @@ matching index entries first, then updates. Only the record addresses are held, 
 xref:reference/settings.adoc#settings-sql[`arcadedb.queryMaxHeapRAM`]. A read-only statement, and a write that touches no
 property of the index, still walk the index as they go. _(Since v27.1.1, issue #15858; before, such a statement could run
 without end, or repeat or miss relationships.)_
+
+A label change re-creates the relationships as one consistent state of the graph. When another transaction commits a change to
+them while they are being read (a relationship added, removed or re-created, or one of its properties updated), or deletes the
+node, the label change fails with the retryable `ConcurrentModificationException` (HTTP `503`). If it keeps failing after the
+retries, the list of relationships of the node is damaged: the error names the command that repairs it,
+<<sql-check-database,`CHECK DATABASE RECORD <rid> FIX`>>. _(Since v27.1.1, issue #15729. Before, such a label change could commit
+a self loop in place of a relationship, or the old value of a relationship property, without an error.)_
 
 A `SET` updates each matched node once, even when it writes the indexed property the `MATCH` reads its nodes by:
 `MATCH (n:A) WHERE n.k > 0 SET n.k = n.k + 1000` with an index on `A.k` reads the range of the index first, then
@@ -2460,6 +2471,15 @@ fails the statement, while the batches committed before it stay. `ON ERROR CONTI
 and `ON ERROR BREAK` rolls it back and runs no more: under both, the statement succeeds. Its write counters (Bolt
 `summary.counters()`, the HTTP `stats` object) then count only the batches that committed, as on Neo4j.
 _(Since v26.12.1, issue #14090; before, they also counted what a rolled-back batch had written before it failed.)_
+
+_(Since v27.1.1, issue #16084)_ A batch that changes a property an outer `WHERE` tested does not make a later batch of the same statement fail: the statement's own commit is not taken for a concurrent change, while a change by another transaction is still refused. Before, a statement such as the following could fail with "modified by a concurrent transaction" with nothing else running. One case is still refused: an `ORDER BY` after the `CALL` holds a row back, a later batch changes that row's node, and the statement then writes the node again.
+
+[source,cypher]
+----
+MATCH (a:A) WHERE a.id < 4 WITH a ORDER BY a.id
+CALL (a) { MATCH (a)-[:R]->(b) SET b.id = b.id + 100 RETURN count(*) AS c } IN TRANSACTIONS OF 1 ROW
+RETURN a.id, c
+----
 
 NOTE: `IN TRANSACTIONS` cannot be used inside a transaction you opened (HTTP `/begin`, Bolt `BEGIN` or a managed transaction, an embedded `database.begin()` or `database.transaction(...)`, and `database.async().command(...)`, whose worker thread runs each command in a transaction of its own): the subquery commits its own batches, which your rollback could not undo. The statement is refused with an `ImplicitTransactionRequiredException` ("A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit transaction, but tried to execute in an explicit transaction"), answered as HTTP `409 Conflict`, Bolt `Neo.DatabaseError.Transaction.TransactionStartFailed` (as Neo4j does) and PostgreSQL SQLSTATE `25001`. Run it as an auto-commit statement instead: a single request to the HTTP, gRPC, MCP or PostgreSQL server runs in the implicit transaction the server opens around it, and an embedded `database.command("opencypher", ...)` called with no transaction open runs the batches with no enclosing transaction. _(Since v26.12.1, issue #11588; before, the batches committed inside your transaction and a later rollback did not undo them.)_
 
