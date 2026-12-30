@@ -707,6 +707,27 @@ Both `restore database` and `import database` support **SSE progress streaming**
 With an `X-Request-Id`, a retry of a restore or import that completed is replayed rather than run again, in either
 encoding (see <<http-request-replay>>).
 
+A failure before the first event is answered with a status code and a JSON error body, as a non-streamed request is.
+A later one is sent as an event with `status` set to `error`, carrying `exception` and `message` (the message is concealed
+in production mode). _Since v27.1.1_ (issue #15761) both describe the same failure the JSON error body would, so a restore
+that was committed but not confirmed by every server names a `TransactionCommittedRemotelyException` subtype (do not send it
+again, see <<ha-remote-commit-contract,Committed-remotely response contract>>) instead of the `java.util.concurrent.TimeoutException`
+that caused it. A failure that the JSON body would report as a generic `500` still names its underlying cause.
+
+[[http-database-name-with-space]]
+*Database names with a space.* _(Since v27.1.1, issue #15762)_ A database name with a space, such as `my db`, is written
+as it is, without quotes, in `restore database`, `import database`, `restore backup` and `delete backup`. Before, these
+commands ended the name at the first space.
+
+* In `restore database` and `import database` the name ends at the last space before the first `/` or `\` of the
+command, or at the last space when there is none. If `arcadedb.server.restoreImportAllowLocalUrls` is enabled, write a
+relative path that holds a space with a leading `./` (`import database mydb ./my file.csv`), otherwise its first word
+can be read as part of the name.
+* In `restore backup` and `delete backup` the existing archives decide where the name ends. If the command matches more
+than one archive, it is refused with `400` and nothing is changed. The <<grpc-api,gRPC API>> takes the two names
+separately and can reach either one.
+* `set database setting <dbname> <key> <value>` still ends the name at the first space.
+
 NOTE: Only *root* users can run these command, except the `list databases` command, which every user can run, and this user's accessible databases are listed, and the commands on running work (`list queries`, `terminate query`, `terminate queries`, `list transactions`, `terminate transaction`), which every user can run on their own work.
 
 Responses:
@@ -1052,6 +1073,8 @@ Return:
 ----
 
 ====== Set database setting
+
+_(Since v27.1.1, issue #15541.)_ Only database-level settings can be set on a database. A server or JVM setting is refused with HTTP 400; use `set server setting` for a server setting. `ALTER DATABASE` applies the same rule.
 
 [source,shell]
 ----
@@ -1574,21 +1597,13 @@ it. The transport counts as protected when the request came over HTTPS, from a l
 listed in `arcadedb.server.apiTokenTrustedProxies` that reports `https` for every hop through `X-Forwarded-Proto` or the
 RFC 7239 `Forwarded` header. What happens otherwise depends on `arcadedb.server.apiTokenRequireSecureTransport`:
 
-* `false` (the default): the token is minted and the server logs `Minting an API token over an unprotected
+* `true` (the default since v27.1.1): the mint is refused with `412` and a body explaining the three ways out: connect over
+  TLS, list the proxy, or turn the check off.
+* `false`: the token is minted and the server logs `Minting an API token over an unprotected
   transport (scheme=..., peer=...)` at WARNING.
-* `true`: the mint is refused with `412` and a body explaining the three ways out: connect over TLS, list the proxy, or
-  turn the check off.
 
 On a cluster the check also covers the hop between nodes: a mint forwarded to the leader over cleartext inter-node HTTP
 is refused with `412` too, even when the client itself used HTTPS.
-
-[WARNING]
-====
-The default of `arcadedb.server.apiTokenRequireSecureTransport` is scheduled to change to `true` in 27.1.1. From that
-release an unprotected mint is refused unless you set the value back to `false`. It is `false` today only because Studio's
-own *Create Token* button uses this route, and enforcing it would break Studio served over plain HTTP from a remote host.
-If you mint tokens over plain HTTP, plan for HTTPS (or a trusted proxy) before upgrading.
-====
 
 [[http-api-tokens-reverse-proxy]]
 *Behind a TLS-terminating reverse proxy.* When nginx, Envoy or a Kubernetes ingress terminates TLS and forwards to
@@ -1609,6 +1624,110 @@ strict on purpose:
 
 The gRPC `CreateApiToken` RPC applies the same list, reading the `x-forwarded-proto` and `forwarded` metadata keys. Unlike
 HTTP it always refuses an unprotected mint, whatever `apiTokenRequireSecureTransport` says.
+
+[[http-security-export-import]]
+===== Export and import users, groups and API tokens
+
+_(Since v27.1.1, issue #15716.)_ A <<backup-users-groups-tokens,database backup does not contain>> users, groups or API
+tokens. These two calls save them as one JSON document and install it on another server, for example one rebuilt from
+backups. Only `root` may call them.
+
+* `GET /api/v1/server/security/export` answers the document itself, with every user (`root` included), group and API
+  token.
+* `POST /api/v1/server/security/import?mode=merge|replace&includeRoot=false` takes that document as its body. Send the
+  exported file unchanged.
+
+[source,shell]
+----
+$ (umask 077; curl --fail --user root:arcadedb-password \
+       http://localhost:2480/api/v1/server/security/export -o security.json)
+
+$ curl -X POST "http://localhost:2480/api/v1/server/security/import?mode=replace" \
+       --user root:arcadedb-password \
+       -H "Content-Type: application/json" \
+       --data-binary @security.json
+----
+
+After an export, check the server log (on a cluster, the leader's): a WARNING names the entries that an import would
+refuse, so that you can correct them and export again.
+
+A completed import answers how many entries it took from the document:
+
+[source,json]
+----
+{"result": {"users": 4, "groups": 3, "apiTokens": 2}}
+----
+
+*Options.* `mode` is required:
+
+[%header,cols="1,3"]
+|===
+|`mode`|Result
+|`merge`|An imported entry wins over the one with the same name (for a group, the same database and name; for a token,
+also the same token hash). Everything else on the server stays.
+|`replace`|Only the imported users, groups and tokens stay, plus `root`. The document must hold the `admin` group of
+database `*`.
+|===
+
+`includeRoot` is `false` by default: `root` keeps its current password and databases, so a rebuilt server keeps the
+password you started it with. With `includeRoot=true` the `root` of the document replaces it. `root` is never removed.
+After an import with `includeRoot=true`, `root` logs in with the password of the exported server, also when you run an incomplete import again: a
+`503` or `504` may already have put that password in force, and repeating the request with the old one is answered `401`.
+
+API tokens that have expired are not imported. The sessions of removed users and of users whose password changes are
+closed. Users may name databases that do not exist yet, so you can import before or after you restore the databases.
+
+*The exported file is a secret.* It holds the password hashes and the token hashes, so store it, move it and delete it
+as you would a password. Both calls need a protected connection: HTTPS, a loopback client, or a proxy listed in
+`arcadedb.server.apiTokenTrustedProxies` that reports `https`. Any other connection is refused with `412`, whatever
+`arcadedb.server.apiTokenRequireSecureTransport` says: unlike for the <<http-api-tokens,creation of an API token>>, no
+setting allows it. On a cluster the same rule covers the hop from a follower to the leader. Without HTTPS between the
+nodes, send both calls to the leader: over HTTPS, or from the machine it runs on.
+
+[WARNING]
+====
+An old export brings back what was removed since it was taken: deleted users, old passwords and revoked API tokens
+work again after the import. Export again after every change you want to keep, and check what an old file holds before
+you import it.
+====
+
+*The same password hashing algorithm.* The source and the target server must use the same
+`arcadedb.server.securityAlgorithm`, otherwise the imported passwords would never match and the import is refused. A
+password hash with more than 1,000,000 iterations is refused too, unless `arcadedb.server.saltIterations` of the target
+server is higher.
+
+[WARNING]
+====
+On a cluster with neither `arcadedb.ha.clusterToken` nor `arcadedb.ha.clusterTokenPath`, do not use `includeRoot=true`
+when the document holds a different `root` password than the configured one. The cluster token is derived from the
+configured password, so the nodes then refuse each other's requests until you set the same cluster token on every node
+and restart them all. See <<ha-security,HA security>>.
+====
+
+*Answers.* A follower forwards both calls to the leader, over HTTPS only unless the leader is on the same machine.
+
+[%header,cols="1,4"]
+|===
+|Status|Meaning
+|`200`|Done.
+|`400`|The document or an option cannot be accepted. The `error` field lists every problem found in the document.
+Nothing was changed.
+|`403`|The user is not `root`.
+|`409`|`Cluster is not ready for this operation`: a node of the cluster is down, or has not proved that it can read the change,
+for example during a rolling upgrade. `exceptionArgs` names the nodes. Nothing was changed: send the import again when
+all the nodes are upgraded and reachable. A change of a group is refused in the same way, see
+`arcadedb.ha.securityEntryCapabilityGate`.
+|`412`|The connection is not protected, see above. On a cluster this also covers the hop from a follower to the leader.
+|`503`|The import did not complete. The body names each of `groups`, `users` and `API tokens` in one of `applied`,
+`unconfirmed` (no answer from the cluster, or, on a single server, its file could not be saved: it may still be applied) or
+`notApplied`. Run the same import again.
+When `unconfirmed` is not empty, do it before you make any other security change, because the unconfirmed one may still
+be applied. A `503` without these lists, on either call, means that the request was refused before it started: retry it.
+|`504`|Only through a follower: it gave up waiting for the leader, which may still be running the import, or it could not reach
+the leader, in which case nothing ran. Run the same import again.
+|===
+
+Running an import again is safe, but note that `replace` also removes what was created in between.
 
 [[http-executequery]]
 ===== Execute a query (GET|POST)

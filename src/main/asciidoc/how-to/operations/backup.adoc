@@ -5,6 +5,15 @@ ArcadeDB allows to execute a non-stop backup of a database while it is used with
 
 A backup, and a `CHECK DATABASE` verification, always reflect every transaction committed before they started.
 
+[IMPORTANT]
+====
+_(Since v27.1.1)_ if a committed page could not be written to its data file (a disk error, for example), a backup gives
+the server's retry up to 5 seconds to write it. If the page is still missing, the backup **fails** with an error saying
+that it `could not be written to its file`, instead of producing an archive without it. An HA database verify, a
+database checksum and an HA snapshot ship are refused in the same way. Check the server log and the disk, then run the
+operation again. Before, the operation could report success with an incomplete copy.
+====
+
 There are two ways to perform backups:
 
 * **Manual backup** - Execute a one-time backup using SQL or the Studio UI
@@ -13,10 +22,19 @@ There are two ways to perform backups:
 For manual backups, you can execute the backup of a database from SQL.
 Look at <<sql-backup-database,Backup Database SQL command>> for more information.
 
+[[backup-users-groups-tokens]]
 IMPORTANT: A backup holds one database only. Users, groups and API tokens belong to the server, so no backup contains
-them, and a database restored on a new server does not bring its users with it. Keep a separate, protected copy of
-`server-users.jsonl`, `server-groups.json` and `server-api-tokens.json` from the server's `config` directory, or create
-the users, groups and tokens again after the restore.
+them, and a database restored on a new server does not bring its users with it. Copy the server's configuration
+directory separately: `config/` under the server root, or the directory set by `arcadedb.server.configDirectory`. The
+users, groups and tokens are in its `server-users.jsonl`, `server-groups.json` and `server-api-tokens.json` files, which
+hold password and token hashes, so protect the copy. To bring them back, put the three files in the configuration
+directory of the new server (of every node, on a cluster) before you start it. The copy also brings back `root` with its
+old password: `arcadedb.server.rootPassword` is ignored when the users file already holds `root`, so configure that same
+password on the new server, otherwise a login with the new one is answered `401`. Without a copy, you have to create the
+users, groups and tokens again.
+On a cluster with <<ha-derived-token-root-password,a derived token>>, a configured password that differs from the copied
+`root`'s also makes the nodes refuse each other's requests.
+_(Since v27.1.1)_ `root` can also <<http-security-export-import,export and import them>> over HTTP and gRPC.
 
 ===== Consistency of TimeSeries data
 
@@ -49,6 +67,16 @@ left the partial file on disk, and when the backup ran with page flushing suspen
 point-in-time snapshot is disabled or cannot hold) it could even be completed and reported as a successful backup.
 If the filesystem refuses to delete the partial archive, the failure reported by the backup says so and names the
 file, which must then be removed by hand.
+
+[[backup-flush-wait]]
+_(Since v27.1.1)_ on a server, a snapshot, backup or verify waits for the committed pages that are still to be written
+to disk before it reads the database files. Before, the server did not see those pages and could go ahead without them.
+
+- A point-in-time snapshot (the default way to read the files) that starts while another operation has page flushing
+  suspended waits for it, up to `arcadedb.flushAllPagesTimeout` (60 seconds by default). If flushing is still suspended
+  then, the snapshot opens anyway and logs a warning that it may be behind the last committed transaction.
+- Commits that never pause do not hold it back for as long as they last: once the pages pending at the start are
+  written, it waits at most 5 more seconds and then briefly holds back new commits to take the snapshot.
 
 _(Since v26.12.1)_ the archive is written under a partial name, `<name>.zip.partial`, and renamed to `<name>.zip`
 only once it is complete and synced to disk. A backup cut short by something it cannot clean up after (`kill -9`,
