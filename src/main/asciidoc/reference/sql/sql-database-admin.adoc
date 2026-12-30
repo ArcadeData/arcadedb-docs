@@ -88,6 +88,8 @@ ArcadeDB> ALTER DATABASE `arcadedb.bucketDefaultPageSize` 262144
 ===== SQL - `BACKUP DATABASE`
 
 
+_(Since v27.1.1)_ On a server it requires the `backupDatabase` or the `updateSecurity` permission; before, `updateSecurity` only. See <<groups-backup-permission,Granting the backup permission>>.
+
 Executes a backup of the current database. The resulting file is a compressed archive using ZIP as algorithm. The archive contains
 the database directory without the transaction logs. The backup is executed taking a snapshot of the database at the time the
 command is executed. Any pending transaction will not be in the backup archive. _(Since v26.12.1)_ a backup taken inside a transaction
@@ -249,6 +251,8 @@ lightweight edges of a bidirectional type stored in the unreadable part from the
 in `FIX` mode and only when a list is rebuilt. A lightweight edge of a unidirectional type is stored in its source's outgoing list
 only: one stored in the unreadable part has no other copy and is lost, and the run counts the list under `unsalvageableEdgeLists`
 with a warning naming the vertex and the direction. Before v26.11.1 a rebuild dropped every lightweight edge of the list.
+
+_Since v27.1.1_ the edges into and from <<database-links,linked databases>> are checked too, see <<database-links-check,Checking the edges>>.
 
 The other shape is a *dangling reference*: an adjacency entry that points at a record which no longer exists, typically left behind
 by a vertex deleted by an old release, before edge removal became strict. There is nothing to rebuild in that case - the record the
@@ -655,9 +659,66 @@ ArcadeDB> CHECK DATABASE DEEP
 ArcadeDB> CHECK DATABASE TYPE SensorReading FIX DEEP
 ----
 
+[[sql-create-database-link]]
+===== SQL - `CREATE DATABASE LINK`
+
+_(Since v27.1.1, issue #15819.)_
+
+Links the current database and another one, so their edges and link properties can point to records stored there. Read <<database-links,Database Links>> first, for how links work and their limitations.
+
+*Syntax*
+
+[source,sql]
+----
+CREATE DATABASE LINK [IF NOT EXISTS] TO <database> [UNIDIRECTIONAL]
+----
+
+* *`<database>`* Defines the database to link. It has to be open, and accessible to the user. It gets a link back to the current database, unless it has one already. A database can have one link only to the same database.
+* *`UNIDIRECTIONAL`* Creates the link in the current database only, and leaves the other one as it is.
+* *`IF NOT EXISTS`* Creates what is missing, instead of failing when the current database already has the link: the link back too, or nothing.
+
+The command needs the `updateSchema` permission on both databases, or on the current one only with `UNIDIRECTIONAL`. When one of the two refuses, nothing is created. In a cluster, it is refused until every node runs v27.1.1 or later: see <<database-links-ha,In a cluster>>.
+
+*Examples*
+
+* Create a link, and an edge that goes through it:
+
+----
+ArcadeDB> CREATE DATABASE LINK TO products
+
++--------------------+--+--------+-------+
+|operation           |id|database|created|
++--------------------+--+--------+-------+
+|create database link|1 |products|true   |
++--------------------+--+--------+-------+
+
+ArcadeDB> CREATE EDGE TYPE Contains
+ArcadeDB> CREATE EDGE Contains FROM #3:0 TO #1:12:0
+----
+
+[[sql-drop-database-link]]
+===== SQL - `DROP DATABASE LINK`
+
+_(Since v27.1.1, issue #15819.)_
+
+Removes the link of the current database to another one. The link that one may have to the current database stays: to remove it too, run the command there.
+
+*Syntax*
+
+[source,sql]
+----
+DROP DATABASE LINK [IF EXISTS] TO <database>
+----
+
+The command needs the `updateSchema` permission on the current database.
+
+NOTE: The edges and the link properties that use the link are not removed, and a query that follows one fails. The edges can still be deleted, before or after. Creating a link to the same database again makes them work again: the link gets its old number back. The number is never given to a link to another database.
+
 [[sql-export-database]]
 ===== SQL - `EXPORT DATABASE`
 
+
+_(Since v27.1.1)_ On a server it requires the `backupDatabase` or the `updateSecurity` permission (before, `updateSecurity` only), plus `readRecord` on the types it exports. `overwrite = true` always requires `updateSecurity`. See <<groups-backup-permission,Granting the backup permission>>.
 
 Exports a database in the `exports` directory under the root directory where ArcadeDB is running.
 
@@ -697,7 +758,7 @@ The three filters are supported by the `jsonl` format only. `graphml` and `graph
 refuse them. _(Since v26.12.1: they were accepted and ignored, and the export wrote every record.)_
  ** *`verboseLevel`* How much the export logs, from `0` to `3`. Default is `2`. The value must be an integer in that range. _(Since v26.12.1: the setting was accepted and ignored.)_
  ** *`compressionLevel`* Deflate level of the export file, from `0` (stored, no compression: the fastest and the biggest file) to `9` (the smallest file and the slowest). Default is `6`, the level every export was written at before the setting existed. Level `1` writes a file about 10% bigger in a fraction of the time. _(Since v26.12.1)_
- ** *`compressionThreads`* Number of threads that compress the export file. `-1` (the default) sizes the pool automatically at half the available processors, capped at 8; `0` compresses on the thread that writes the records, as every export did before; any other value up to `256` is a pool of that size. With a pool the records are written while earlier parts of the file are compressed, which on a large database makes the export several times faster. The file is the same whichever value is used: one standard gzip stream, about the same size at the same level, read by `IMPORT DATABASE` and by any gzip tool. Each thread holds about 4 MB of buffers while the export runs (32 MB at 8 threads), so a very high value costs heap for no gain once the disk is the bottleneck. _(Since v26.12.1: the compression ran on the writing thread at the default level and took about 90% of the time of an export, issue #11539.)_
+ ** *`compressionThreads`* Number of threads that compress the export file. `-1` (the default) sizes the pool automatically at half the available processors, capped at 8; `0` compresses on the thread that writes the records, as every export did before; any other value up to `256` is a pool of that size, reduced to the number of available processors when it is higher. With a pool the records are written while earlier parts of the file are compressed, which on a large database makes the export several times faster. The file is the same whichever value is used: one standard gzip stream, about the same size at the same level, read by `IMPORT DATABASE` and by any gzip tool. Each thread holds about 4 MB of buffers while the export runs (32 MB at 8 threads). _(Since v26.12.1: the compression ran on the writing thread at the default level and took about 90% of the time of an export, issue #11539.)_
 +
 The two settings apply to every format (`jsonl`, `graphml` and `graphson`), and are also available from the command line
 (`-compressionLevel`, `-compressionThreads`) and from the Java `Exporter` API (`setCompressionLevel`, `setCompressionThreads`).
@@ -717,6 +778,27 @@ producing a corrupt archive. This applies with `overwrite = true` as well, which
 
 The claim is held in a sidecar file next to the target, so an export file name ending in `.exporting` is rejected as a reserved
 name. A running export now also publishes its progress, so it is visible on the progress endpoint, in the console and in Studio.
+====
+
+[[sql-export-atomic-file]]
+[NOTE]
+====
+_(Since v27.1.1, issue #15976.)_ An export, in every format, is written to a temporary file next to the target and takes the
+name of the target only when it is complete. An export that fails leaves no partial file, and with `overwrite = true` the
+previous export stays as it was. Before, a failed export left an incomplete file under the final name, and an overwrite
+destroyed the previous export as soon as it started.
+
+With `overwrite = true`:
+
+* If a `jsonl` export has to skip records it cannot write, the command reports an error and the previous export is kept. When
+there is no previous export, the file with the records that could be written is still created.
+* If the target is a symbolic link, the link is replaced by the new file, and the file it points to is not touched.
+* On POSIX file systems the new file keeps the owner, the group and the permissions of the file it replaces. If the server is
+not allowed to set them, the export fails and the previous file is kept. Extended ACLs are not copied: set them again after
+the export if you use them.
+
+If the server process is killed during an export, a `.arcadedb-export-<uuid>.tmp` file can remain in the directory of the
+export. It holds part of the data of the database, so delete it, when no export is running.
 ====
 
 [NOTE]
@@ -752,7 +834,9 @@ _(Since v26.12.1.)_
 
 [NOTE]
 ====
-A `jsonl` export is not a point-in-time snapshot: it walks the vertices, then the documents, then the edges, so a database that is written to during the export can hold edges whose vertex was created after the vertices were walked. Such an edge, regular or `LIGHTWEIGHT`, is left out of the file, so that `IMPORT DATABASE` can load it, and is counted in the `skippedEdges` field of the result, which is also logged. It is reported, never fatal. The same applies to an edge whose vertex a type filter (`includeTypes`, `excludeTypes`) left out. An export that exports no vertex type, or that names its records with `includeRecords`, keeps every edge it is asked for. _(Since v26.12.1: such an export answered `OK` and wrote a file that `IMPORT DATABASE` refused with `Out vertex not found`, issue #14636.)_
+A `jsonl` export is not a point-in-time snapshot: it walks the vertices, then the documents, then the edges, so a database that is written to during the export can hold edges whose vertex was created after the vertices were walked. Such an edge, regular or `LIGHTWEIGHT`, is left out of the file, so that `IMPORT DATABASE` can load it, and is counted in the `skippedEdges` field of the result, which is also logged. It is reported, never fatal. The same applies to an edge whose vertex a type filter (`includeTypes`, `excludeTypes`) left out. An export that exports no vertex type keeps every edge it is asked for. _(Since v26.12.1: such an export answered `OK` and wrote a file that `IMPORT DATABASE` refused with `Out vertex not found`, issue #14636.)_
+
+The same applies to `includeRecords`: when the list names at least one vertex, a listed edge (or a `LIGHTWEIGHT` edge of a listed vertex) is written only if both of its vertices are in the file, so list both. When the list names no vertex, the listed edges are exported on their own, and `IMPORT DATABASE` cannot load such a file because it holds no vertices to connect. _(Since v27.1.1: an edge listed without one of its vertices was written and `IMPORT DATABASE` of the file failed, issue #15117.)_
 ====
 
 [[sql-export-jsonl-value-fidelity]]
@@ -763,9 +847,11 @@ Since 26.11.1 a `jsonl` export and import round trip keeps more of the database 
 * *Links to records that are not in the export.* A link whose target is not part of the export (the record was deleted before the export, or excluded by `includeTypes`, `excludeTypes` or `includeRecords`) is set to `null` on import. Inside a `LIST OF` or `MAP OF` property, which cannot hold `null`, the element or entry is dropped. The import counts them as `danglingLinks` in its result and logs a warning. If the property is `MANDATORY` or `NOT NULL` the record fails like any other record error. Before, such a link kept its old RID, which after the import named another record.
 * *Values with no declaration keep their type.* Undeclared properties, elements of untyped `LIST` and `MAP` properties, and properties of embedded documents are restored with the type they had: a `DECIMAL` keeps its scale, `LONG`, `SHORT`, `BYTE` and `FLOAT` stay themselves, dates and datetimes keep their full precision, `BINARY` values and primitive arrays stay arrays, and undeclared links stay links and are remapped to the imported records. The export (format version 2, `exporterVersion` 2 in the `info` line) writes, beside a record's `p` properties, a sparse type tree under the key `y` (tokens such as `LONG`, `DATETIME`, `LINK`, `BINARY`, `ARRAY_OF_FLOATS`, `EMBEDDED`; an array of per-element types for a list; an object of per-entry types for a map). Before, these values came back as whatever JSON parsed them into (an `INTEGER` or `DOUBLE`, a string, a list). A map with a `t` key is no longer mistaken for an embedded document.
 * *Bucket count.* Each type is recreated with the number of buckets it had in the export (`BUCKETS n`, including 0 for an abstract type). Before, it got the default bucket count.
+* *Bucket names (issue #14643).* The buckets of each type are recreated with their exported names, such as `Orders2024` and `Orders2025`. A bucket name that already belongs to another type of the target database refuses the import before its schema is changed. The records are not put back in the bucket they came from: they are distributed by the bucket selection strategy of the type. _(Since v27.1.1: a type came back with the right number of buckets, named `Orders_0`, `Orders_1` and so on.)_
 * *Declared lists and maps (issue #10391).* A `LIST OF` or `MAP OF` property is restored for every element type. Before, a declared `LIST OF DATE`, `MAP OF DATE`, `LIST OF BINARY`, `MAP OF BINARY`, `LIST OF DATETIME_MICROS` / `DATETIME_NANOS`, `LIST OF ZONED_DATETIME`, `MAP OF DOUBLE` or `MAP OF FLOAT` (holding a `NaN` or an infinity) aborted the import of the whole database, and a `MAP OF DECIMAL` lost the scale of its values (`3.70` came back `3.7`). A declared `ZONED_DATETIME` property, and a `float[]` or `double[]` holding a `NaN` or an infinity, are restored as well, and so is a `MAP OF STRING` that has a `t` key. A `LIST OF` or `MAP OF` whose elements the declaration reads back exactly (`BOOLEAN`, the integer types, `FLOAT`, `DOUBLE`, `DECIMAL`, `STRING`, `DATETIME`, `LINK` and the like) is written as it was, with no type tree, so the export of a schema-full database does not grow; any other element type is written with the tree. A file exported by 26.10.x imports where its data allows: its `MAP OF DECIMAL` keeps the scale its text carried, and its `LIST OF DATE`, `MAP OF DATE`, `LIST OF BINARY` and `MAP OF BINARY` are read back from the declaration. A `NaN` or an infinity inside a map or a `float[]` / `double[]` was written as `null` by that export, and stays `null`.
 * *Links to records exported later, edge constraints and extreme dates (issue #10483).* The export writes every vertex before every document, so a `LINK OF T`, `LIST OF T` or `MAP OF T` (T a record type) can point at a record the import has not reached yet. The record is saved with the check of the link's target type suspended, and the link is resolved and the whole record validated again once every record is in: a link to a record of the wrong type still fails the import. Before, the check ran on the identity the target had in the source database, which in the new one names a record of another type, and the import aborted. A `MAP OF LINK` with a `t` key has its links remapped like any other. An edge is created with its properties, so an edge type with a `MANDATORY` or `READONLY` property imports. A `LIST OF DATE` or `MAP OF DATE` holding a date beyond about 292 million years from 1970 (`LocalDate.MAX`, `LocalDate.MIN`) is exported as its ISO text; before, the export skipped the record and failed.
 * *`READONLY` links to records exported later (issue #12722).* A `READONLY` `LINK`, `LIST OF LINK` or `MAP OF LINK` property (typed or not) that points at a record the import has not reached yet is filled in once that record is in, and the property stays `READONLY` afterwards. Before, filling in the link was refused as a change of a readonly property (`is immutable and cannot be altered`) and the import of the whole database failed. _(Since v26.12.1.)_
+* *`UNIQUE` links to records exported later (issue #15981).* A `UNIQUE` index over a `LINK` that points at records the import has not reached yet no longer fails a valid export with `DuplicatedKeyException`; real duplicates are still refused. The `REGEXP` of such a `LINK` property is checked once the link is resolved. With `onRowError = skip`, a record that is refused while its links are resolved is counted in `errors` and its links that were waiting are cleared; if the property cannot be `null`, the link is left pointing at no record. A listener that vetoes the update resolving a link is reported as an error on that record. _(Since v27.1.1: the record held the RID of the source database until the link was resolved, and that RID could be the identity of another record in the new one.)_
 * *Property names starting with `@` (issue #14170).* A property such as `@special` is an ordinary property, and the import restores it on vertices, edges, documents and embedded documents. Only the metadata names (`@rid`, `@type`, `@cat`, `@in`, `@out`, `@props`, `@this`) are not imported as properties. Before, the export wrote such a property and the import silently dropped it; importing the same file again into a new database restores it. _(Since v26.12.1.)_
 * *Property `DEFAULT` values (issue #14642).* A record that the export holds without a defaulted property comes back without it, and a `sysdate()` default does not store the time of the import. The import sets each `DEFAULT` after the records, with the other parts of the schema that are restored after them, so the default still applies to the records written after the import. A `MANDATORY` property keeps its default while the records load, since a record without it is not valid. A default that cannot be set is counted as a warning and logged, and the import keeps its records. An import that fails still sets the defaults of the properties it created. _(Since v27.1.1: the import set each default before the records, so every record the file held without the property got the default value, and a `sysdate()` default got the time of the import.)_
 
@@ -780,7 +866,7 @@ Since 26.11.1 the `graphson` and `graphml` exports write every property value (i
 * *GraphSON.* A `BYTE`, `SHORT`, `DECIMAL`, date or datetime property no longer makes the export of the whole database fail. Such values are written with TinkerPop's extended `gx:` types (`gx:Byte`, `gx:Int16`, `gx:BigDecimal`, `gx:LocalDate`, `gx:LocalDateTime`, ...), and `BINARY` values (`arcadedb:Binary`, base64), primitive arrays (`arcadedb:FloatArray`, ...) and Cypher durations with ArcadeDB's own `arcadedb:` types. `IMPORT DATABASE` reads them back with their types. A reader outside ArcadeDB needs TinkerPop's `GraphSONXModuleV3`, as for any GraphSON file with `gx:` types, and cannot read the `arcadedb:` types. Links are written as plain RID text.
 * *GraphML.* The export is still standard GraphML in TinkerPop's layout (`labelV` / `labelE` keys), readable by TinkerPop and other GraphML tools. A key is declared with a GraphML type (`boolean`, `int`, `long`, `float`, `double`, `string`) only when all its values share it. A value GraphML has no type for (`BYTE`, `SHORT`, `DECIMAL`, dates, `BINARY` as base64, arrays, lists, and maps as JSON text) is written as text with an `arcadedb:type` attribute (namespace `https://arcadedb.com/xmlns/graphml`), which ArcadeDB's GraphML import reads back to the original type; other tools ignore the attribute and read the text. `BINARY` and `float[]` values are no longer written as Java identity strings (`[B@...`), and a key whose values have different types no longer aborts the import with a `NumberFormatException`. Links are written as plain RID text and imported as strings.
 * *GraphML and characters XML cannot carry (issue #12761, since v26.12.1).* XML 1.0 cannot hold most control characters, U+FFFE, U+FFFF or an unpaired surrogate, so a file with one of them was not well formed and its import failed. The GraphML export now writes such a string value as a JSON string literal with `arcadedb:type="JSON_STRING"`, a carriage return in a value as `+&#13;+`, and a property name that an XML attribute cannot carry (the same characters, or a tab, line feed or carriage return) under a stand-in key id with the real name in an `arcadedb:name` attribute of the `<key>`. ArcadeDB's GraphML import reads all of these back exactly; other GraphML tools ignore the extra attributes and read the stand-in or the quoted text. A file without such characters is unchanged.
-* *GraphSON and embedded documents (issue #14894, since v27.1.1).* GraphSON carries no schema, so the file does not say which document types the target database has. An embedded document on a vertex or an edge is imported as an embedded document of its type only when the target has that type, the same as a GraphML import. When the target lacks the type, the value is imported as a plain map without `@type` and `@cat`; before, the whole import failed with `Type with name '...' was not found` and nothing was imported. Each nesting level is checked on its own: with the outer type in the target and the inner one missing, the outer value is an embedded document and the inner one a plain map. The import creates no document type from a value, so create the types before the import to get embedded documents back. A map inside a list, or the value of a plain map, is not changed (it never failed) and keeps `@type` and `@cat` as keys, so the elements of a `LIST OF` or `MAP OF` an embedded type still differ from the GraphML import.
+* *GraphSON and embedded documents (issue #14894, since v27.1.1).* GraphSON carries no schema, so the file does not say which document types the target database has. An embedded document on a vertex or an edge is imported as an embedded document of its type only when the target has that type, the same as a GraphML import. When the target lacks the type, the value is imported as a plain map without `@type` and `@cat`; before, the whole import failed with `Type with name '...' was not found` and nothing was imported. Each nesting level is checked on its own: with the outer type in the target and the inner one missing, the outer value is an embedded document and the inner one a plain map. The import creates no document type from a value, so create the types before the import to get embedded documents back. The same applies to embedded documents held inside a list or a map, at any depth, whether or not the property is declared (issue #15684): when the target has the type, the elements of a list and the values of a map come back as embedded documents of that type, as with the GraphML import, not as plain maps keeping `@type` and `@cat` as keys. A map is rebuilt as a document only if it carries both a `@type` naming a document type and `"@cat": "d"`, as the export writes them, so a map you stored with just a `@type` key stays a map.
 ====
 
 *Examples*

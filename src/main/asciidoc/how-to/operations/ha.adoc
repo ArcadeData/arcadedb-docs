@@ -348,6 +348,14 @@ runs longer than that leaves concurrent writers racing the schema entry. A long 
 so this is not new, but batching makes long sessions more common. Keep DDL scripts to schema definition, run data loads
 separately, or set `arcadedb.schemaBulkDDLScript=false` to go back to one entry per statement.
 
+_(Since v27.1.1.)_ In the other direction, a schema change waits for the leader's commits that are still in progress, so that a
+new index or materialized view does not miss their records (issue #15660). If they are not done within
+`arcadedb.ha.quorumTimeout`, for example because the quorum is lost or a member is slow, or if the wait is interrupted, the
+schema change is refused with a retryable `NeedRetryException` and nothing is changed: retry it once the commits have gone
+through. Before, it went ahead, and an index could be left without some entries (a `UNIQUE` one then accepted a duplicate) or a
+materialized view without some rows, with no error. To repair an index or a view already affected, run `REBUILD INDEX` or
+`REFRESH MATERIALIZED VIEW`.
+
 _(Since v26.12.1.)_ A leader does not acknowledge a client DDL statement that it judged against a schema change the cluster has
 not published (issue #14576). A schema change is in the leader's own schema from the moment its session ends, before the
 cluster has accepted its entry. If the entry is then refused (for instance because the leader is stepping down for a leadership
@@ -383,8 +391,21 @@ anything;
 quarantine, for example after it was restarted during a schema change.
 
 Reads of the schema still answer from the server's own copy until the resync, so `existsType()` or `getType()` can still report the
-unpublished type. Known limit, tracked upstream: a statement that starts after a schema entry timed out once dispatched, whose
-commit is not known, is not refused (#15257).
+unpublished type.
+
+_(Since v27.1.1.)_ A schema entry can also time out after the leader has sent it, so that nobody knows yet whether the cluster
+will commit it (issue #15257). The change stays in the leader's schema and the database is not quarantined, because the entry
+may still commit. Until the outcome is known:
+
+* a client DDL statement on the leader (a SQL script that contains DDL included, refused before it runs) waits for it, up to
+`arcadedb.ha.quorumTimeout`, and is then refused with a retryable error saying that the change is still being published;
+* once the entry commits, DDL is served as usual;
+* if a change of leader discards the entry, the old leader quarantines the database under the cause
+`UNPUBLISHED_SCHEMA_CHANGE` and resyncs it from the cluster. The same happens when the server can no longer learn the outcome,
+for example after an in-place restart of its replication.
+
+Reads and record writes are not held back while the outcome is unknown, and neither are schema changes made through the Java
+schema API.
 
 On the follower, a DDL entry is applied incrementally: only the components for the files the entry created
 are instantiated, instead of every component in the database being rebuilt (`arcadedb.ha.schemaIncrementalApply`, on by
@@ -444,6 +465,20 @@ NOTE: A full load also re-creates every vector index with nothing resident, so t
 its pages and load or rebuild the graph on the query thread. Since v26.10.2 the vector indexes that had a graph resident are
 warmed in the background, one after the other, after `arcadedb.vectorIndex.warmUpAfterSchemaReloadDelayMs` (1 s by default;
 `-1` disables it). Indexes nobody searched are not warmed.
+
+[[ha-schema-size]]
+===== Size of the schema on a cluster (from v27.1.1)
+
+The leader can send the whole schema document of a database (`schema.json`) to the followers in one replicated entry, so the
+document has a maximum size. The largest entry is the smaller of `arcadedb.ha.appendBufferSize` and
+`arcadedb.ha.grpcMessageSizeMax`, less 1KB, and a schema change that would grow the document past three quarters of it (about
+24MB with the default settings) is refused with `Schema change refused: the schema document of database '<name>' would take ...`
+before it is applied. Changes that shrink the schema still pass.
+
+While a document is too large to be sent whole, the compactions of that database are skipped and the leader logs a warning. To
+get back under the limit, remove what the schema does not need, or raise `arcadedb.ha.appendBufferSize` (and
+`arcadedb.ha.writeBufferSize` with it, which must stay at least `appendBufferSize` + 8 bytes), with the same values on every
+node. Each custom value and default value also has its own limit, see <<schema-value-size,Size of Schema Values>>.
 
 [[ha-type-rename]]
 ===== Renaming a type on a cluster (from v26.10.2)
@@ -709,6 +744,10 @@ When a replica rejoins after being offline, it catches up via the Raft log autom
 Since v26.10.2 the snapshot is compressed at DEFLATE level 1 by default (`arcadedb.ha.snapshotCompressionLevel`), and two
 followers are served at the same time; see <<performance-tuning,Performance Tuning>> for when to change either.
 
+_(Since v27.1.1)_ A node installing a snapshot keeps serving its other databases, and a request for the database being
+replaced gets a retryable error. Every HTTP request is answered `503` only for the short time the new files are moved
+into place.
+
 [[ha-snapshot-vector-graph]]
 A vector index's proximity graph is built by every node on its own, so it is not part of the data the nodes compare or
 share. Since v26.10.2 a snapshot ships the graph file (`.vecgraph`) empty, without its side files, and the follower builds
@@ -819,7 +858,7 @@ There is one exception. If the Raft client had already sent the same write again
 
 _(Since v26.12.1.)_ While a replica's copy of a database is replaced from the leader (`POST /api/v1/cluster/resync/{database}`, a resync the leader starts, a bootstrap reinstall), a write sent to that replica over HTTP `POST /command` and forwarded to the leader is answered with the leader's `200` answer once the leader committed it, even when something on the replica fails afterwards because its copy is being replaced. Before v26.12.1 such a write was answered `503 Cannot execute command`, although the leader had committed it, so a client that retried it applied it twice.
 
-The leader's answer is used only for a request outside a session that forwarded exactly one write. Its body is the leader's rendering of the statement: in the client's own `serializer`, `limit` and `typeHints` when the forward carried the whole request, otherwise in the default rendering (`record` serializer, default row limit, no type hints). A request that wrote or ran a command on the replica, or forwarded several writes, keeps the retryable `503`, and so does a write refused with `Server is installing a snapshot, please retry`, which is refused before anything is forwarded.
+The leader's answer is used only for a request outside a session that forwarded exactly one write. Its body is the leader's rendering of the statement: in the client's own `serializer`, `limit` and `typeHints` when the forward carried the whole request, otherwise in the default rendering (`record` serializer, no default row limit, no type hints). A request that wrote or ran a command on the replica, or forwarded several writes, keeps the retryable `503`, and so does a write refused with `Server is installing a snapshot, please retry`, which is refused before anything is forwarded.
 
 [[ha-schema-after-resync]]
 ===== Schema and settings after a resync
@@ -830,6 +869,16 @@ _(Since v26.12.1.)_ The copy of a database a replica installs from the leader al
 ===== Creating a database in a cluster
 
 _(Since v26.12.1.)_ A `create database` server command creates the database only once a quorum has committed it: every server, the one that ran the command included, creates the database when it applies that change, and the command answers once the server that ran it has the database. If the quorum is not confirmed in time, the command fails with an unknown outcome (see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>) and no server has the database yet: it appears on every server if the change commits later (this can take a few seconds more, when the leader steps down and a new one is elected), and on none if it never commits. Check with `GET /api/v1/exists/<dbname>` before sending the command again. Before v26.12.1 the server that ran the command created the database first, so a creation that never committed, for example because the leader was lost right after it, left the database on that server only: it listed the database and answered reads of it, while the other servers answered `Database not found` and the cluster still reported itself in sync (issue #11848).
+
+[[ha-restore-import-outcome]]
+===== Restoring or importing a database in a cluster
+
+_(Since v27.1.1, issue #15760.)_ `restore database`, `restore backup` and `import database` first prepare the database on the leader and then install it on the other servers. The leader deletes its new copy only when the installation definitely failed. Before v27.1.1 it deleted the copy on every failure, so an installation that committed anyway left no server with the database, and after `restore backup ... overwrite` without the previous one either.
+
+* *Unknown outcome* (`504`, see <<ha-outcome-unknown-contract,Outcome-unknown response contract>>): the leader keeps the copy, which for an import is empty because nothing was loaded yet. Check the database on every server before retrying. If it stays on the leader only, drop it and repeat the command.
+* *Committed, but not confirmed by every server* (only with `arcadedb.ha.quorum=all`): a restore keeps the copy and answers `409` (see <<ha-remote-commit-contract,Committed-remotely response contract>>), so do not send it again. An import goes on and loads the data. With `overwrite`, a drop of the previous database that is committed but not confirmed by every server no longer stops the restore.
+
+Two cases are not covered. If leadership moves and the installation then commits under a new leader, that leader has no copy to send to the other servers, while the restored copy stays on the old leader's disk. With `overwrite`, a restore still stops when the outcome of dropping the previous database is unknown. The backup archive is not affected in either case.
 
 [[ha-create-drop-database-on-replica]]
 ===== Creating or dropping a database through a replica
@@ -855,12 +904,24 @@ _(Since v26.12.1.)_ When a server applies a database drop but its filesystem ref
 
 _(Since v26.12.1.)_ A replica forwards a statement to the leader over HTTP/1.1, so the replica's client gets the answer however long the statement runs on the leader, as when the statement is sent to the leader directly. Before v26.12.1 the forward used HTTP/2, and the leader closed the connection `arcadedb.network.socketTimeout` (30 s by default) into any longer statement, such as a `CHECK DATABASE` on a large database: the client got `500` with `java.io.EOFException: EOF reached while reading` while the leader kept running the statement, and a retry ran it again (issue #12442).
 
+[[ha-forwarded-row-limits]]
+===== Rows returned by a command forwarded to the leader
+
+_(Since v27.1.1.)_ A command a replica forwards for a caller that is not an HTTP client (the Java API, Bolt, the PostgreSQL protocol, gRPC) is not cut at <<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> (20,000 rows by default). It returns up to the leader's <<setting-table,`arcadedb.server.httpQueryMaxResultRows`>> rows (1,000,000 by default), or all of them when that setting is `-1` or `0`. A longer result is cut there: the write is applied in full, the caller gets no flag, and the replica logs a warning, at most once every five minutes for each database. A command whose own `LIMIT` is above the ceiling is refused and writes nothing. Both nodes hold the returned rows in memory, so lower the ceiling if that is too much for the heap. Before v27.1.1, and until the leader is upgraded during a rolling upgrade, these callers receive at most the default limit, with no error, while a write still applies to every matching record (issue #15996).
+
 [[ha-forwarded-client-errors]]
 ===== A write the leader refuses as a client error, sent through a replica
 
 _(Since v26.12.1.)_ A write a replica forwards to the leader, and that the leader refuses because of the statement itself, is answered by the replica with the leader's own status and exception class, so a client gets the same answer from every node. This covers a name that is already taken (`409` `AlreadyExistsException`, for example `CREATE TYPE`, `CREATE PROPERTY`, `CREATE INDEX`, `CREATE BUCKET` or `CREATE TRIGGER` of an existing name), a value that does not convert to the property type or a setting `ALTER DATABASE` does not know (`400` `IllegalArgumentException`), a division by zero (`400` `ArithmeticErrorException`), a record that does not exist, such as an endpoint of `CREATE EDGE` (`404` `RecordNotFoundException`), and an openCypher `CALL` of a procedure that does not exist (`400` `UnknownProcedureException`). Before v26.12.1 the replica answered `500` with `Error on transaction commit` (`TransactionException`) for every such refusal whose class it had not been told about one by one, so a tool that reads `409` as "already exists" failed on a replica, and the replica logged a server fault with a stack trace for a mistake of the client (issue #12931).
 
 Only a `4xx` answer of the leader is rebuilt this way, and an exception class the replica does not know is still answered `500` `TransactionException`.
+
+[[ha-http-limit-through-replica]]
+===== HTTP row limits through a replica
+
+_(Since v27.1.1.)_ An HTTP `POST /command` write sent to a replica, outside a session and without a streamed response, is answered as the leader would answer it, with or without an `X-Request-Id` header: the `limit` of the request counts, `truncated` is correct, and a result above <<setting-table,`arcadedb.server.httpQueryMaxResultRows`>> is refused with HTTP `413` and nothing is written. The leader's row limit settings apply to such a request, so keep them the same on every server. Before v27.1.1 a request without the header was cut at <<setting-table,`arcadedb.server.httpQueryDefaultLimit`>> (20,000 rows by default) whatever its `limit` and reported `"truncated": false`, although the write applied to every matching record, and with the header a result above the ceiling was answered `500` (issue #16079).
+
+A write inside a session, with a streamed response, or one that is only a part of the request, is forwarded differently: the replica applies the request's row limit itself, but a result above the leader's ceiling is cut there, with the write applied in full and only a warning in the replica's log.
 
 [[ha-leader-refusal]]
 ===== When a replica refuses a write and names the leader
@@ -934,6 +995,7 @@ The bootstrap protocol handles the following cases automatically:
 * *Identical pre-staged databases*: every peer's fingerprint matches the elected source, all peers bootstrap locally with zero bytes transferred.
 * *Different-age peers*: the peer with the highest `lastTxId` is elected as the source. Older peers reinstall the leader-shipped full snapshot; subsequent transactions are picked up by native Raft replication.
 * *Late newer joiner*: a peer with a strictly newer `lastTxId` than the cluster's chosen baseline refuses to start and logs a SEVERE with the recovery procedure. This prevents a misconfigured rolling deploy from silently overwriting newer data with older data.
+* *A copy whose files are not complete* _(Since v27.1.1.)_: when a committed change could not be written to the database files of a node (a page write failed, or the page flush did not finish in time), the fingerprint of that node counts neither as a match nor as a mismatch. A peer with the same `lastTxId` as the baseline keeps its copy, raises the `bootstrap-diverged-databases` alert, and compares the copy with the leader's again later. If the incomplete copy is the one of the elected source, and it still cannot be written after a further wait, no baseline is committed for that database: the peers keep their own copies, which are *not* verified, and the source logs a SEVERE message. Once its disk accepts writes again, run `POST /api/v1/cluster/resync/{database}` on each peer that should adopt its copy.
 * *Cluster restart*: the bootstrap path is gated on every peer's Raft log being empty. After the cluster has committed at least one Raft entry, restarts use the regular Raft log replay or leader-shipped snapshot path; the bootstrap path does not engage, and stale local data on a single pod cannot cause divergence.
 * *Databases created while the cluster forms*: an application that creates and seeds its databases right after the first leader election is not baselined against them. The peer that sourced the baseline is never refused for its own copy advancing past the sampled `lastTxId`, and a baseline committed for a database that already has Raft history on a node is ignored on every node alike, because replication - not bootstrap - keeps those copies in step.
 
@@ -952,7 +1014,7 @@ Two are not, and `GET /api/v1/cluster` says so directly:
 
 Both are `null` on a healthy node, and both raise a matching entry in `alerts`. A third field, `crashLoopEscalated`, is `true` once the node has given up restarting itself and needs to be restarted by hand.
 
-`alerts` also distinguishes two situations that used to look the same. `bootstrap-diverged-databases` means this node *kept* a copy that the cluster never adopted - the data is here and intact. `bootstrap-database-missing` means the opposite: this node is *missing* a database the cluster has. Do not copy a node's database directory to the other nodes when it is the one missing the database; run `POST /api/v1/cluster/resync/{database}` on it instead, transferring leadership first if that node is the leader.
+`alerts` also distinguishes two situations that used to look the same. `bootstrap-diverged-databases` means this node *kept* a copy that the cluster never adopted, or one it could not yet compare with the cluster's (see <<ha-offline-bootstrap,Offline Cluster Bootstrap>>) - the data is here and intact. `bootstrap-database-missing` means the opposite: this node is *missing* a database the cluster has. Do not copy a node's database directory to the other nodes when it is the one missing the database; run `POST /api/v1/cluster/resync/{database}` on it instead, transferring leadership first if that node is the leader.
 
 NOTE: The full text of the error behind `criticalHalt` and `raftLogFailure` is shown to the `root` user only. Other users see the condition, the position and the time, which is what a monitoring rule needs.
 
@@ -975,7 +1037,9 @@ log;
 * _(Since v26.12.1.)_ when it is the leader and the cause is a schema change that was never published, refuses client DDL with a
 retryable error, so that no DDL is answered from a schema the cluster does not hold (see <<ha-schema-replication>>);
 * _(Since v27.1.1.)_ when the cause is a schema change that was never published, refuses writes and schema changes on that
-database with a retryable error, whatever its role, while reads are still served (see <<ha-schema-replication>>).
+database with a retryable error, whatever its role, while reads are still served (see <<ha-schema-replication>>);
+* _(Since v27.1.1.)_ applies the same refusals to a command sent with `"awaitResponse": false` when it runs, even if it was
+queued before the quarantine. The client already has its `202`, so the refusal is in the server log only.
 
 Since v26.11.1 an index compaction on the leader is quarantined too when the cluster cannot say whether it accepted the
 compaction: the publication timed out and, after waiting up to the quorum timeout, the outcome is still unknown, or the entry
@@ -1192,8 +1256,11 @@ All endpoints require authentication as the `root` user.
 
 |POST
 |`/api/v1/cluster/security-seed`
-|Leader-only: replicate the cluster security documents to the calling node. Requires the cluster token and is called by peers, not by operators. The caller may send digests of the copies it already holds, in which case a node already in step is answered without anything being written. Any other server answers `409` and names the current leader. A leader whose own documents are not yet confirmed since a snapshot install answers `503` and the caller retries _(since v26.12.1)_. See <<ha-security-documents,Cluster security documents>>.
+|Leader-only: replicate the cluster security documents to the calling node. Requires the cluster token and is called by peers, not by operators. The caller may send digests of the copies it already holds, in which case a node already in step is answered without anything being written. Any other server answers `409` and names the current leader. A leader whose own documents are not yet confirmed since a snapshot install answers `503` and the caller retries _(since v26.12.1)_. It also answers `503` if it is not ready to serve, or has not applied every committed entry, within `arcadedb.ha.quorumTimeout` _(since v27.1.1)_. See <<ha-security-documents,Cluster security documents>>.
 |===
+
+[[ha-database-names-in-paths]]
+_(Since v27.1.1, issue #15643.)_ The `{database}` endpoints above accept every database name the server accepts, including one with a space, `+#+`, `;`, `%`, `+` or a non-ASCII letter, such as `caffè`. Percent-encode the name in the path (the database `a b` is `a%20b`); it is used exactly as sent, so leading and trailing spaces are not trimmed. Earlier versions refuse such a name with `400`, so during a rolling upgrade a server that is not upgraded yet still does. For a name that starts or ends with a space, the leader does not order a resync on its own: run `POST /api/v1/cluster/resync/{database}` on the follower.
 
 [NOTE]
 ====
@@ -1303,9 +1370,13 @@ _(Since v26.11.1)_ The root password can come from the inline `arcadedb.server.r
 
 *Token fingerprint*:: A node whose token is derived from the root password records a fingerprint of it (a SHA-256 under a domain prefix, never the token or the password) in `<raft-storage>.cluster-token-fingerprint`, next to its Raft storage directory, with mode 0600. The file must be writable, otherwise startup fails with a `ConfigurationException`.
 If the password (file or inline setting) later derives a different token, for example because a Kubernetes Secret was rotated, the node refuses to start with a message that names the setting the password came from. Without this check, the nodes on the new token and those on the old one refuse each other's requests with `401` during a rolling restart.
-To rotate the root password on purpose, either restart every node together with `arcadedb.ha.clusterTokenAllowRotation=true` and then remove the setting, or move to an explicit `arcadedb.ha.clusterTokenPath`.
+To rotate the root password on purpose, either make the configured password the root user's, restart every node together with `arcadedb.ha.clusterTokenAllowRotation=true` and then remove the setting, or move to an explicit `arcadedb.ha.clusterTokenPath`.
 A token that is not derived from the password clears the record. A node that does not persist its Raft storage has no fingerprint to compare against, so a token that differs from the group's is refused per request, as before. A node that already ran on the inline source has no record yet, so a rotation made before the upgrade cannot be detected at its first start.
 A refused cluster token answers `401` "Invalid cluster token", and the refusing node logs a WARNING, at most once every 60 seconds, that names the caller and where its own token comes from.
+
+[[ha-derived-token-root-password]]
+*Derived token and the root password*:: _(Since v27.1.1)_ A token derived from the root password is accepted only while the configured password is the `root` user's current one. The setting only creates the `root` user at the first start, so changing the user's password on a running cluster leaves the two different: requests between the nodes, such as writes sent to a follower and database snapshots, are refused, and each node logs it at SEVERE. Set `arcadedb.ha.clusterToken` or `arcadedb.ha.clusterTokenPath` to the same value on every node and restart them all.
+During a rolling upgrade the check starts once every node runs a version that applies it. A node that persists its Raft storage remembers this in `<raft-storage>.derived-token-check`, next to the fingerprint file. An explicit token is not affected.
 
 Set `arcadedb.ha.clusterToken` (or `HA_CLUSTER_TOKEN`) explicitly when you need to rotate the token without changing the root password, or when each peer has a different root password.
 To keep the secret off the command line (and out of `ps`/`/proc/<pid>/cmdline`), set `arcadedb.ha.clusterTokenPath` to a file the server reads at startup, e.g. a Kubernetes Secret mounted on `tmpfs`. It is read only when `arcadedb.ha.clusterToken` is not set, and its content is trimmed of surrounding whitespace so a trailing newline does not break the token comparison between nodes.
@@ -1333,6 +1404,8 @@ They live outside the databases, so a database snapshot does not carry them: the
 A node is seeded with the current set when it is admitted to the cluster, and also re-seeds itself when it rejoins one it never left.
 That second case covers a Kubernetes pod whose data volume is persistent but whose `config/` directory is not: it comes back as an existing cluster member, so it is never re-admitted.
 A node asks the leader for the current documents shortly after it first sees one, and again after it receives a snapshot, sending digests of the copies it already holds so that a node already in step costs one HTTP request and no Raft entries.
++
+_(Since v27.1.1.)_ The leader sends its documents once it is ready to serve and has applied every committed entry, so a seed carries the security changes committed up to that point. A leader that has just been elected, or that is still applying entries, waits for this up to `arcadedb.ha.quorumTimeout` (10 s by default). If the wait times out, the seed is reported as failed, and `POST /api/v1/cluster/security-seed` is answered `503` with `"seeded": false`, so the caller retries.
 +
 With `arcadedb.server.readinessRequiresHA` on, a node that joined at runtime or was caught up by a snapshot is held NOT READY until its documents converge, for at most `arcadedb.ha.securityConvergenceReadinessTimeout` (30 s by default), so a load balancer does not route logins to it while it still enforces stale credentials. See <<observability-health-security-convergence,security-convergence readiness>>.
 +
@@ -1386,6 +1459,12 @@ NOTE: Declaring an HTTPS port that points at the plain HTTP port (e.g. `https:24
 The <<ha-ssl,previous section>> covers the HTTP side channels. This one covers the *Raft gRPC port* (`arcadedb.ha.raftPort`, default `2434`), which carries AppendEntries, RequestVote, InstallSnapshot and the Ratis admin/client calls.
 
 The two are independent axes. `+arcadedb.ssl.*+` does nothing for the gRPC port, and `+arcadedb.ha.tls.*+` does nothing for the HTTP listeners; a hardened cluster wants both. Nor does gRPC TLS replace the `X-ArcadeDB-Cluster-Token` check described in <<ha-security,Security>> — that check still authenticates the HTTP forwarding and snapshot-download traffic.
+
+[[ha-grpc-mtls-amd64]]
+[WARNING]
+====
+TLS on the Raft port does not work in version 26.12.1 on linux/amd64 (Intel and AMD processors). A node with `arcadedb.ha.tls.enabled=true` hangs while it starts: the log stops after `Raft gRPC transport secured with TLS`, no leader is elected and `/api/v1/ready` keeps answering `503`. Use 27.1.1 or later, where it works. Version 26.12.1 on arm64 is not affected, and neither is HTTPS (`+arcadedb.ssl.*+`). See issue https://github.com/ArcadeData/arcadedb/issues/15780[#15780].
+====
 
 TLS on the Raft port is *off by default*, so a development or test cluster still starts with no configuration at all. Turn it on with four settings:
 
@@ -1825,6 +1904,10 @@ A complete list of all HA parameters is available in <<arcadedb-settings,Server 
 |`+arcadedb.ha.groupCommitQueueSize+` / `+arcadedb.ha.groupCommitOfferTimeout+`
 |Bounded queue size and offer timeout (ms) for Raft group-commit backpressure
 |10000 / 100
+
+|`+arcadedb.ha.raftLogMetadata+`
+|If true, the leader also writes a Raft log entry that records which transactions are committed. `false` makes commits faster, at the price of a weaker recovery when the majority of the nodes is lost for good. Read the trade-off in <<ha-raft-log-metadata,High Availability Write Speed>> before changing it. _Since v27.1.1_
+|true
 
 |`+arcadedb.ha.raftPersistStorage+`
 |If true, the Raft storage directory is preserved across restarts, enabling rejoin by replaying the persisted log instead of a full snapshot resync. *Defaults to `true`*; ensure `raftStorageDirectory` lives on durable storage. See <<ha-durable-raft-storage,Durable Raft Storage>>

@@ -153,6 +153,7 @@ NAV_STRUCTURE: list[dict] = [
                 # 3. Storage primitives
                 ("concepts/basics.adoc", "Records, Documents, Vertices & Edges"),
                 ("concepts/databases.adoc", "Databases"),
+                ("concepts/database-links.adoc", "Database Links"),
                 # 4. Schema
                 ("concepts/schema.adoc", "Schema"),
                 ("concepts/inheritance.adoc", "Inheritance"),

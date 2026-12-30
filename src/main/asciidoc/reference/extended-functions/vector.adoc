@@ -322,8 +322,13 @@ which happens when the nearest groups are very dense. Raising `efSearch` is what
 * `groupedSearchesGroupsUnavailable` - there were no more groups to find. Usually this simply means the data holds
 fewer distinct values of the `groupBy` property than you asked for: a query with `k` of 10 over a corpus with 3 source
 files can only ever return 3 groups. That is expected and needs no action - raising `efSearch` cannot create a group
-that does not exist, and only makes the query slower. Look into it only if you expected more groups than you got,
-which can indicate a damaged index graph that `REBUILD INDEX` repairs.
+that does not exist, and only makes the query slower.
+
+Since 27.1.1, a grouped search whose graph walk runs out while the groups still have room also scores the rows the walk
+never reached, and applies the group cap to all of them nearest first. The graph can leave rows out when many vectors
+score alike (identical vectors, or a `BINARY` index with few dimensions) or when it is damaged. Such a query takes longer
+and is counted in the `bruteForceScans` index statistic. A search whose groups are full, or that ran out of candidate
+budget, stays approximate.
 ====
 
 [NOTE]
@@ -613,6 +618,10 @@ The first stage can use a lossy index (`BINARY`, `PRODUCT`, sparse, full-text) w
 
 *Returns:* List - The `k` candidates with the highest cosine similarity to the query vector, as a `score`, best first.
 
+_(Since v27.1.1)_ A candidate whose score is not a number (NaN), because its vector holds a NaN or infinite element, has no rank and is dropped, so the result can hold fewer than `k` rows.
+A query vector holding a NaN or infinite element is refused with an error.
+In the same release `vector.discover()` drops a NaN-scored candidate too, and `vector.boost()` returns a row whose boosted score is NaN (for example from a NaN boost field) after every row with a numeric score, so it is left out first by `limit`.
+
 [source,sql]
 ----
 SELECT expand(`vector.rerank`(
@@ -660,6 +669,8 @@ Combines multiple scores using a fusion method.
 
 *Returns:* Double - Combined score
 
+A `NaN` score makes the result of `'MAX'`, `'MIN'` and `'AVG'` `NaN`, wherever it is in the array _(since v27.1.1; before, `'MAX'` and `'MIN'` depended on its position)_.
+
 [source,sql]
 ----
 SELECT vector.multiscore([0.9, 0.7, 0.8], 'MAX')
@@ -706,6 +717,8 @@ Normalizes scores to [0, 1] range using min-max normalization.
 *Syntax:* `vector.normalizescores(<scores>)`
 
 *Returns:* Vector - Normalized scores
+
+A `NaN` score is left out of the minimum and maximum and stays `NaN` in its own position; the other scores are normalized as usual _(since v27.1.1; before, a `NaN` in the first position made every result `NaN`)_.
 
 [source,sql]
 ----
@@ -874,6 +887,7 @@ INSERT INTO Embedding SET sparse = vector.densetosparse([0.5, 0.0, 0.1])
 
 Converts sparse vector back to dense representation. Accepts a sparse vector map as returned by `vector.sparsecreate()`, or
 one read back from a stored property or sent by a client.
+_(Since v27.1.1)_ The dense vector has at most 10,000,000 dimensions: a sparse vector with more is refused with an error.
 
 *Syntax:* `vector.sparsetodense(<sparsevector>)`
 

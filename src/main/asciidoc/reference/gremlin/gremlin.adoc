@@ -162,6 +162,17 @@ If the file is present, the Gremlin Server will be configured with the settings 
 You can also override single configuration settings by using <<settings-sql,ArcadeDB's settings>> and prefixing the configuration key with `gremlin.`.
 All the configuration settings with such a prefix will be passed to the Gremlin Server plugin.
 
+[[gremlin-evaluation-timeout]]
+=== Evaluation Timeout
+
+The `evaluationTimeout` setting of the Gremlin Server, in milliseconds (`30000` by default), sets how long a request can run. Set it in `gremlin-server.yaml` or with `gremlin.evaluationTimeout`.
+
+A request can ask for its own timeout, with the `evaluationTimeout` request option or with `with('evaluationTimeout', n)`.
+Since v27.1.1 the server value is the maximum for every user except `root`: a longer value, or `0`, is replaced by the server value, while a shorter one is applied as requested.
+The `root` user gets the requested value.
+The time a request waits for a free worker of the Gremlin pool is part of its timeout.
+If the server value is `0`, the server sets no limit.
+
 The Gremlin Server runs the requests on a pool of `gremlin.gremlinPool` worker threads (by default, the number of available processors).
 A request that finds every worker busy waits in a queue that holds at most `gremlin.maxWorkQueueSize` requests (default `8192`).
 When the queue is full too, the request is answered with the `TOO_MANY_REQUESTS` status and the client can send it again later.
@@ -313,7 +324,7 @@ try {
 
 * Any other user gets the `UNAUTHORIZED` status with the message `Gremlin sessions are reserved to the server administrator`. Sessionless traversals stay available to every authorized user, and each of those requests is a transaction of its own. To group several Gremlin statements in one transaction, send them with `database.command("gremlin", ...)` between `begin()` and `commit()` of a `RemoteDatabase`, over the <<http-begin,HTTP API>>.
 * A session carries traversals only: a script submitted in a session is refused for every user.
-* The rule applies to the default channelizer and to `WsAndHttpChannelizer`. TinkerPop's `UnifiedChannelizer`, which is accepted outside production mode only, has its own session handling and serves sessions to every user.
+* _(Since v27.1.1)_ The Gremlin Server accepts the WebSocket channelizer only, so the rule applies to every session. See <<gremlin-security,Gremlin security>>.
 
 *Docker Example:*
 
@@ -332,6 +343,8 @@ NOTE: When running ArcadeDB with Docker, expose port `8182` for Gremlin Server a
 
 NOTE: Gremlin Server listens on `8182` unless you set `gremlin.port` (for example `-Dgremlin.port=8183`). The remote `ArcadeGraph` client reads the port from the server; if the port is remapped outside ArcadeDB, set `arcadedb.gremlin.client.port` on the client.
 
+NOTE: _(Since v27.1.1)_ Over a database opened with `https://`, `traversal()` of a remote `ArcadeGraph` uses the HTTP API instead of the Gremlin Server: call `graph.tx().commit()` to save what a traversal wrote.
+
 *Connecting to the Gremlin Server:*
 
 [source,java]
@@ -348,6 +361,18 @@ var g = traversal().withRemote(DriverRemoteConnection.using(cluster, "openbeer")
 // Or use "g" for the default database
 var gDefault = traversal().withRemote(DriverRemoteConnection.using(cluster, "g"));
 ----
+
+[[gremlin-memory-limits]]
+==== Memory limits
+
+_(Since v27.1.1)_ What the steps of a Gremlin traversal hold in memory counts against the same two limits as the other query languages: <<setting-table,`arcadedb.queryMaxHeapElementsAllowedPerOp`>> (elements per operation) and `arcadedb.queryMaxHeapRAM` (heap shared by all the running queries). This covers:
+
+* the collections the steps build with `fold()`, `group()`, `groupCount()`, `tree()` and `aggregate()`, where an element is counted once per occurrence in a list
+* the traversers held by `order()`, `sample()`, `barrier()`, `tail()` and the passes of a `repeat()`
+* the values `dedup()` remembers
+* the results a script collects with `toList()`, `toSet()` and `next(n)`
+
+A query past one of the limits fails with an error that names the setting to raise. Single-value steps such as `count()` and `sum()` hold no collection and are not counted. A traversal of a remote graph is subject to the limits of the server that runs it.
 
 [[gremlin-terminate]]
 ==== Listing and terminating running traversals
@@ -376,6 +401,7 @@ that expands a large graph stops promptly, and the client receives an error sayi
 - _(Since v26.12.1)_ `properties()`, `values()` and `valueMap()` return each property of a vertex or an edge at most once, however many times its key is named: `g.V().values('n','n').count()` counts each vertex's `n` once and `valueMap('n','n')` answers `{n=[1]}`, as in TinkerGraph. Before, the property came back once per mention, so `values('n','n').count()` answered twice the number of vertices (issue #12026). The values come in the order their keys are first named, where TinkerGraph uses the element's own property order.
 - _(Since v26.12.1)_ The Gremlin Server returns the value of an `EMBEDDED` property as a map holding the document's properties and its `@type` and `@cat`, the same content the HTTP endpoint returns, with both the GraphBinary and the GraphSON serializers. This holds for embedded documents nested in a list, a map or another embedded document. Before, any result carrying such a value failed with a serialization error and the whole result was lost (issue #13043). With GraphBinary the document travels as the ArcadeDB custom type `arcadedb.EmbeddedDocument`, like a RID: the `ArcadeGraph` remote client reads it as is, while a stock TinkerPop client has to register `ArcadeIoRegistry` (from `arcadedb-gremlin`) on its serializer.
 - _(Since v26.12.1)_ The regular expression predicates `TextP.regex()` and `TextP.notRegex()` run within the time limit `arcadedb.command.regexTimeout` (1000 ms by default), like the regular expressions of SQL, openCypher and the other query languages, whichever way the traversal is sent (the `gremlin` query engine, the fluent `ArcadeGraph` API, or the Gremlin Server). One budget is shared by the whole statement and counts only the time spent inside the regular expressions, not the reading of the records around them. A statement that runs past it fails with a timeout error that names the setting. Raise the setting for a workload that needs more, or set it to `0` to remove the limit.
+- _(Since v27.1.1)_ A `BulkSet` given as a property value, for example the result of `cap()` over `aggregate()`, is stored as a list in which each element is repeated as many times as it is counted. The `BulkSet` values of one property, nested ones included, can hold at most 1,000,000 elements: above that the write or the GraphSON import is refused. Ordinary lists are not affected.
 - The edges of a `LIGHTWEIGHT` edge type have no record, so they have no usable RID. Gremlin still lists, counts and deletes them: `g.E().hasLabel('X')`, `outE()`, `inE()`, `bothE()`, `out('X').count()` and `drop()` all work. Listing a lightweight type by `g.E()` walks the vertices, so it costs more than the scan of a regular edge type.
 - _(Since v26.11.1)_ An element dropped earlier in a traversal, for example by `sideEffect(drop())`, behaves as in TinkerGraph: reading it finds no properties, edges or adjacent vertices (`valueMap()` answers `{}`, `inV()` from a dropped edge answers nothing), and writing to it fails with `IllegalStateException: Vertex with id ... was removed.`, so `g.V().has('uid', 1).sideEffect(drop()).addE('r').to(...)` creates no edge. Dropping an element that is already gone is still a no-op. Before, the dropped element kept answering its old properties, `property()` on it was silently ignored, and `addE()` from it committed an edge whose source vertex no longer existed (issue #10196). A rolled back transaction makes the element usable again.
 

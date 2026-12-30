@@ -64,7 +64,7 @@ You can also manage the configuration at runtime through the <<mcp-config-endpoi
 | `allowUpdate` | `false` | Allow UPDATE operations.
 | `allowDelete` | `false` | Allow DELETE operations.
 | `allowSchemaChange` | `false` | Allow schema modifications (CREATE TYPE, CREATE PROPERTY, CREATE INDEX, IMPORT DATABASE, etc.).
-| `allowAdmin` | `false` | Allow administrative operations.
+| `allowAdmin` | `false` | Allow administrative operations. When off, the calls do not act as the server administrator _(since v27.1.1)_, see <<mcp-admin-operations>>.
 | `profile` | `"all"` | Server-global tool profile: `"all"`, `"rag"`, or `"admin"`. See <<mcp-tool-profiles>>.
 | `principalProfiles` | `{}` | Optional per-principal tool profiles, keyed by user name or API token name. Intersected with `profile`, so an entry can only narrow the tool surface. See <<mcp-principal-profiles>>.
 | `allowedUsers` | `["root"]` | List of usernames allowed to use the MCP server. Use `"*"` to allow all authenticated users.
@@ -458,6 +458,9 @@ The server checks the command against the MCP configuration permissions before e
 | `limit` | No | Maximum number of records to return, from 1 through 100,000 (default: 1000).
 |===
 
+When `allowReads` is off, the command runs all the same and the reply holds the number of affected records in `count`
+with an empty `records` array _(since v27.1.1)_. The same applies to `upsert_entity` and `upsert_relationship`.
+
 *Permission mapping:*
 
 The server analyzes the command semantics and checks against the MCP configuration:
@@ -470,9 +473,15 @@ The server analyzes the command semantics and checks against the MCP configurati
 | DELETE | `allowDelete`
 | CREATE TYPE, CREATE PROPERTY, CREATE INDEX, etc. | `allowSchemaChange`
 | IMPORT DATABASE | `allowSchemaChange`, `allowInsert`, `allowUpdate` and `allowDelete`
-| Administrative operations | `allowAdmin`
+| Administrative operations, including the Gremlin `io()` step | `allowAdmin`
 | SELECT, MATCH | `allowReads`
 |===
+
+[[mcp-admin-operations]]
+The Gremlin `io()` step is an administrative operation _(since v27.1.1)_: `io().write()` needs `allowAdmin`, and
+`io().read()` needs `allowAdmin` and `allowInsert`. With `allowAdmin` off, the calls made through MCP do not act as the
+server administrator, whoever the user is, so what is reserved to the administrator, such as user management and the
+files of the server host, is not available to the tools.
 
 `IMPORT DATABASE` is a schema change as well as a write _(since v26.12.1)_: it recreates the types, properties and indexes of the file it reads and, for a JSONL export, its settings, triggers, views, function libraries and extensions, so it needs `allowSchemaChange` besides the write permissions. With `allowSchemaChange` off, the tools also refuse a change to the per-database settings, such as the date and datetime formats and the time zone of the schema.
 
@@ -1391,6 +1400,10 @@ carried only notifications returns `202 Accepted` with an empty body.
 Every element is dispatched independently and only the elements that are requests contribute a response, so a
 batch of notifications alone yields `202 Accepted` with no body and a mixed batch yields an array holding just
 the request responses.
+
+A batch holds at most 100 elements _(since v27.1.1)_. A larger one is answered with a single JSON-RPC error `-32600`
+and none of its elements runs. In the same way, when MCP is disabled or the user is not allowed to use it, the batch gets
+a single error instead of one for each element.
 
 [source,shell]
 ----

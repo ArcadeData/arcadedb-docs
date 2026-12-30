@@ -4,6 +4,11 @@
 
 ArcadeDB allows to restore a database previously backed up.
 
+IMPORTANT: A restore brings back one database, not the users, groups or API tokens of the server it came from: no backup
+contains them. Copy them separately from the server's configuration directory, see
+<<backup-users-groups-tokens,what a backup does not contain>>.
+_(Since v27.1.1)_ `root` can also <<http-security-export-import,export and import them>>.
+
 ===== Restore via HTTP API (recommended)
 
 The easiest way to restore a database on a running server is via the <<http-servercommand,server command>> HTTP API. This supports both local files and remote URLs:
@@ -29,6 +34,20 @@ $ curl -X POST http://localhost:2480/api/v1/server \
 The database must not already exist. The server downloads the backup file, extracts it, and opens the database automatically.
 
 NOTE: For security reasons, restoring from an `http://`/`https://` URL refuses by default to reach a local-file, loopback, link-local, or private-network address, including a redirect that lands on one. This protects the server from being made to fetch from internal-only hosts (e.g. a cloud metadata endpoint) via a crafted or hijacked backup URL. If you need to restore from a backup hosted on such an address (for example, an internal artifact server), set `arcadedb.server.restoreImportAllowLocalUrls=true` on the server.
+
+[[remote-url-proxy]]
+*Remote URLs and proxies* _(since v27.1.1)_. While the address check is enabled, the server connects directly to the host of the URL. A URL that the JVM is configured to reach through a proxy (for example with `http.proxyHost` or `https.proxyHost`) is refused with an error. You have two options:
+
+* if the host can be reached directly, list it in the JVM property `http.nonProxyHosts`, which applies to `https://` URLs too;
+* if it can only be reached through the proxy, disable the address check, which also removes the address restrictions described above. The setting depends on the operation:
+
+[%header,cols="2,3"]
+|===
+|Operation|Setting that disables the check
+|`restore database` and `import database` server commands, `restore:` startup command|`arcadedb.server.restoreImportAllowLocalUrls=true`
+|SQL `IMPORT DATABASE`, `import:` startup command|`arcadedb.server.security.importBlockLocalNetworks=false`
+|openCypher `LOAD CSV`|`arcadedb.opencypher.loadCsv.blockedIpRanges` set to an empty value
+|===
 
 ===== Restore via command line
 
@@ -67,7 +86,9 @@ a local file, an encrypted archive or an `http://`/`https://` URL. Previously th
 encrypted and remote archives) stopped at the last complete file and reported success over a partial database. A local
 archive is checked before anything is extracted.
 
-NOTE: _(Since v26.12.1)_ a restore also refuses an archive that has no page file for a bucket its schema declares (an archive cut down or assembled by hand), with `no page file for the bucket(s) [...] that its schema declares`. Previously it reported success, and the first open of the database dropped the bucket from its type and lost the records. The check runs before the restored copy replaces anything, so the destination is left as it was. The buckets of external properties are not part of this check.
+NOTE: _(Since v26.12.1)_ a restore also refuses an archive that has no page file for a bucket its schema declares (an archive cut down or assembled by hand), with `no page file for the bucket(s) [...] that its schema declares`. Previously it reported success, and the first open of the database dropped the bucket from its type and lost the records. The check runs before the restored copy replaces anything, so the destination is left as it was.
+
+NOTE: _(Since v27.1.1)_ the same check covers the external buckets the schema declares, which hold the values of <<sql-external-properties,EXTERNAL properties>>. An archive without one is refused with `no page file for the external bucket(s) [...] that its schema declares`: the records may be intact, but those values would be lost. An archive that an earlier version restored can therefore be refused now. An external bucket kept in the directory of `arcadedb.externalPropertyBucketPath` is in the backup only if the source database was opened with that setting, so set it whenever you open such a database. The check looks only for the presence of the file: while a property is EXTERNAL, opening the source without the setting creates an empty bucket in its place, and a backup taken then restores with those values reading as null. Note also that the `restore:` startup command drops an existing database of the same name before the archive is checked, so a refused restore does not leave it in place.
 
 ===== Configuration
 

@@ -53,6 +53,9 @@ replicated to every server of the cluster whichever way it is done: the `/api/v1
 Deleting a user or changing its password also revokes that user's active login tokens immediately, on every
 node - see <<token-authentication,Token-Based Authentication>>.
 
+[[users-delete-running-work]]
+_(Since v27.1.1)_ Deleting a user also asks its running and queued statements to stop, whatever protocol they came in on, asynchronous commands included, and cancels its <<periodic-jobs,background jobs>>, on every node. The statements end as with <<http-running-queries,`terminate query`>>, which is cooperative: the deletion does not wait for them. They are listed as terminated by `user removal`. A change of password stops nothing.
+
 Each server also keeps `config/server-security-cluster.json` beside the user, group and API-token
 files. It holds only a checksum of the last security document that server received from the cluster, which is what
 lets it tell a change it has already applied from one built on an out-of-date view. Keep it with the rest of the
@@ -77,6 +80,7 @@ user change had to be reissued, or that server reverted to the previous users on
 
 * When a running server cannot load one of the files (a malformed line, a record that is not a valid user, an empty, missing or unreadable file, a wrong shape), it keeps the users, groups or tokens already in force, logs a SEVERE message, and saves a readable bad file as an `-error` copy (`server-users-error.jsonl`, `server-groups-error.json`, or the API-token file's error copy). It never writes over the operator's file. The watcher applies the next corrected edit as usual. Before, a bad users file was replaced by a passwordless `root` user, other users' sessions were revoked, and a bad groups file was replaced by the default groups.
 * At startup there are no previous users to keep: a parse or I/O error in `server-users.jsonl` keeps the file as `server-users-error.jsonl` and installs the default `root` user, so a server restarted before the file is fixed starts with only `root`. A `server-groups.json` without `version` or without a `databases` object is kept as `server-groups-error.json` before the default groups are installed. An API-token file without a `tokens` key is refused and kept as an error copy.
+* _(Since v27.1.1, issue #14439.)_ Empty lines in `server-users.jsonl` are skipped; one of them used to make the whole file unreadable. Every other line must hold exactly one JSON object, and the error names the number of the line to fix. The file must be encoded in UTF-8: a file in another encoding is refused as a whole.
 * The API-token file has its own watcher, and a users-file reload no longer clears the tokens.
 * When a replicated change (a dropped user, a rotated password, a deleted group) could not be written to its file, the watcher keeps the replicated state in force and logs a WARNING instead of re-reading the older file. A reload that read the users file just before a concurrent replicated change was applied is dropped with a WARNING telling the operator to redo a hand edit through the server.
 
@@ -186,6 +190,8 @@ CREATE USER bob SET PASSWORD 'SecurePass123!'
 ALTER USER bob SET PASSWORD 'NewPass456!'
 DROP USER bob
 ----
+
+_(Since v27.1.1)_ These statements are for `root`.
 
 See <<cypher-show-users,Cypher User Management>> for the full reference.
 

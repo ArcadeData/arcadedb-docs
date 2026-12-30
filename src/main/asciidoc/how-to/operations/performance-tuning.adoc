@@ -133,7 +133,7 @@ For write-heavy types, choose the number of buckets when you create the type, wi
 CREATE DOCUMENT TYPE HighWriteType BUCKETS 8
 ----
 
-You can also add a bucket to an existing type later, but only records created afterwards go into it, and existing records are not moved. `ALTER TYPE` adds and removes buckets by name (`+` adds, `-` removes), and a bucket that does not exist is created:
+You can also add a bucket to an existing type later, but only records created afterwards go into it, and existing records are not moved. _(Since v27.1.1)_ Both need record permissions on the type besides `updateSchema`, see <<sql-alter-type-bucket-grants,`ALTER TYPE`>>. `ALTER TYPE` adds and removes buckets by name (`+` adds, `-` removes), and a bucket that does not exist is created:
 
 [source,sql]
 ----
@@ -184,7 +184,8 @@ _(since v26.10.2)_ Every request of a remote client passes through a queue befor
 *How it works*
 
 * A request starts at once when fewer than `arcadedb.queryMaxConcurrent` requests are running and the running queries hold less than `arcadedb.queryAdmissionHeapWatermark` percent of the query heap budget (`arcadedb.queryMaxHeapRAM`). Otherwise it waits in the queue.
-* The wait happens before anything of the request runs, except for a result read over several messages: a large BOLT `PULL` and a gRPC stream (`StreamQuery`, `TimeSeriesQuery`) take a slot for each batch of rows they read, and hold none while they wait for the client _(since v26.12.1)_. A query started from inside a running request, such as a function or a script, does not queue again.
+* _(Since v27.1.1)_ A request that would be refused only because of that share of the heap budget (at once when it does not wait, otherwise when `arcadedb.queryQueueTimeout` is up) first has the results that wait for their client to read on (Postgres portals, Bolt streams, MongoDB cursors) closed, the one idle for the longest first, when that is enough to start it.
+* The wait happens before anything of the request runs, except for a result sent in several batches: a large BOLT `PULL` and a gRPC stream (`StreamQuery`, `TimeSeriesQuery`) _(since v26.12.1)_, and a Postgres `COPY ... TO STDOUT` and cursor fetch _(since v27.1.1)_, take a slot for each batch of rows they read, and hold none while they wait for the client. A query started from inside a running request, such as a function or a script, does not queue again.
 * A request that waits longer than `arcadedb.queryQueueTimeout`, or finds `arcadedb.queryQueueMaxSize` requests already waiting, is refused with a retryable error. Nothing of it ran, so the client can send it again as it is. A refused BOLT `PULL` or `DISCARD` also closes its result, so the client runs the query again (see <<bolt-query-admission,Waiting for a query slot>>).
 * When no admitted request is running, the next one starts whatever the heap, so memory held by work outside the queue cannot block it.
 
@@ -194,7 +195,7 @@ _(since v26.10.2)_ Every request of a remote client passes through a queue befor
 |===
 |Protocol |Gated |Refused with
 |HTTP |Every database request: query, command, batch load, vector and full-text search, time series, PromQL and Grafana. Begin, rollback and the health probe are exempt |`503`
-|Postgres |Every statement |SQLSTATE `40001`
+|Postgres |Every statement. A `COPY ... TO STDOUT` and a cursor fetch hold no slot while they write their rows _(since v27.1.1)_ |SQLSTATE `40001`
 |BOLT |Every query, and each `PULL` or `DISCARD` that reads its result on. An open result holds no slot between them _(since v26.12.1)_ |transient error
 |Redis |Every command but `PING`, `SELECT` and, since v26.11.1, the commands on keys held in memory (`GET`, `SET`, `GETDEL`, `EXISTS`, `INCR`, `INCRBY`, `INCRBYFLOAT`, `DECR`, `DECRBY`) |`TRYAGAIN`
 |gRPC |Queries, commands, record operations, searches and time series. A `StreamQuery` or `TimeSeriesQuery` holds no slot while it waits for its client to read on _(since v26.12.1)_. Begin and rollback, the admin service and the streaming loads are exempt |`ABORTED`
@@ -248,6 +249,69 @@ Studio shows the queue in the Server tab, under Executor Pools, as "Query Admiss
 
 * **Snapshot compression** -- A follower that falls too far behind is resynced with a full snapshot of the database, compressed by the leader on a single thread per transfer. At the Deflater default (level 6) this can cap a resync at a few MB/s on a fast private network. Since v26.10.2 `arcadedb.ha.snapshotCompressionLevel` defaults to `1` (fastest DEFLATE), which keeps most of the size reduction of database pages at a fraction of the CPU. Use `0` to ship the files stored on very fast links, or `-1` to restore the previous level on a WAN or metered link where bytes cost more than CPU
 * **Concurrent followers** -- Two followers of the same database are served at the same time, up to `arcadedb.ha.snapshotMaxConcurrent` (default 2). Raise it only if more than two followers can resync together and the leader has I/O and CPU to spare
+
+[[ha-raft-log-metadata]]
+===== High Availability Write Speed
+
+_(Since v27.1.1)_ By default the leader writes two entries to the Raft log for a commit: the transaction, then a small entry that records that the transaction is committed. Both are replicated and forced to disk on every node. Under load, one such entry covers several commits.
+
+Set `arcadedb.ha.raftLogMetadata` to `false` to stop writing the second entry:
+
+[source,properties]
+----
+# Default: true
+arcadedb.ha.raftLogMetadata=false
+----
+
+Commits then wait for fewer disk writes and the Raft log holds fewer entries. In a benchmark with three nodes on one laptop, throughput was 1.4 to 1.6 times higher, with 1 to 32 concurrent writers. The gain depends on your disks and network, so measure it with your own workload.
+
+*What does not change*
+
+* A commit is acknowledged only after a majority of the nodes has forced it to disk, or every node with `arcadedb.ha.quorum=all`.
+* After a crash, even of every node at once, all the acknowledged commits come back as soon as a majority of the nodes is running again with its Raft storage intact.
+* Replicas learn of each commit right away, through a message that needs no disk write.
+
+*The risk of turning it off*
+
+The entry lets a node that restarts *without a majority* know which transactions in its log are committed. Without it, the node replays nothing after its last Raft checkpoint until a leader is elected.
+
+[cols="2,2,2"]
+|===
+| After a crash | `true` (default) | `false`
+
+| A majority of the nodes comes back
+| No acknowledged commit is lost
+| No acknowledged commit is lost
+
+| Only a minority comes back, and the others return later
+| The node replays its log up to the last commit recorded in it, and catches up on the rest when a leader is elected
+| The node waits, and catches up when a leader is elected
+
+| The majority is lost for good, and you rebuild from a surviving node
+| The surviving node replays its log up to the last commit recorded in it. The most recent commits can be missing
+| *You can lose the commits made after the last checkpoint of that node*, and its database files can be inconsistent if a power loss or an operating system crash stopped it
+|===
+
+A node takes a checkpoint when it shuts down cleanly and every `arcadedb.ha.snapshotInterval` (5 minutes by default), but skips the periodic one while fewer than `arcadedb.ha.snapshotMinEntries` entries (64 by default) were applied since the last. On a cluster with few writes, the commits at risk can therefore go back further than 5 minutes.
+
+WARNING: Turning the setting back on after a crash does not help: the entries that were not written cannot be recovered.
+
+*When to turn it off*
+
+* The workload is limited by the latency of its commits, typically many small transactions, and grouping writes in larger transactions is not possible.
+* The cluster has at least three nodes, in separate availability zones or on separate power sources, so that losing a majority for good is very unlikely.
+* You have regular, tested backups, and in that worst case you would restore one rather than rebuild from a surviving node.
+
+*When to leave it on*
+
+* All the nodes share a rack, a host, a storage system or a power source, so one failure can take the majority.
+* The cluster has two nodes: losing either one loses the majority.
+* You rely on being able to recover from a single surviving node.
+* Writes are not your bottleneck. The setting does not make reads faster.
+
+*How to change it*
+
+The setting is read when the server starts. Change it with a rolling restart, one node at a time, and use the same value on every node. Only the leader writes these entries, so while the values differ the one of the current leader applies. Nodes with different values replicate to each other correctly.
 
 ===== Further Reading
 

@@ -69,9 +69,9 @@ the incoming unidirectional edges of the node.
  _(Since v26.12.1, issue #12436. Before, a bucket given by its ID failed the statement with a `NullPointerException`.)_
 * *`&lt;total-bucket-number&gt;`* Defines the total number of buckets you want to create for this type. When omitted, the
  default is taken from the `arcadedb.typeDefaultBuckets` global configuration setting (`TYPE_DEFAULT_BUCKETS`), which is `1` by default.
-* *`&lt;page-size&gt;`* Defines the page size of the type.
+* *`&lt;page-size&gt;`* Defines the page size of the type, in bytes. The maximum is 1048576 (1 MB) _(since v27.1.1)_.
 * *`&lt;custom-key&gt;`* Name of a custom property to set on the new type. Multiple pairs can be listed, separated by commas.
-* *`&lt;custom-value&gt;`* Value for the custom property. All data types are supported as values. A value nested more than 200 levels deep (lists and maps inside lists and maps) is refused _(since v26.12.1)_.
+* *`&lt;custom-value&gt;`* Value for the custom property. All data types are supported as values. A value nested more than 200 levels deep (lists and maps inside lists and maps) is refused _(since v26.12.1)_. A value can take at most 1 MB in the schema, its key included _(since v27.1.1)_, see <<schema-value-size,Size of Schema Values>>.
 
 A type uses the buckets named `<type>_<n>`: it creates the ones that do not exist yet and reuses the ones that are already there.
 It does not adopt a bucket that carries the name of the type itself. Use the `BUCKET` option to attach the other buckets you want the type to use.
@@ -181,7 +181,7 @@ Where each `<change>` is either `<attribute-name> <attribute-value>` or `CUSTOM 
 For a list of supported attributes, see the table below.
 * *`&lt;attribute-value&gt;`* Defines the value you want to set.
 * *`&lt;custom-key&gt;`* Name of the custom property to set.
-* *`&lt;custom-value&gt;`* Value for the custom property. All data types are supported as values. A value nested more than 200 levels deep (lists and maps inside lists and maps) is refused _(since v26.12.1)_.
+* *`&lt;custom-value&gt;`* Value for the custom property. All data types are supported as values. A value nested more than 200 levels deep (lists and maps inside lists and maps) is refused _(since v26.12.1)_. A value can take at most 1 MB in the schema, its key included _(since v27.1.1)_, see <<schema-value-size,Size of Schema Values>>.
 
 NOTE: A custom property can be deleted by setting its value to `null`.
 
@@ -200,6 +200,9 @@ Before that version the comma-separated form parsed and answered `"result": "OK"
 last change was actually applied.
 ====
 
+[[sql-alter-type-bucket-grants]]
+NOTE: _(Since v27.1.1.)_ A `BUCKET` change requires, besides `updateSchema`, record permissions on the type (see <<groups,Groups>>): `createRecord` for `BUCKET +`, and all of `createRecord`, `readRecord`, `updateRecord` and `deleteRecord` for `BUCKET -`, also when the bucket is empty. They are checked before the first change of the statement, so a refused statement leaves the schema as it was.
+
 NOTE: The names a statement refers to are checked before its first change is applied. A `SUPERTYPE` change that names a type that
 does not exist, a `BUCKET -` change that names a bucket the type does not own, and a `NAME` change onto the name of an existing type
 or onto a name one of the type's buckets cannot take are refused with nothing changed, so `ALTER TYPE Employee NAME Staff,
@@ -207,9 +210,18 @@ SUPERTYPE +Missing` leaves the type named `Employee`. The names are looked up as
 `NAME Staff, BUCKET -Staff_1` is accepted (the rename moved `Employee_1` to `Staff_1`) while `NAME Staff, BUCKET -Employee_1` is
 refused, and `BUCKET +extra, BUCKET -extra` is accepted. A refusal that depends on the rest of the schema or on the stored records (a
 super type that would close a cycle or is of another kind, a bucket another type owns, an index or a view the rename conflicts with)
-still comes from the change itself, after the changes written in front of it have been applied (issue #15441). _(Since v27.1.1,
+still comes from the change itself. The changes written in front of it are then taken back, so the statement is applied whole or
+not at all (the rebuild started by `WITH repartition = true` is the exception: it runs after the changes). _(Since v27.1.1,
 issue #14335. Before, `ALTER TYPE T NAME Z, SUPERTYPE +Missing` renamed the type and then failed, and a `CUSTOM` value or a super type
 link written in front of a mistyped name stayed in the schema although the statement answered an error.)_
+
+NOTE: Other writers wait while the changes of a statement are applied, or taken back, so no record is placed in a bucket by a
+change that is then undone. A rename is the exception: the changes up to the last `NAME` are applied one at a time, and only the
+ones after it are applied together. If a statement is refused after a change before the rename marked the type
+`needsRepartition`, the mark stays: queries remain correct, and
+`REBUILD TYPE <type> WITH repartition = true` clears it on a document type. The mark also stays when locking is turned off with
+`arcadedb.backup.enabled=false`. _(Since v27.1.1, issue #16013. Before, a record created while a refused statement ran could be
+missed by the lookups by key, and a `UNIQUE` index could accept its key a second time.)_
 
 *Examples*
 
@@ -350,6 +362,8 @@ NOTE: A type can be renamed while other connections query it. A `SELECT`, `UPDAT
 
 NOTE: The rename moves the files of the type and publishes the new names as one schema change, under the database write lock. A schema change of another type, or a statement that needs the lock, waits until the rename is done instead of running in the middle of it; the pending page flush is drained once before the lock is taken, to keep that wait short. On a cluster this means that a schema change issued on the leader meanwhile can no longer reach the followers with the new bucket names and no file renames, which left the renamed type without buckets on them (see <<ha-type-rename,Renaming a type on a cluster>>). _(Since v27.1.1, issue #15037.)_
 
+NOTE: A process that dies while a rename is running (a crash, a kill, a power loss) does not lose the type. When the new name was not saved yet, the next open moves the files back, and the type is there under its old name with its records or samples: run the rename again. A read-only open (`ComponentFile.MODE.READ_ONLY`) is refused while files still have to be moved back, so open the database read-write once first. This does not repair a database that an earlier version already left in that state. _(Since v27.1.1, issue #15775. Before, the next open could find a type with no records, or a TIMESERIES type with no samples.)_
+
 * Add the former type name 'Account' as alias for 'Client':
 
 ----
@@ -410,6 +424,8 @@ NOTE: An edge type whose edges are all lightweight is refused without `UNSAFE`, 
 NOTE: The paired `_ext` bucket of a bucket detached from the type earlier (with `ALTER TYPE ... BUCKET -`) is kept, since the records of the detached bucket still point into it. _(Since v26.12.1, issue #12995. Before, `DROP TYPE` left every paired `_ext` bucket behind: its file stayed on disk with the EXTERNAL values, it stayed in the schema, `CHECK DATABASE` counted its records, and a type created later under the same name took it over with the old values.)_
 
 NOTE: `DROP TYPE` is refused, even with `UNSAFE`, while a materialized view, a continuous aggregate or a graph analytical view reads the type. Drop the view first. _(Since v26.11.1 for graph analytical views. Before, the drop went through and the view failed to build at the next open.)_
+
+NOTE: A process that dies while `DROP TYPE` runs (a crash, a kill, a full disk) leaves the type either whole or gone at the next open, with all of its buckets and indexes or none of them. _(Since v27.1.1, issue #14339. Before, the next open could find a type with some of its buckets or indexes deleted, for example a `UNIQUE` index gone while every record was still there, and nothing repaired it.)_
 
 NOTE: `DROP TYPE` is refused, even with `UNSAFE`, while the body of a `SQL` <<sql-triggers,trigger>> names the type, as the target of an `INSERT INTO`, `CREATE VERTEX`, `CREATE EDGE`, `MOVE VERTEX` or `TRUNCATE TYPE`, after any `FROM` (`UPDATE`, `DELETE FROM`, `SELECT`, `TRAVERSE`, a subquery), or as the `type:` of a MATCH filter. The message names the trigger: drop it first with `DROP TRIGGER <name>`. A trigger bound to the dropped type itself still goes with it, whatever its body names, and a `JAVASCRIPT` or `JAVA` trigger is not analysed. A type name inside a string literal or a comment does not count. _(Since v26.12.1, issue #12941. Before, the drop went through and every later write to the trigger's own type failed with `SQL trigger '<name>' failed: Type with name '<type>' was not found`.)_
 
@@ -504,6 +520,8 @@ TRUNCATE TYPE <type> [ POLYMORPHIC ] [ UNSAFE ]
 Over HTTP the request's auto-commit transaction is what makes the command transactional; pass `"autoCommit": false` in the request payload to select the faster, non-undoable path for a bulk clear.
 
 NOTE: On the faster path, an index of the type that a super type covers is not dropped and recreated: it stays where it is and the deletes maintain it, as they do inside a transaction. An index is covered when a super type holds an index of the same family on the same properties (every key index, `LSM_TREE` or `HASH`, `UNIQUE` or not, is one family; `FULL_TEXT` and `COLUMNAR` are others). A type has such an index when it was created before `ALTER TYPE ... SUPERTYPE +<super type>` linked the type to a super type indexed on the same properties, because creating it afterwards is refused as equivalent. The other indexes of the type are dropped and recreated as above. _(Since v26.12.1, issue #14324. Before, the recreation of such an index was refused after every record had been deleted: the statement failed with `EquivalentIndexException` or, when the two definitions differed (for example `UNIQUE` on the type and `NOTUNIQUE` on the super type), with `IllegalArgumentException: ... Drop it first if the definition has to change`, and the index of the type, with its `UNIQUE` constraint, was gone for good.)_
+
+NOTE: On the faster path, the indexes it drops are not lost if the command does not finish. Before dropping them, the command stores their definitions in the schema, and it builds each index again over the records left once the deletes are done. When the process dies in between, the next open of the database builds them. In a cluster, the leader builds them, and the indexes replicate as any other index does. A definition that cannot be built again, for example a `UNIQUE` index over duplicates written while it was dropped, is logged at `SEVERE` and the type is served without that index, with `pendingRebuild: true` on its row in `schema:indexes`, until one of these runs: <<sql-rebuild-index,`REBUILD INDEX <name>`>> (tries again, once the cause is removed), <<sql-drop-index,`DROP INDEX <name>`>> (discards it) or `CREATE INDEX` of the same kind on the same properties (replaces it). Two truncates of the same type do not run at the same time: the second is refused with a retryable `ConcurrentModificationException`, as is a `DROP INDEX` or a `CREATE INDEX` of an index the running one holds. _(Since v27.1.1, issue #14339. Before, a process that died while the command ran left the type without the indexes it had dropped, its `UNIQUE` constraints included, and nothing created them again.)_
 
 *Concurrent writes*: if another transaction deletes a record of the type and commits after the truncate found it but before the truncate deleted it, the command fails with the retryable `ConcurrentModificationException` (HTTP 503), the same error a `DELETE FROM` gets in that position, and the current transaction leaves that record and the others it had not committed yet in place. Run the command again to finish the job: the retry no longer sees the deleted record. Before 26.12.1 this race could fail with a `RecordNotFoundException` (HTTP 404) that no client retries.
 

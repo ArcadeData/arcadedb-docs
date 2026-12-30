@@ -37,6 +37,13 @@ RETURN math.sum(3, 5) AS result
 
 Look at the <<database-url,Database Interface>> page for built-in database functions.
 
+[[statement-deadline-functions-triggers]]
+===== Deadline of functions and triggers
+
+_(Since v27.1.1)_ The functions of a library and the triggers a statement runs, JavaScript included, end with the deadline of that statement: <<arcadedb-settings,`command.timeout`>> or its SQL <<sql-select,`TIMEOUT`>> clause, whichever comes first. This includes the time a call waits for its library. The statements inside the body of a function or trigger share the deadline of the calling statement instead of starting a new one. A trigger that reaches the deadline fails the statement, also when its `TIMEOUT` clause uses the `RETURN` strategy. With no timeout configured, a function or trigger is not limited in time.
+
+`IMPORT DATABASE`, `REBUILD TYPE` and `TRUNCATE TYPE` are not bounded by this deadline, and neither are the triggers they fire.
+
 ===== Defining User Functions
 
 User functions can be defined via SQL using the following command:
@@ -89,6 +96,7 @@ Defining a function over a remote connection is gated by the caller's group perm
 
 * `DEFINE FUNCTION ... LANGUAGE sql` and `LANGUAGE opencypher` require the `updateSchema` permission, like any other schema change.
 * `DEFINE FUNCTION ... LANGUAGE js` requires the stronger `updateSecurity` permission, because a JavaScript body runs host code.
+* `DELETE FUNCTION` requires the `updateSchema` permission, and the user must also be the creator of the function or hold `updateSecurity`. _(Since v27.1.1)_
 
 Embedded databases, schema loading and HA replication are unaffected — the guard only applies to remote commands.
 ====
@@ -124,7 +132,7 @@ JavaScript functions use GraalVM's JavaScript engine for complex calculations an
 ====
 **Sandbox**
 
-The polyglot engine that runs a `LANGUAGE js` function is locked down: it executes with host file/URL access disabled (`IOAccess.NONE`, so `load(path|url)` cannot read local files or reach network resources) and cross-language access disabled (`PolyglotAccess.NONE`, so it cannot pivot into another guest language). Nor can a script reach the security state of the request it runs in: the thread context returned by `database.getContext()` and the user objects (the current user and its permissions) are not accessible from a script, so a function cannot read or replace the user it runs as. Combined with the `updateSecurity` requirement above, this confines JavaScript functions to pure in-process computation over their arguments.
+The polyglot engine that runs a `LANGUAGE js` function is locked down: it executes with host file/URL access disabled (`IOAccess.NONE`, so `load(path|url)` cannot read local files or reach network resources) and cross-language access disabled (`PolyglotAccess.NONE`, so it cannot pivot into another guest language). Nor can a script reach the security state of the request it runs in: the thread context returned by `database.getContext()` and the user objects (the current user and its permissions) are not accessible from a script, so a function cannot read or replace the user it runs as. _(Since v27.1.1)_ The members of `database.getSecurity()` are not accessible either, and a function cannot run the statements that <<cypher-show-users,manage users>>. Combined with the `updateSecurity` requirement above, this confines JavaScript functions to pure in-process computation over their arguments.
 ====
 
 The name of a JavaScript function and the names in its `PARAMETERS` list must be plain identifiers: letters, digits, `$` and `_`, not starting with a digit, and not a JavaScript reserved word such as `if`, `class` or `this`. Letters of any script are accepted (`città`, `perché`). A definition with any other name is refused with an error, both by `DEFINE FUNCTION` and when a stored definition is loaded with the database.
@@ -138,6 +146,8 @@ or Studio: the function is interrupted through GraalVM, so even an endless loop 
 Since v26.12.1 the arrays and objects a JavaScript function answers count against `arcadedb.queryMaxHeapElementsAllowedPerOp`, as the rows of a SQL function do. A function that answers more elements than the setting allows fails with the usual limit message, and a negative value keeps no limit.
 
 Since v26.12.1 a script works with its database through `database.command()`, `database.query()` and the record, schema and transaction API. The query engine instances and their registry, the process, thread and executor handles of the JVM and the file handles are for Java code only: a script cannot call their methods, and such a call fails with an `Unknown identifier` error. This applies to JavaScript functions, <<sql-triggers,JavaScript triggers>> and `js` commands alike.
+
+_(Since v27.1.1)_ A script also works without the configuration of the database, its record listeners and the internals of the transaction: change a setting with <<sql-alter-database,`ALTER DATABASE`>>, handle an event with a <<sql-triggers,trigger>> and drive a transaction through `database`. The body of a JavaScript function runs with the permissions of the user who calls it, and does not run as the server administrator, so the statements reserved to the server administrator are not available there.
 
 *Examples*
 
@@ -264,6 +274,10 @@ DELETE FUNCTION <library>.<name>
 DELETE FUNCTION extra.tsum;
 DELETE FUNCTION math.obsolete;
 ----
+
+_(Since v27.1.1.)_ A function and its library record the user who defined or imported them. To delete a function, or to replace it (delete it and define it again), a user needs `updateSchema` and must also be the creator of the function or hold `updateSecurity`. Removing a whole library through the Java API, or importing a library over an installed one with <<sql-import-database,`IMPORT DATABASE`>>, asks the same for the library and for each of its functions.
+
+A function with no recorded creator needs `updateSecurity` to be deleted or replaced. This is the case of a function defined by an earlier version or by an embedded application with no current user, and of a function restored from a backup: a restore does not keep the recorded creators, because they are names of users of the server the backup was made on.
 
 [[user-functions-java]]
 ===== User Functions in Java

@@ -372,7 +372,8 @@ for this one. To run something once the work submitted so far is done, wait from
 
 Changes the number of worker threads used for asynchronous operations. It is recommended to keep this number equal to or
 lower than the cores available on the machine. The initial value comes from the `arcadedb.asyncWorkerThreads` setting
-(see <<arcadedb-settings,Settings>>).
+(see <<arcadedb-settings,Settings>>). _(Since v27.1.1)_ the pool has at most 1024 workers: a higher level is reduced to 1024 with
+a warning.
 
 Syntax:
 
@@ -470,7 +471,9 @@ again until the database was reopened.)_
 
 A callback runs on a worker, inside that worker's open batch. A record the batch has created is not committed yet, and only that worker can see it. When a callback calls `newEdge()` with such a record as an endpoint, or `updateRecord()` or `deleteRecord()` on it, the operation runs on that same worker, whatever the parallel level or the record's bucket, so it finds the record _(since v27.1.1; before, it could be routed to another worker, then fail with a not-found error or be lost)_. A follow-up that fails rolls back the open batch of that worker, which can still include the new record.
 
-A record that is not committed yet cannot be used from another thread, or from another worker, until its batch commits. For example, when `newEdge()` creates a bidirectional edge between two committed vertices handled by two different workers, the callback can run while the edge is still pending on the other worker: do not update or delete the edge from that callback. Do it after <<asyncwaitcompletion,`waitCompletion()`>> has returned on your own thread.
+A record that is not committed yet cannot be used from another thread, or from another worker, until its batch commits. Use it after <<asyncwaitcompletion,`waitCompletion()`>> has returned on your own thread.
+
+The callback of `newEdge()` is different when the edge is bidirectional and its two vertices are handled by two different workers: it runs after the batch that created the edge has committed and the edge has been added to both vertices, and never for an edge that was rolled back. Without a `waitCompletion()`, a partly filled batch commits after about half a second, so the callback can arrive that much later _(since v27.1.1; before, it could run while the edge was still pending on the other worker)_. If the edge cannot be added to its destination, the error goes to `onError()`.
 
 '''
 

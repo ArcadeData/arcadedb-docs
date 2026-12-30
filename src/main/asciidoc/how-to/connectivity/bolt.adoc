@@ -477,6 +477,18 @@ and each `PULL` or `DISCARD` that reads a result on, on its own:
 Managed transactions (`executeRead`/`executeWrite`) retry a transient error by themselves. Otherwise, drop the rows
 already received and run the query, or the whole explicit transaction, again.
 
+[[bolt-idle-results]]
+====== Results waiting for the next `PULL`
+
+_(Since v27.1.1.)_ A result that waits for its next `PULL` or `DISCARD` keeps its rows for as long as the client takes,
+while the heap budget the running queries share (<<setting-table,`arcadedb.queryMaxHeapRAM`>>) has room. When a running
+query needs that room, waiting results (with Postgres portals and MongoDB cursors) are closed, the one idle for the
+longest first, and no more of them than needed. A connection's own statements do not close its results.
+
+The next `PULL` or `DISCARD` of a closed result fails with `Neo.TransientError.Transaction.DeadlockDetected`, which
+managed transactions retry. For a write outside an explicit transaction, which is already committed at `RUN`, the code is
+`Neo.ClientError.Transaction.Terminated` instead, so drivers do not run it again.
+
 [[bolt-access-mode-timeout]]
 ====== Access mode and transaction timeout
 
@@ -544,6 +556,8 @@ by Neo4j's own <<cypher-show-transactions,`SHOW TRANSACTIONS` and `TERMINATE TRA
 other Cypher statement, or by the HTTP <<http-running-queries,`list queries` and `terminate query`>> server commands.
 A statement appears with `protocol` `bolt` and `connectionId` `bolt-<n>` from its `RUN` until its result has been
 read to the end or discarded, so a result the client leaves open keeps it listed.
+_(Since v27.1.1)_ Terminating a statement whose result waits for its next `PULL` or `DISCARD` ends it at once, and that
+next request fails with `Neo.ClientError.Transaction.Terminated`.
 
 [source,java]
 ----

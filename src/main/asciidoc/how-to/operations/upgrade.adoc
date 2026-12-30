@@ -9,6 +9,461 @@ The migration is transparent and happens lazily on first open, so the only opera
 
 This section lists behavior changes that may require action when upgrading.
 
+[[upgrade-27-1-1-tiered-external-buckets]]
+[discrete]
+====== 27.1.1 - External values on another path that is not configured are refused, and are deleted with the database
+
+A database with external buckets in `arcadedb.externalPropertyBucketPath`, opened without that setting, used to read their values as `null`, and an update of such a record lost the value. Reading or writing one is now refused with an error that names the setting (issue #16270). `DROP DATABASE` now deletes the files in that directory, and a restore that overwrites the database replaces them (issues #16271, #16272). The `restore:` startup command replaces the database on disk only once the backup is restored (issue #16273).
+
+*Impact:* queries that read an external value fail when the server is started without the directory. A restore is refused, with the names of the files, when files left there by an earlier drop would keep the restored database from opening.
+
+*Action:* start the server with the same `arcadedb.externalPropertyBucketPath` the buckets were created with. Delete by hand the files an earlier version left in `<path>/<database>` after a drop.
+
+[discrete]
+====== 27.1.1 - An openCypher `FOREACH` or `CALL { }` that deletes may hold its rows in memory
+
+A `DELETE` behind a `WITH`, and a `FOREACH` or `CALL { ... }` body that deletes, could process only the first 200 rows when several rows matched the same node or relationship (issue #15817). They now process every row. To do so, a `FOREACH` or `CALL { ... }` that deletes, fed by a `MATCH` that runs once per incoming row or follows another `MATCH`, reads its rows into memory first.
+
+*Impact:* a very large statement of this shape counts against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, and past them it fails.
+
+*Action:* none for most installations. If such a statement is refused, delete with a plain `DELETE` outside the `FOREACH` or `CALL { ... }`, split the statement into smaller ones, or raise the setting the error names when the heap allows. See <<cypher-delete,`DELETE`>>.
+
+[discrete]
+====== 27.1.1 - `set database setting` refuses server and JVM settings, and `configuration.json` can be shared
+
+`set database setting`, over HTTP and gRPC, now refuses a setting that is not a database-level one, as `ALTER DATABASE` does (issue #15541). A new `configuration.json` that holds no secret is created with the normal file permissions of the process (its umask) instead of owner-only. One that may hold a secret is owner-only, also after a restore or an HA snapshot install. See <<factoryopenmode,opening a database>>.
+
+*Impact:* a script that stored a server or JVM setting on a database now gets an error (HTTP 400, gRPC `INVALID_ARGUMENT`). Another operating system user can read a new `configuration.json` that holds no secret.
+
+*Action:* set server settings with `set server setting` or at server startup. Existing owner-only files are not changed.
+
+[discrete]
+====== 27.1.1 - An `ORDER BY` answered from an index stays in order during commits
+
+A SQL `ORDER BY` that an index answers without a sort could return a row out of order when another transaction moved its record to another key, or reused the slot of a deleted record, during the query. The query now returns such a record at its new position, or leaves it out when that position has already passed. See <<index-large-ranges,Large ranges: physical order and the scan fallback>>.
+
+*Impact:* a record updated during the query can be missing from its result, where it was returned out of order before.
+
+*Action:* none for most applications. If a query has to return records that are being updated, order by a property that the updates do not change.
+
+[discrete]
+====== 27.1.1 - Maximum length of a statement
+
+A SQL or openCypher statement, or a SQL script, longer than `arcadedb.queryMaxStatementLength` characters is refused before it is parsed. The default is the maximum heap in bytes divided by 2048, about 1 million characters with a 2 GB heap, and text inside quotes counts. The statements of an import, and what the database already stores (functions, triggers, materialized views), are not limited.
+
+*Impact:* a client that sends a very long statement, for example thousands of records written as literals or a large encoded value, now gets an error.
+
+*Action:* none for most installations. Send the data as parameters, in several statements or through a bulk import, or raise the setting (`0` disables the limit).
+
+[discrete]
+====== 27.1.1 - Server information and metrics follow the grants of the user
+
+For a user other than `root`, `GET /api/v1/server` shows `defaultDatabases` as `*****`, and `/prometheus`, the metrics of the sparse vector indexes and the step details of a running operation cover only the databases and types that user can read. Series that name no database are returned to every authenticated user. `root` sees everything, as before.
+
+*Impact:* a Prometheus scraper that authenticates as a user with limited grants gets fewer series.
+
+*Action:* grant the scraping user access to the databases to monitor.
+
+[discrete]
+====== 27.1.1 - Transactions follow the query memory limit
+
+What a transaction holds in memory until it ends, that is the records it creates, changes and deletes and the index entries they need, now counts against `arcadedb.queryMaxHeapRAM`. The write that would exceed it is refused. A commit, a recovery and a change replicated from another node are never refused. Bulk loads, imports and index builds commit earlier when their records are large.
+
+*Impact:* a transaction that needs more memory than the setting allows (by default half of the maximum heap) now fails with an error that names the setting, where before it could exhaust the heap.
+
+*Action:* none for most installations. If a transaction is refused, roll it back and do its work again in smaller transactions (`CALL { ... } IN TRANSACTIONS` in openCypher), or raise the setting when the heap allows. If the refresh of a continuous aggregate is refused, use wider buckets or raise the setting.
+
+[discrete]
+====== 27.1.1 - A remote `ArcadeGraph` over `https://` uses the HTTP API
+
+A remote `ArcadeGraph` over a database opened with `https://` runs `traversal()` through the HTTP API, not through the Gremlin Server driver. Its writes belong to the transaction of the graph. Databases opened with `http://` are unchanged.
+
+*Impact:* on `https://`, the writes of a traversal are lost unless the transaction is committed. Traversals are slower than with the driver, and `arcadedb.gremlin.client.port` is not used.
+
+*Action:* call `graph.tx().commit()` after the traversals that write.
+
+[discrete]
+====== 27.1.1 - HA: a server that is not in step with the cluster refuses writes
+
+A server that is not a member of the cluster, or that was added back and has not caught up yet, answers a write with an error that can be retried, instead of forwarding it to the leader. Logins and local reads keep working on it. A request forwarded for a user the leader does not have answers `403`, not `500`.
+
+*Impact:* a client that writes through such a server gets a retryable error until the server has rejoined.
+
+*Action:* none if the client retries or switches to another server.
+
+[discrete]
+====== 27.1.1 - Time series queries follow the group and query memory limits
+
+Time series queries over HTTP, Grafana, PromQL, Prometheus `remote_read` and gRPC now apply the `resultSetLimit` and `readTimeout` of the user's groups, and the rows and buckets they hold count against `arcadedb.queryMaxHeapRAM`. One aggregation can name at most as many requests as the type has columns times the five aggregation types. See <<timeseries-query-limits,Query limits>>.
+
+*Impact:* for a user whose groups set these limits, a long answer is cut and flagged, and a slow read is stopped. A query that finds no room in the heap budget, or an aggregation with more requests than allowed, is refused.
+
+*Action:* none for most installations. Check the `truncated` flag of the answers, and raise the limits of the group where a dashboard needs more. If a query is refused for memory, narrow the range or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
+[discrete]
+====== 27.1.1 - Gremlin traversals follow the query memory limits
+
+The collections and the traversers the steps of a Gremlin traversal hold now count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, as in the other query languages. See <<gremlin-memory-limits,Memory limits>>.
+
+*Impact:* a traversal that holds more than one of these limits allows now fails with an error that names the setting. Results within the limits, and `count()`, `sum()` and the other single-value steps, do not change.
+
+*Action:* none for most installations. If a traversal is refused, ask for fewer elements, or raise the setting the error names when the heap allows.
+
+[discrete]
+====== 27.1.1 - Functions and triggers share the deadline of the statement
+
+The functions of a library and the triggers a statement runs, JavaScript included, now end with the deadline of that statement: `arcadedb.command.timeout` or its SQL `TIMEOUT` clause. The statements inside their bodies share that deadline instead of starting a new one. See <<statement-deadline-functions-triggers,Deadline of functions and triggers>>.
+
+*Impact:* with a timeout configured, a statement whose functions or triggers run past it now fails with a timeout error. With no timeout configured nothing changes.
+
+*Action:* none for most installations. If such a statement times out, make the function or trigger faster, or raise the timeout.
+
+[[upgrade-derived-token-root-password]]
+[discrete]
+====== 27.1.1 - HA: a token derived from the root password follows the `root` user's current password
+
+On a cluster with neither `arcadedb.ha.clusterToken` nor `arcadedb.ha.clusterTokenPath`, the token derived from the configured root password is accepted only while that password is the `root` user's current one. The check starts once every node of the cluster runs this version, so a rolling upgrade goes on with the token it started with. An explicit token is not affected.
+
+*Impact:* if the `root` user's password was changed after the cluster was created and the configured password was not, requests between the nodes, such as writes sent to a follower and database snapshots, are refused once every node is upgraded. Each node logs it at SEVERE, also while the upgrade is still in progress.
+
+*Action:* none if the configured root password is the `root` user's current one. Otherwise, and whenever you change that password later, set an explicit token on every node and restart them all. See <<ha-derived-token-root-password,HA security>>.
+
+[discrete]
+====== 27.1.1 - Minimum transfer rate of HTTP request bodies and memory of large JSON requests
+
+An HTTP request body now has to arrive at 16 KB per second on average, after a grace time of `arcadedb.network.socketTimeout`. A JSON request, a line of a JSONL batch load or a WebSocket message of more than 1M characters now reserves the estimated size of its parsed form from `arcadedb.queryMaxHeapRAM`. See <<http-request-bodies,Request bodies>>.
+
+*Impact:* a client that sends a body more slowly gets `408`. A large JSON request that does not fit the budget is refused with `413`, or with `503` when it can be retried as it is, and a WebSocket message gets an error message.
+
+*Action:* none for most installations. On a very slow link, raise `arcadedb.network.socketTimeout` for a longer grace time or send the body compressed or in smaller requests. If a large request is refused, split it, or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+
+[discrete]
+====== 27.1.1 - Size limits of schema values and of the schema on a cluster
+
+A custom value of a type or of a property (its key included) and the default value of a property can take at most 1 MB each, also when they are restored by an import. A larger value already stored is still loaded, and can be replaced by one that is not larger. See <<schema-value-size,Size of Schema Values>>.
+
+On a cluster, a schema change that would grow the schema document past three quarters of the largest replicated entry (`arcadedb.ha.appendBufferSize`) is refused before it is applied, and compactions are skipped with a warning while the document cannot be sent whole. See <<ha-schema-size,Size of the schema on a cluster>>.
+
+*Action:* none for most installations. Keep large contents in records rather than in the schema.
+
+[discrete]
+====== 27.1.1 - `GET /api/v1/query` answers from the database alone
+
+`LOAD CSV`, `BACKUP DATABASE`, `EXPORT DATABASE`, `IMPORT DATABASE` and the Gremlin `io()` step are no longer run by `GET /api/v1/query`. Every other query over `GET` is unchanged. See <<http-executequery,Execute a query>>.
+
+*Impact:* a client that sends one of these statements with `GET` now gets HTTP `400`.
+
+*Action:* send the statement with `POST` to `/api/v1/command`.
+
+[discrete]
+====== 27.1.1 - Size limits of the text of a full-text search
+
+A `CONTAINSTEXT` lookup answered by a full-text index accepts up to 10000 words or analyzed tokens. The query text of `SEARCH_INDEX`, `SEARCH_FIELDS` and `db.index.fulltext.queryNodes()` accepts up to 163840 words and operators, and up to 163840 analyzed tokens. See <<full-text-index-containstext-limit,Query Size Limits>>.
+
+*Impact:* a search with a longer text, for example a whole document passed as the search text, is now refused (HTTP 400 over HTTP).
+
+*Action:* pass only the terms to search for, or split a long text into several searches.
+
+[discrete]
+====== 27.1.1 - Schema statements require `updateSchema` also when there is nothing to do
+
+The statements that create or drop types, buckets, time series types, triggers, properties, indexes and views (SQL and openCypher), `ALTER PROPERTY`, `ALTER TIMESERIES TYPE`, the Java view builders and the MongoDB `create` command require the `updateSchema` permission in every case, including an `IF NOT EXISTS` on an element that already exists and an `IF EXISTS` on one that does not. `CREATE TRIGGER` with a `JAVASCRIPT` or `JAVA` action requires `updateSecurity` too. See <<security,Security>>.
+
+*Impact:* a startup script or a client that runs such statements as a user without the permission now gets a permission error.
+
+*Action:* grant `updateSchema` to the groups of those users, or run the statements as a user that has it.
+
+[discrete]
+=== 27.1.1 - The Gremlin Server `evaluationTimeout` is the maximum for users other than `root`
+
+A request sent to the Gremlin Server by a user other than `root` can ask for a shorter evaluation timeout than the server's `evaluationTimeout`, not for a longer one: a longer value, or `0`, is replaced by the server value.
+See xref:reference/gremlin/gremlin.adoc#gremlin-evaluation-timeout[Evaluation Timeout].
+
+*Impact:* a long-running traversal of a non-`root` user that relied on its own longer timeout now ends with a timeout error.
+
+*Action:* raise `evaluationTimeout` in `gremlin-server.yaml`, or set `gremlin.evaluationTimeout`, to the longest time such a request needs.
+
+[discrete]
+====== 27.1.1 - A Postgres `COPY TO STDOUT` and cursor fetch hold a query slot only while they produce rows
+
+A Postgres `COPY ... TO STDOUT` and a large fetch from a cursor now hold a slot of the query admission gate while they produce each batch of rows, not while they write it, and take a slot again, in the queue, before the next batch. Before, they kept the slot until the last row was written. A statement stopped in the middle of such a write closes its connection when the write makes no progress for `arcadedb.network.socketTimeout`, and `pg_terminate_backend()` closes the connection at once. No new setting.
+
+*Impact:* when the server is busy, such a statement can wait for a slot between two batches, and one that finds none within `arcadedb.queryQueueTimeout`, or finds `arcadedb.queryQueueMaxSize` requests already waiting, ends with SQLSTATE `40001` after some of its rows.
+
+*Action:* none for most installations. A client that exports or fetches large results should be ready to run the statement again on `40001`. See <<postgres-copy-to-stdout,COPY ... TO STDOUT>>.
+
+[discrete]
+====== 27.1.1 - A property default that runs a query or a function uses the permissions of its creator
+
+On a server, a property `DEFAULT` that runs a query, a function or a method, or reads another record, is now evaluated with the permissions of the user who defined it, not of the user who creates the record. Defaults defined before 27.1.1 have no recorded creator and are evaluated as before. The creator is an optional field of the schema file that earlier versions ignore. See <<sql-property-default-creator,Permissions of a Default>>.
+
+*Impact:* for a default set from 27.1.1 on, the user who defines it needs the permissions it uses, and once that user is deleted the records that take the default are refused.
+
+*Action:* define such defaults as a user that stays and holds the permissions they need. After deleting a user, set the defaults that user defined again with `ALTER PROPERTY ... DEFAULT`.
+
+[discrete]
+====== 27.1.1 - Remote URLs are fetched directly, not through a JVM proxy
+
+`IMPORT DATABASE`, `RESTORE DATABASE` and openCypher `LOAD CSV` connect directly to the host of an `http://`/`https://` URL while their address check is enabled, which is the default. See <<remote-url-proxy,Remote URLs and proxies>>.
+
+*Impact:* a URL that the JVM is configured to reach through a proxy (for example with `http.proxyHost` or `https.proxyHost`) is refused with an error.
+
+*Action:* list the host in `http.nonProxyHosts` if it can be reached directly. If it can only be reached through the proxy, disable the address check of the feature, after reading what the check covers.
+
+[discrete]
+====== 27.1.1 - Bucket and default page sizes are at most 1 MB
+
+The page size of a new bucket, and the <<settings-sql,`bucketDefaultPageSize`, `externalPropertyBucketDefaultPageSize` and `indexDefaultPageSize`>> settings, now accept at most 1048576 bytes (1 MB). Buckets that already have larger pages open and work as before.
+
+*Impact:* creating a bucket or a type with a larger page size is refused, and so is `ALTER DATABASE` with a larger value of one of these settings. A larger value found in a stored database configuration is reported in the log and ignored, so the default applies.
+
+*Action:* use 1048576 bytes or less in scripts, application code and configuration.
+
+[discrete]
+====== 27.1.1 - `ALTER TYPE ... BUCKET` requires record permissions on the type
+
+Adding a bucket to a type now requires the `createRecord` permission on that type, and removing one requires `createRecord`, `readRecord`, `updateRecord` and `deleteRecord`, besides `updateSchema`. See <<sql-alter-type,`ALTER TYPE`>>.
+
+*Impact:* a user with `updateSchema` but without those permissions on the type now gets a permission error from such a statement.
+
+*Action:* grant the record permissions on the type to the groups of the users that add or remove its buckets.
+
+[[upgrade-allowed-origins]]
+[discrete]
+====== 27.1.1 - Gremlin `io()` is an administrative operation, and MCP follows its permissions more closely
+
+* `io().write()` is no longer a read-only statement. Send it as a command (`POST /api/v1/command`, `database.command()`, the MCP `execute_command` tool), not as a query.
+* Through MCP, `io().read()` and `io().write()` need `allowAdmin`. With `allowAdmin` off, MCP calls do not act as the server administrator, even for `root`.
+* With `allowReads` off, the MCP write tools answer with the number of affected records only.
+* An MCP JSON-RPC batch holds at most 100 elements.
+
+See <<mcp-server,MCP Server>>.
+
+====== 27.1.1 - Browser requests from pages of another origin are refused unless listed
+
+The HTTP and WebSocket API answers `403` to a request that a browser marks as sent by a page of another origin, with the `Origin` and `Sec-Fetch-Site` headers, unless that origin is listed in the new setting `arcadedb.server.httpAllowedOrigins`.
+
+*Impact:* a web application served from another host or port than ArcadeDB is refused when its pages call the server directly. Behind a reverse proxy that changes the `Host` header, Studio can be refused too. A plain link from another site to an address of the API can be refused even when the origin is listed. Studio opened directly on the server, `curl`, the drivers and the nodes of a cluster need no change.
+
+*Action:* list the origins as the address bar of the browser shows them, for example `-Darcadedb.server.httpAllowedOrigins=https://app.example.com,http://localhost:3000`. See <<setting-server,Settings>>.
+
+[[upgrade-definition-creator]]
+[discrete]
+====== 27.1.1 - Triggers and the refresh of a materialized view run with the permissions of their creator
+
+The body of a trigger (SQL, JavaScript or Java), and every refresh of a materialized view or a continuous aggregate, now run with the permissions their creator has at that moment, whoever fires the trigger or changes the source.
+
+*Impact:* the user who writes the record needs no permission on what the trigger body reads or writes, and the creator does, including the read permission on the type of the record. When the creator no longer exists, the operation that fires the trigger fails with a message naming the trigger and the user. A definition with no creator recorded, such as one made by an earlier version, works as before and is named once in the log. The body of a JavaScript or Java trigger and of a JavaScript function does not run as the server administrator, so the statements reserved to the server administrator are not available there. Scripts no longer reach the configuration of the database, its record listeners and the internals of the transaction. Embedded databases keep working without users and permissions.
+
+*Action:* before you delete a user, drop the triggers and views they created and create them again as another user. To give an existing definition a creator, drop it and create it again. Do it after every node of a cluster runs 27.1.1: an older node that saves the schema drops the creator. See <<sql-triggers-creator,Permissions of the body>> and <<materialized-view-creator,Permissions of a refresh>>.
+
+[[upgrade-user-removal-work]]
+[discrete]
+====== 27.1.1 - Deleting a user or an API token stops its statements and background jobs
+
+*Impact:* work started by a user or with an API token, a long import or a repeating job included, no longer continues after the user is deleted or the token is revoked.
+
+*Action:* before you delete a user or revoke a token, let the work it must finish complete, and start the jobs that must keep running as another user. See <<users-delete-running-work,Users>>.
+
+[[upgrade-async-maximums]]
+[discrete]
+====== 27.1.1 - Asynchronous threads and queue size have a maximum
+
+`arcadedb.asyncWorkerThreads` and the `parallel` option of the importer accept at most 1024, and `arcadedb.asyncOperationsQueueSize` at most 1048576.
+
+*Impact:* a larger value in a system property, an environment variable, the server configuration file or a database configuration is reduced to the maximum with a warning. `ALTER DATABASE` refuses it.
+
+*Action:* none, unless you want to remove the warning: set a value within the maximum.
+
+[[upgrade-startup-unopened-databases]]
+[discrete]
+====== 27.1.1 - The server starts when a database cannot be opened
+
+A database that fails to open at startup is logged and reported in the server event log, and the server starts and serves the others. A database locked by another process still stops the startup.
+
+*Impact:* a server that used to stop at startup now starts without that database.
+
+*Action:* if your monitoring relies on the server not starting, watch the log or the server event log for `was NOT opened`. See <<server-unreadable-databases,Databases that cannot be opened>>.
+
+[[upgrade-database-links]]
+[discrete]
+====== 27.1.1 - A database with links cannot be opened by an earlier version
+
+This version adds <<database-links,links between databases>>. They change nothing until you create one.
+
+*Impact:* once a database has a link, an earlier version would read the RIDs of linked records as other records. This holds after the links are dropped too.
+
+*Action:* back up the databases before creating the first link if you may need to go back. In a cluster, upgrade every node first: `CREATE DATABASE LINK` is refused until then. See <<database-links-earlier-versions,Earlier versions cannot open the database>>.
+
+[[upgrade-postgres-language-literals]]
+[discrete]
+====== 27.1.1 - PostgreSQL protocol: `{cypher}`, `{gremlin}` and `{mongo}` statements read `'...'` as PostgreSQL does
+
+A single-quoted literal in a statement of these languages is now read with the rules SQL statements already follow on this protocol: `''` is a quote, and a backslash is an ordinary character unless `standard_conforming_strings` is `off` or the literal is written `E'...'`.
+
+*Impact:* a hand-written `'\n'` is now a backslash and an `n`, and `'it\'s'` is a syntax error. Bound parameters are not affected. A `SET standard_conforming_strings` now applies from the next message, not to the statements that follow it in the same one.
+
+*Action:* write `E'\n'` and `'it''s'`, use a double-quoted string, or bind the value as a parameter. See <<postgres-string-literals,String literals>>.
+
+[[upgrade-batch-light-unique]]
+[discrete]
+====== 27.1.1 - Permissions and limits of the graph batch load
+
+The HTTP <<http-batch,batch endpoint>> and the gRPC `GraphBatchLoad` refuse, when the load starts, a user who has `createRecord` on no vertex or edge type, with HTTP `403` or gRPC `PERMISSION_DENIED`. See <<groups,Groups>>.
+
+A gRPC load writes its buffered records when they take about 32 MB of heap, even before the batch size is reached. A `temp_id` is at most 4096 characters, and the memory of the `temp_id` values the load keeps counts against `arcadedb.queryMaxHeapRAM`. See <<grpc-graph-batch-load,Graph batch load>>.
+
+*Impact:* a load of large records commits in smaller units. A load that declares a longer `temp_id` fails with `INVALID_ARGUMENT`, and a load with very many of them can fail with `RESOURCE_EXHAUSTED` or a retryable error.
+
+*Action:* shorten `temp_id` values longer than 4096 characters. For very large loads, give the server enough query heap budget.
+
+====== 27.1.1 - A batch load refuses a duplicate edge of a `LIGHTWEIGHT UNIQUE` type
+
+The HTTP <<http-batch,batch endpoint>>, the gRPC `GraphBatchLoad` and the Java <<java-batch-importer,GraphBatch>> stored a second edge between the same two vertices when the first one was already in the database, or had been written earlier by the same load (issue #14686). They now refuse it, as `CREATE EDGE` does.
+
+*Impact:* a load with such a duplicate used to succeed. Now it fails: `409` over HTTP, `ALREADY_EXISTS` over gRPC, `DuplicatedKeyException` in Java. The records committed before the refusal stay loaded. Other edge types are unchanged.
+
+*Action:* remove the duplicates from the input, or load into a type that is not `UNIQUE`. Duplicates stored by an earlier version are not removed: `CHECK DATABASE` counts them in `duplicateLightEdges`. See <<lightweight-edges,Lightweight Edges>>.
+
+[[upgrade-sql-comparison]]
+[discrete]
+====== 27.1.1 - SQL compares values of different types the same way on both sides, and a boolean is never a number
+
+`=`, `<>`, `<`, `>`, `\<=` and `>=` converted the right value to the type of the left one, so `true = 12` was true and `12 = true` was false (issue #14487). They now give the same answer whichever side each value is written on, and `IN` and `CASE x WHEN` follow the same rules.
+
+*Impact:* `WHERE flag = 1` and `WHERE flag = 0` no longer match a `BOOLEAN` property, with or without an index, and no error is raised. An empty text is not a number: `WHERE n = ''` no longer returns the records where the number `n` is 0. A comparison of two constants or two properties of different types can also answer differently, for example `'7' < 12` now compares numbers.
+
+*Action:* write `WHERE flag = true` or `WHERE flag = false`, and bind a boolean, not a number, to a parameter compared with a `BOOLEAN` property. See <<filtering-type-conversion,Comparing values of different types>>.
+
+[[upgrade-gremlin-channelizer]]
+[discrete]
+====== 27.1.1 - The Gremlin Server accepts the WebSocket channelizer only
+
+A channelizer other than TinkerPop's `WebSocketChannelizer`, such as `HttpChannelizer`, `WsAndHttpChannelizer` or `UnifiedChannelizer`, now stops the server from starting in every mode. It already did in production mode.
+
+*Impact:* a development or test server configured with one of them does not start.
+
+*Action:* remove the `channelizer` entry of `gremlin-server.yaml` and the `gremlin.channelizer` setting. For Gremlin over HTTP, use the HTTP API: `POST /api/v1/command/{database}` with `"language": "gremlin"`. See <<gremlin-security,Gremlin security>>.
+
+[[upgrade-grpc-limits]]
+[discrete]
+====== 27.1.1 - gRPC limits on calls and idle connections
+
+A gRPC connection can have 1000 calls open at the same time (`arcadedb.grpc.maxConcurrentCallsPerConnection`), and one without calls is closed after 10 minutes. The request of an administrative, health or reflection call has 30 seconds to arrive, and the number of these requests arriving at the same time is limited, in total and for each client address.
+
+*Impact:* the calls over 1000 on one connection wait for another to end. A request that takes too long to arrive ends with `DEADLINE_EXCEEDED`, and one over the limit with `RESOURCE_EXHAUSTED`. Clients behind the same proxy count as one address. Data calls and long streams have no new time limit, and gRPC clients open a closed connection again at their next call.
+
+*Action:* none for most installations. An application with more than 1000 calls open on one connection can raise the setting or use more connections. See <<grpc-settings,gRPC settings>>.
+
+[[upgrade-grpc-insert-streams]]
+[discrete]
+====== 27.1.1 - gRPC insert streams and the transaction limits
+
+An `InsertStream` or `InsertBidirectional` call that holds a transaction of its own counts against `arcadedb.grpc.maxConcurrentTransactions` and `arcadedb.grpc.maxConcurrentTransactionsPerPrincipal`, and is ended when it receives nothing for `arcadedb.grpc.tx.maxIdleMs` (5 minutes by default).
+
+*Impact:* a call over either limit (100 per user by default) is answered `RESOURCE_EXHAUSTED`. An idle call ends with `FAILED_PRECONDITION`, and what it had not committed yet is rolled back.
+
+*Action:* none for most installations. A loader that runs more streams at the same time for one user, or that pauses longer between two messages, can raise the settings. See <<grpc-insert-stream-transactions,Insert stream transactions>>.
+
+[[upgrade-grpc-preauth]]
+[discrete]
+====== 27.1.1 - A gRPC connection must authenticate within 30 seconds
+
+The gRPC server applies `arcadedb.network.maxPreAuthConnections` (500) and `arcadedb.network.preAuthTimeout` (30 s), as the Postgres, Redis and BOLT listeners do. A connection counts until one of its calls is authenticated, and is closed if none is within that time.
+
+*Impact:* a connection that only asks for the health of the server is closed after 30 seconds too. Its open calls get two seconds to end and the client connects again at its next call, but a health watch on it ends and has to be started again. At most 500 gRPC connections that have not authenticated yet can be open at the same time.
+
+*Action:* none for most installations. A client that keeps a health watch open has to start it again when it ends. Raise the settings if needed, or set them to 0 to disable the limits.
+
+[[upgrade-preauth-connections]]
+[discrete]
+====== 27.1.1 - MongoDB connections before authentication are limited, and a full listener admits the new connection
+
+The MongoDB listener applies `arcadedb.network.maxPreAuthConnections` (500) and `arcadedb.network.preAuthTimeout` (30 s), as the Postgres, Redis and BOLT listeners do. When one of these listeners, or the gRPC server, is at the maximum, it closes the oldest unauthenticated connection of the client address that holds the most and admits the new one, instead of refusing the new one.
+
+*Impact:* a MongoDB connection that sends no complete request within 30 seconds is closed. One that sends requests without logging in, as the drivers do to monitor the server, is counted apart, up to the same maximum, and closed after 2 minutes without a request (4 times the timeout when that is longer). Authenticated connections are never closed to admit another one.
+
+*Action:* none for most installations. Raise the settings if needed, or set them to 0 to disable the limits.
+
+[discrete]
+====== 27.1.1 - A JSON number too big for an integer is refused
+
+A request field read as an integer, such as `k`, `limit`, `efSearch` or `timeoutSeconds`, kept only the low 32 bits of a number outside the int range (-2147483648 to 2147483647), so `4294967297` was taken as `1` and could pass the limits of the field (issue #14431).
+
+*Impact:* such a number, also when sent as a string, is now an error. The HTTP <<http-vector-search,vector>>, <<http-vector-hybrid,hybrid>> and <<http-vector-fulltext,full-text>> search endpoints answer `400`, and the MCP tools return a tool error. In Java, `JSONObject.getInt()` and `JSONArray.getInt()` throw a `JSONException`. A fraction is still truncated, as before.
+
+*Action:* send a value within the documented limits of the field. A client that sends a very large number to mean "everything" must send the documented maximum instead.
+
+[[upgrade-java-client-http1]]
+[discrete]
+====== 27.1.1 - `Result.toJSON()` writes the dates of a projection as numbers
+
+In the Java API, `Result.toJSON()` wrote a date differently when a query selected columns (`SELECT day, ts FROM T`) and when it returned whole records (`SELECT FROM T`). Both now write the same numbers (issue #13129):
+
+[%header,cols="2,1,1"]
+|===
+| Column of a projection | Before | Now
+| `DATE` of `2026-01-02` | `1767312000000` | `20455` (days since 1970-01-01)
+| `DATETIME` of `2026-01-02 03:04:05.678` | `"2026-01-02 03:04:05"` | `1767323045678` (milliseconds since 1970-01-01)
+|===
+
+A `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` column of a projection, and a date inside a list or a map, are written in milliseconds too. The SQL method `asJSON()` applied to such a row returns the same numbers. The rows of the HTTP API and of the PostgreSQL protocol do not change.
+
+*Impact:* code that reads the text or the milliseconds from the JSON of a projection gets a number in another unit.
+
+*Action:* read a `DATE` column as days and a datetime as milliseconds. To keep a text, format it in the query, for example `SELECT ts.format('yyyy-MM-dd HH:mm:ss') AS ts FROM T`, or read the value with `getProperty()` instead of the JSON.
+
+[discrete]
+====== 27.1.1 - The Java client uses HTTP/1.1 on `http://` connections
+
+The Java remote client (`RemoteDatabase` and `RemoteServer`) now talks HTTP/1.1 on `http://` and keeps HTTP/2 on `https://`. On `http://`, a bug of Java's HTTP client could make a request on a new or reopened connection fail with "exceeds MAX_FRAME_SIZE", even when the server had already run it (issue #16200).
+
+*Impact:* a client on `http://` that closes its connection while a statement runs now terminates that statement on the server, as any other HTTP/1.1 client does. An application with many threads that send very small queries over `http://` can see a lower throughput when the client machine is short of CPU.
+
+*Action:* none in most cases. To let a statement run on after its client has gone, set `arcadedb.server.httpTerminateOnClientDisconnect` to `false` on the server.
+
+[[upgrade-half-written-edges]]
+[discrete]
+====== 27.1.1 - A failed `newEdge()`, `moveToType()` or `delete()` can no longer be committed
+
+When `newEdge()`, `newEdges()` or `moveToType()` failed after writing a part of its work, an application that caught the error and committed stored that part, for example an edge that only one of its two vertices knew about. The same happened when the delete of a vertex or an edge, or the move of an edge to another vertex, failed halfway: a vertex could stay in the database but no longer be found through its index. The commit is now refused with a `TransactionException` (issues #16036 and #16051). An update of a record that another transaction deleted is now refused by `save()`, no longer by the commit, with the same retryable `ConcurrentModificationException` (issue #16033).
+
+*Impact:* code that catches an error of these methods and then commits now fails at the commit, unless the method failed before writing anything. Code that expects the conflict on a deleted record only from `commit()` now receives it from `save()`.
+
+*Action:* roll back after such an error and run the transaction again. `database.transaction(...)` rolls back when the error leaves its block, and retries the conflict. See <<half-written-edges,Transactions>>.
+
+[[upgrade-user-statements]]
+[discrete]
+====== 27.1.1 - `vector.rerank()`, `vector.boost()` and `vector.discover()` no longer rank a NaN score first
+
+A score that is not a number (NaN) sorted above every number, so such a candidate took the first place and, with a small `k` or `limit`, could be the only row returned (issue #15786). Now `vector.rerank()` and `vector.discover()` drop a NaN-scored candidate, and `vector.boost()` returns it after every row with a numeric score. `vector.rerank()` also refuses a query vector holding a NaN or infinite element, where it used to return rows scored NaN. See <<vector-rerank-ext,vector.rerank()>>.
+
+[discrete]
+====== 27.1.1 - Limits of sparse vector searches and conversions
+
+The number of distinct dimensions a `vector.sparseNeighbors` query names is limited by `arcadedb.queryMaxHeapElementsAllowedPerOp`, and what the search holds for them counts against `arcadedb.queryMaxHeapRAM`. A dimension named more than once counts once, with the sum of its weights. `vector.sparseToDense` produces vectors of at most 10,000,000 dimensions.
+
+*Impact:* a search or a conversion past these limits is refused with an error.
+
+*Action:* none for most installations. If a search is refused, name fewer dimensions, or raise the setting the error names when the heap allows. A sparse vector of more than 10,000,000 dimensions stays usable in its sparse form.
+
+====== 27.1.1 - The openCypher user statements are for the server administrator
+
+`SHOW USERS`, `CREATE USER`, `ALTER USER` and `DROP USER` follow the same rule as the `/api/v1/server/users` routes: on a server they are for `root`. They needed the `updateSecurity` permission before. `SHOW CURRENT USER` is unchanged.
+
+*Impact:* a user other than `root` is refused, whatever its groups. The statements are also refused inside a function or a trigger, whoever calls or fires it. A script no longer reaches the members of `database.getSecurity()`. On a replica server, a function or a trigger cannot run a script command that would be forwarded to the leader.
+
+*Action:* manage the users as `root`. In a script that `root` runs, replace the calls on `database.getSecurity()` with `database.command('opencypher', 'CREATE USER ...')`. See <<cypher-show-users,Cypher User Management>>.
+
+[discrete]
+====== 27.1.1 - `DatabaseFactory.open()` refuses a directory that holds no database
+
+Opening a directory that exists but holds no database, such as an empty one, created database files in it in the default read-write mode (issue #14365). It now throws `DatabaseNotFoundException`, as for a path that does not exist, and writes nothing.
+
+*Impact:* embedded code that relied on `open()` to create a database in an existing directory fails.
+
+*Action:* call `create()` when `exists()` returns `false`. See <<factoryopen,open()>>.
+
 [discrete]
 ====== 27.1.1 - The line protocol write refuses a `Content-Encoding` other than gzip with `415`
 
@@ -19,15 +474,114 @@ This section lists behavior changes that may require action when upgrading.
 *Action:* compress with gzip once and declare `Content-Encoding: gzip`, or send plain text without the header. See <<timeseries-line-protocol-content-encoding,Content encoding>>.
 
 [discrete]
+====== 27.1.1 - A `CALL { }` subquery that writes can hold its rows in memory
+
+When a later clause reads what the body of a `CALL { }` writes to existing nodes or relationships, the body now runs for every row before the first row is handed on, so every row reads the latest values. Before, a row could show the value a property had before a later row changed it (issue #16085).
+
+*Impact:* such a statement holds its rows in memory, and fails with an error that names the setting when they exceed the query memory limits.
+
+*Action:* none for most installations. If a query is refused, raise the setting the error names when the heap allows, leave out the read of the written values, or commit in batches with `CALL { } IN TRANSACTIONS`. See <<setting-table,`queryMaxHeapElementsAllowedPerOp`>>.
+
+[discrete]
 ====== 27.1.1 - openCypher label writes count against the query heap budget, and a read `CALL` runs as its rows are read
 
-A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement ends, and that memory was counted by no limit, so a statement changing labels many times could end the server with an `OutOfMemoryError`. It now counts against `arcadedb.queryMaxHeapRAM`. A procedure that only reads, called once for each incoming row, also ran for every row before the first result was handed on. It now runs as the rows are read, except where a later write needs every call to be made first (issue #15421; see <<cypher-set,`SET`>>).
+A `SET n:Label` or `REMOVE n:Label` keeps what it rewrote until the statement ends, and that memory was counted by no limit, so a statement changing labels many times could end the server with an `OutOfMemoryError`. It now counts against `arcadedb.queryMaxHeapRAM`. A procedure that only reads, called once for each incoming row, also ran for every row before the first result was handed on. It now runs as the rows are read, except where a later write needs every call to be made first (issue #15421; see <<cypher-set,`SET`>>). In that case the rows the calls answer could be held counted by no limit either. They now count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, except the rows of the last call, which are read as the statement hands them on (issue #15499).
 
-*Impact:* a statement doing a very large number of label changes can now be refused by the budget. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
+*Impact:* a statement doing a very large number of label changes can now be refused by the budget. A statement that calls a read-only procedure for many incoming rows and then writes can be refused with `HeapLimitExceededException`, and then writes nothing. Under a `LIMIT`, the procedure is no longer called for the incoming rows the `LIMIT` never reads.
 
-*Action:* none for most installations. If a label change is refused, split the statement into smaller ones, or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
+*Action:* none for most installations. If such a statement is refused, split it into smaller ones, or raise the setting the error names when the heap allows.
+
+[discrete]
+====== 27.1.1 - A commit is checked against properties and constraints declared while the transaction was open
+
+`CREATE PROPERTY` and `ALTER PROPERTY ... MANDATORY`, `NOTNULL`, `MIN`, `MAX` and `REGEXP` check the records already committed. A record another transaction had written and not yet committed was not seen, and its commit stored a value the schema forbids, after which every update of that record was refused (issue #14770). Such a commit now checks its records against what was declared since it wrote them. `ALTER PROPERTY` also checks the stored records and declares the constraint as one step, so no commit can land between the two.
+
+*Impact:* a commit can now fail with a `ValidationException` (`400` over HTTP) when a property or constraint was declared while the transaction was open, including one the transaction declared itself through the Java API over records it had already written. `ALTER PROPERTY` now holds the schema write lock while it reads the records of the type, so other work on the database waits for it (TIMESERIES types excepted).
+
+*Action:* none for most installations. Correct the values the error names before running the transaction again, and on large types run `ALTER PROPERTY` when a pause is acceptable. See <<sql-alter-property,`ALTER PROPERTY`>>.
+
+[discrete]
+====== 27.1.1 - `CREATE INDEX` over a value the property type cannot read is a validation error
+
+A stored record can hold a value that the declared type of the property cannot read, for example the string `'abc'` in an `INTEGER` property. `CREATE INDEX` over it failed with an `IndexException`, which HTTP answered with `500`, without naming the record (issue #15035). It now raises a `ValidationException` of kind `TYPE`, answered `400` over HTTP, that names the record and the value. No index is created, as before.
+
+*Impact:* a client that retried or alerted on `500` for this error stops doing so. Java code that caught `IndexException` for it must catch `ValidationException` (or `ArcadeDBException`).
+
+*Action:* fix or delete the records the message names, then create the index again. See <<sql-create-index,CREATE INDEX>>.
+
+[discrete]
+====== 27.1.1 - Texts and lists built by expressions count against the query memory limits
+
+The texts and lists that SQL and openCypher expressions, `LET` variables and text and list functions build count against `arcadedb.queryMaxHeapRAM` from 64KB or 8192 elements on, and lists also against `arcadedb.queryMaxHeapElementsAllowedPerOp` from 8192 elements on. A single text built by an expression can be up to 100 million characters. No new setting is involved.
+
+*Impact:* a query that builds a text or list larger than these limits allow fails with a query error. The limit on the length of a single text applies also when the heap budget is disabled.
+
+*Action:* none for most installations. If a query is refused by a setting, raise it when the heap allows, or build smaller values, for example by returning the elements as separate rows. See <<setting-table,`queryMaxHeapRAM`>>.
+
+[discrete]
+====== 27.1.1 - The query memory estimate counts every element
+
+The size the query heap budget (`arcadedb.queryMaxHeapRAM`) estimates for what a query holds counts every element of a list, a map or a row. Large list and map literals, in SQL and openCypher, are counted while they are built, and the characters of a JSON text are counted at the size they are written, escapes included. No new setting is involved.
+
+*Impact:* a query whose values differ much in size can be counted for more than on an earlier version, so one that stayed within the budget can now reach it and fail with `QueryHeapBudgetExceededException` or `HeapLimitExceededException`.
+
+*Action:* none for most installations. If such a query is refused, raise `arcadedb.queryMaxHeapRAM` when the heap allows, or carry less in each row. See <<setting-table,`queryMaxHeapRAM`>>.
+
+[discrete]
+====== 27.1.1 - HTTP and MCP answers count against the query memory budget while they are built
+
+The rows of a buffered HTTP answer count against `arcadedb.queryMaxHeapRAM` while their JSON is built, no longer only once it is complete. The answers of the MCP tools and of the `/api/v1/vector` search endpoints now count against the same budget until they have been sent. When the budget is disabled, the JSON of a single value is limited to 100 million characters. `arcadedb.command.timeout` also covers the time spent building a buffered HTTP answer.
+
+*Impact:* an MCP call or a vector, hybrid or full-text search whose answer does not fit the budget is refused, and a command whose answer takes long to build can now reach its timeout. The vector and hybrid searches report a timeout or a memory refusal as such, no longer as an invalid search expression.
+
+*Action:* none for most installations. If an answer is refused or times out, ask for fewer rows or properties, or raise `arcadedb.queryMaxHeapRAM` or `arcadedb.command.timeout`. See <<http-answer-memory,Memory taken by an answer>>.
+
+[discrete]
+====== 27.1.1 - Results waiting for their client can be closed to make room in the query memory budget
+
+When the heap budget the queries share (`arcadedb.queryMaxHeapRAM`) has no room left, Postgres portals, Bolt streams and MongoDB cursors that wait for their client to read on are now closed, the one idle for the longest first. While there is room they stay open as before. No new setting is involved.
+
+*Impact:* a client that reads a large result slowly on a busy server can get an error on its next read: SQLSTATE `53200` over Postgres, `CursorNotFound` over MongoDB, and over Bolt a transient error, or `Neo.ClientError.Transaction.Terminated` for an already committed write.
+
+*Action:* none for most installations. If this happens, run the statement again, or raise `arcadedb.queryMaxHeapRAM` when the heap allows. See <<postgres-idle-portals,Postgres portals>>, <<bolt-idle-results,Bolt results>> and <<mongodb-protocol-cursors,MongoDB cursors>>.
+
+[discrete]
+====== 27.1.1 - What a Postgres connection holds counts against the query memory budget
+
+The rows a Postgres connection holds until they are sent, its portals and its prepared statements count against `arcadedb.queryMaxHeapRAM`. A row is limited to 512M characters, and the `NULL` marker of a `COPY` to 1024 characters. When the budget is disabled, a single list, map or record is limited to 100 million characters. No new setting is involved.
+
+*Impact:* a result, a row or a value that does not fit is refused with SQLSTATE `54000`, or `53200` when other queries hold the budget, and the connection stays usable. In a simple query of several statements outside a `BEGIN`, the writes are committed after the rows of the last statement, not before them.
+
+*Action:* none for most installations. If a result is refused, fetch it in chunks, ask for fewer rows or columns, or raise `arcadedb.queryMaxHeapRAM` when the heap allows. Close the prepared statements an application no longer uses. See <<postgres-memory,Memory held by a connection>>.
+
+[discrete]
+====== 27.1.1 - A Gremlin `BulkSet` property value holds at most 1,000,000 elements
+
+A `BulkSet` given as a property value, nested ones included, is stored as a list, and can now hold at most 1,000,000 elements for one property.
+
+*Impact:* a Gremlin write or a GraphSON import of a larger one is refused. Ordinary lists are not affected.
+
+*Action:* none for most installations. Store fewer elements, or keep the distinct elements and their counts.
+
+[discrete]
+====== 27.1.1 - A SQL `GROUP BY` counts the values of its non-key columns against the query memory budget
+
+A group keeps, until the aggregation is over, the value of every projection that is neither a key nor an aggregate, as `bigText` in `SELECT g, bigText FROM T GROUP BY g`, and of an `ORDER BY` expression that is not projected. Only the keys and a fixed overhead per group were counted, so such a query could hold much more heap than `arcadedb.queryMaxHeapRAM` allowed for (issue #16012). Those values now count too.
+
+*Impact:* a `GROUP BY` over many groups with large values in such columns can now be refused by the budget.
+
+*Action:* none for most installations. If such a query is refused, group or select fewer large values, or raise `arcadedb.queryMaxHeapRAM` when the heap allows. See <<setting-table,`queryMaxHeapRAM`>>.
 
 [[upgrade-index-key-too-big]]
+[discrete]
+====== 27.1.1 - The `LOAD CSV` record length limit applies to every record
+
+`arcadedb.opencypher.loadCsv.maxRecordLength` (default `16777216` characters) now applies to every record, the header row and records on a single line included. A `.gz` or `.zip` source is measured after decompression. Before, it applied only to a record whose quoted field spanned several lines. See <<cypher-load-csv,LOAD CSV>>.
+
+*Impact:* a statement that reads a single-line record longer than the limit now fails with an error that names the setting.
+
+*Action:* none for most installations. To load longer records, raise `arcadedb.opencypher.loadCsv.maxRecordLength` or set it to `0` for no limit.
+
 [discrete]
 ====== 27.1.1 - A value too big for an LSM-Tree index page is a validation error
 
@@ -47,6 +601,15 @@ A `BYTE`, `SHORT`, `INTEGER`, `FLOAT`, `DOUBLE` or `DECIMAL` property compared w
 *Action:* none, unless a query relied on the indexed lookup finding nothing.
 
 [discrete]
+====== 27.1.1 - A `FLOAT` value finds the same rows on an indexed `DOUBLE` property as without the index
+
+Without an index, a `FLOAT` value compared with a `DOUBLE` property is equal to every double that rounds to it, so `0.1f` equals both `0.1` and `0.10000000149011612`. An index on the property looked up `0.1` only, so SQL, openCypher and the Java select API answered differently once the property was indexed (issue #15884). They now answer as the scan does.
+
+*Impact:* a query with a `FLOAT` parameter on an indexed `DOUBLE` property can return different rows: an equality, `IN`, `<=` or `>=` can find more, and `<` or `>` fewer. A `HASH` index cannot be read by range, so a `FLOAT` value on it is now answered by a scan of the type. In an openCypher join where the `FLOAT` comes from an undeclared property, a statement that writes repeats that scan for each such row.
+
+*Action:* none for most installations. On a `HASH` index, pass the value as a `DOUBLE` to keep the point lookup.
+
+[discrete]
 ====== 27.1.1 - `BACKUP DATABASE` refuses a name ending in `.partial`
 
 The archive `BACKUP DATABASE 'weekly.partial'` wrote was later deleted as the leftover of an interrupted backup (issue #15387). Such a name is now refused, and an existing complete archive with that suffix is kept, with a warning in the log.
@@ -62,6 +625,26 @@ With `createVertexIfNotExist` set to `true`, a key named by several calls before
 *Impact:* these calls no longer use the other workers. In a benchmark where all the vertices already existed, throughput was about half of the previous one. A missing permission is now reported to `onError()` and rolls back the worker's batch, instead of being thrown to the caller. The classes `CreateBothVerticesAndEdgeAsyncTask`, `CreateSourceVertexAndEdgeAsyncTask` and `CreateDestinationVertexAndEdgeAsyncTask` are removed.
 
 *Action:* if the vertices are already committed, pass `false`, which behaves as before. Code that used the removed classes must go through `database.async().newEdgeByKeys()`. See <<asyncnewedgebykeys,newEdgeByKeys()>>.
+
+[[upgrade-dictionary-max-ram]]
+[discrete]
+====== 27.1.1 - The names records add to the schema dictionary are limited
+
+The new database setting `arcadedb.dictionaryMaxRAM` caps the RAM the schema dictionary, which holds type and property names, may reach by writing records. It is expressed in MB and defaults to 1/32 of the maximum heap, at least 8. Existing databases open as before, and creating or altering types and properties is not limited.
+
+*Impact:* once the dictionary holds that much, a record that uses a property name not registered yet is refused. This matters for applications that generate property names from data, for example one property per id or per date.
+
+*Action:* none for most databases. If yours needs more distinct property names, raise the setting, or set it to `0` to disable the limit, for example with `+ALTER DATABASE `arcadedb.dictionaryMaxRAM` 256+`. See <<settings-sql,settings>>.
+
+[[upgrade-async-new-edge-callback]]
+[discrete]
+====== 27.1.1 - The callback of `async().newEdge()` can run after the commit
+
+For a bidirectional edge between two vertices handled by two different workers, a rollback could leave the destination with an incoming edge that was never stored (issue #15856). The edge is now added to its destination only after the batch that created it has committed.
+
+*Impact:* for such an edge the callback runs after the commit, and never for an edge that was rolled back. Without a `waitCompletion()` it can arrive about half a second later.
+
+*Action:* none, unless your code relied on the callback running before the commit. Run `CHECK DATABASE FIX` to repair what an earlier version may have left. See <<asyncpendingrecords,Using uncommitted records from a callback>>.
 
 [[upgrade-async-wait-completion-from-worker]]
 [discrete]
@@ -82,16 +665,6 @@ With `createVertexIfNotExist` set to `true`, a key named by several calls before
 *Impact:* a query that sorts or filters on the old sign, for example with `ORDER BY ... DESC`, a leading minus or a score threshold, now gives the opposite result.
 
 *Action:* sort ascending and remove the negation you added. A threshold `> t` becomes `< -t`.
-
-[[upgrade-cypher-undeclared-local-datetime]]
-[discrete]
-====== 27.1.1 - In openCypher a local datetime in an undeclared property no longer matches a `datetime()`
-
-A property the schema does not declare that holds a local datetime (written by `localdatetime()`, or as a `LocalDateTime` from the Java API) was read as an instant in UTC, so it equalled a `datetime()` with the same wall clock. openCypher now keeps the two types apart, as Neo4j does (issue #13816). A property declared as `DATETIME`, `DATETIME_SECOND`, `DATETIME_MICROS` or `DATETIME_NANOS` still compares by instant.
-
-*Impact:* a filter such as `WHERE n.ts > datetime(...)` on such a property returns no row for those values, and `=` against a `datetime()` or a stored zoned value is `false`. `DISTINCT` and grouping in openCypher no longer merge them with zoned values of the same instant.
-
-*Action:* compare with `localdatetime()`, or declare the property as `DATETIME`. See <<cypher-temporal-comparison,Temporal comparison>>.
 
 [discrete]
 ====== 27.1.1 - openCypher `toInteger()` trims a text, and `toInteger()` and `toFloat()` read hexadecimal
@@ -143,6 +716,17 @@ These four openCypher functions refused a value of the wrong kind that reaches t
 *Impact:* a schema script that declares such a property over existing texts fails, naming the first offending record. A type constraint `IS :: STRING` placed over a numeric property can be dropped, restoring the numeric declaration, only once the texts written under it are converted or removed. An integer under `LONG`, `DOUBLE` or `DECIMAL`, a `DOUBLE` that fits an `INTEGER`, an epoch `LONG` under `DATETIME` and `ALTER PROPERTY ... MIN`, `MAX` and `REGEXP` are unchanged.
 
 *Action:* convert the values first, for example `UPDATE T SET n = n.convert('INTEGER')`, then declare the property. See <<sql-create-property,`CREATE PROPERTY`>>.
+
+[discrete]
+====== 27.1.1 - `FLOAT`, `DOUBLE` and `DECIMAL` are refused over stored values of one of the other two
+
+`CREATE PROPERTY T.m DECIMAL` now fails when records of `T` or its subtypes already hold `m` as a `FLOAT` or a `DOUBLE`, and likewise `DOUBLE` over a `FLOAT` or a decimal, and `FLOAT` over a `DOUBLE` or a decimal (issue #15826). `DOUBLE` and `FLOAT` also fail over an integer they would read as another number (possible past 2^53 and 2^24). Before, the declaration was accepted, the record kept its value, and a query could find it with a scan and miss it through an index. The same refusal applies to a property rename, to `ALTER TYPE ... SUPERTYPE +` and to the openCypher `REQUIRE n.p IS :: FLOAT`.
+
+Two kinds of write that were silently skipped are now performed. SQL `UPDATE ... SET` writes a value whose only change is its type among `FLOAT`, `DOUBLE` and `DECIMAL` (on a declared property the new value is first converted to the declared type). SQL `UPDATE ... SET` and openCypher `MERGE ... ON MATCH SET` write a decimal that differs from the stored one only past the 17th digit.
+
+*Impact:* a schema script that declares one of these types over such values fails, naming the first offending record. A database that already holds such a declaration opens as before and is not changed.
+
+*Action:* convert the values first, for example `UPDATE T SET m = m.convert('DECIMAL')`, then declare the property. The same statement repairs a declaration made before the upgrade, with no index rebuild. See <<sql-create-property,`CREATE PROPERTY`>>.
 
 [discrete]
 ====== 27.1.1 - `MIN` and `MAX` of a date property are no longer shifted by the database time zone
@@ -286,6 +870,24 @@ A string method (`toUpperCase()`, `toLowerCase()`, `trim()`, `length()`, `charAt
 *Action:* recompute a `hash()` that was stored for a `BINARY` or an array value. A query on a `String` value needs no change.
 
 [discrete]
+====== 27.1.1 - A MongoDB aggregation evaluates a computed value once
+
+Over the MongoDB protocol, an aggregation stage whose expression answered a document evaluated its fields a second time, and a `let` variable of a `$lookup` was evaluated again when read, so a stored string such as `"$t"` was answered as the value of the field `t`, and one such as `"$$foo"` failed the command (issue #15687). Values are now evaluated once, as in MongoDB. Three related behaviors of `$addFields` and `$lookup` follow MongoDB too: the expressions of an `$addFields` read the document the stage is given, not the fields the same stage adds; a computed document replaces the field instead of being merged into it; and a `let` variable with no value is read as a missing value instead of failing the command. The stages in the `pipeline` of a `$unionWith` are not changed. See <<mongodb-query-language,MongoDB Query Language>>.
+
+*Impact:* a pipeline that read, in an `$addFields`, a field added by the same stage, or that relied on a computed document being merged into the existing one, answers differently.
+
+*Action:* add the dependent field in a second `$addFields` stage. To keep the old fields of a document, set them with a document written in the stage, or with `$mergeObjects`.
+
+[discrete]
+====== 27.1.1 - MongoDB updates and aggregations follow the query limits
+
+Over the MongoDB protocol, the `null` values an update adds to fill arrays are limited to 100,000 per document, over all its paths, and count against `arcadedb.queryMaxHeapRAM`. In an `aggregate`, the documents kept by `$sample`, the documents joined by `$lookup`, the values gathered by `$addToSet` and what `$range`, `$concatArrays` and `$concat` build are held to the query memory limits, and a text built by `$concat` is limited to 100 million characters. An `aggregate` also stops at `arcadedb.command.timeout`, and when its client disconnects (connections without TLS). No new setting is involved.
+
+*Impact:* an update or a pipeline that goes past a limit fails with an error, a long `aggregate` can now reach the command timeout, and a client that closes its sending side while it waits for the answer is treated as disconnected.
+
+*Action:* none for most installations. If a command is refused, build smaller arrays and texts, or raise the setting the error names when the heap allows. If an aggregation times out, raise `arcadedb.command.timeout`. Keep the connection open until the answer arrives. See <<mongodb-query-language,MongoDB Query Language>>.
+
+[discrete]
 ====== 27.1.1 - A MongoDB unique index keys each element of an array
 
 A unique index made with `createIndexes` over the MongoDB protocol took an array as one value, so `{ a: [1, 2] }` and `{ a: 2 }` could both be stored (issue #12073). It now keys each element, as MongoDB does. An index built by 26.12.1 is converted on the collection's first insert or upsert, or when `createIndexes` is sent again for it: a one-time pass over the documents, logged at `INFO`, while other writes to the collection wait. If the stored documents hold duplicates under the new rule, or parallel arrays, the old index is kept, a warning is logged and arrays are still compared as one value. See <<mongodb-protocol-indexes,Index management>>.
@@ -295,6 +897,22 @@ A unique index made with `createIndexes` over the MongoDB protocol took an array
 *Action:* for a collection with a warning, fix the reported documents and send `createIndexes` again. Do not send MongoDB writes for a converted collection to a 26.12.1 server, for example during a rolling upgrade or after going back to that version: they are not checked for uniqueness.
 
 [discrete]
+[[upgrade-mongodb-unique-keys]]
+====== 27.1.1 - The unique indexes of a MongoDB collection cover the records written through every protocol
+
+A record written through SQL, the HTTP API, Studio, Gremlin or an importer was left out of the unique indexes made by the MongoDB protocol: a filter on `_id` did not find it, and its `_id` was not checked for uniqueness (issue #12592). The indexes now cover the writes of every protocol. Records stored by an earlier version are corrected by the first insert, update or delete sent to the collection through the MongoDB protocol, by a user who may change the schema and read and update the records of the collection. See <<mongodb-query-language,MongoDB Query Language>>.
+
+*Impact:*
+
+* A SQL `INSERT` or `UPDATE` that repeats the `_id` or a uniquely indexed value of another record now fails with a duplicated key error.
+* The first MongoDB write to each collection reads all its records once, and the other MongoDB writes to that collection wait for it.
+* A record that already repeats a unique value, or holds arrays in two fields of a compound unique index, is logged as a warning. Every update of it is refused, also of another field, until that value is corrected or the record is deleted.
+* A write that ran while a unique index was being built can fail with a retryable error.
+* If a listener stores another `_id` than the one the client sent, for example an encrypted one, a filter on the original `_id` no longer finds the record.
+
+*Action:* after the first write to each collection, look for the warnings in the server log and correct the reported records. During a rolling upgrade, do not write to these collections through a node that still runs an earlier version: the keys of its records are not kept.
+
+[discrete]
 ====== 27.1.1 - A MongoDB update with `multi: true` and a replacement document is refused
 
 Over the MongoDB protocol, an `update` statement with `multi: true` and a replacement document (no `$` operators) replaced every matched document, so the fields the statement did not name were lost (issue #15095). It is now refused with write error `9` (`FailedToParse`, `multi update is not supported for replacement-style update`), as MongoDB does, and no document is changed. See <<mongodb-protocol-update-delete,Updating and deleting documents>>.
@@ -302,6 +920,15 @@ Over the MongoDB protocol, an `update` statement with `multi: true` and a replac
 *Impact:* a script or a client that sends such a statement now gets a write error.
 
 *Action:* use update operators such as `$set` to change many documents, or drop `multi` to replace a single one.
+
+[discrete]
+====== 27.1.1 - Deleting or replacing a user function is for its creator or a user with `updateSecurity`
+
+A function and its library now record the user who defined or imported them. `DELETE FUNCTION` requires `updateSchema` as before, and the user must also be the creator of the function or hold `updateSecurity`. Removing a whole library, or importing over an installed one, asks the same for each of its functions. Functions defined before 27.1.1 have no recorded creator, and the functions of a restored backup do not keep theirs. The creator is an optional field of the schema file that earlier versions ignore, so a rolling upgrade works. See <<user-functions,User Functions>>.
+
+*Impact:* a user with `updateSchema` but not `updateSecurity` can no longer delete or replace a function created by another user, or one with no recorded creator.
+
+*Action:* run the scripts that redefine existing functions as a user with `updateSecurity`, or have such a user delete the functions once so that they can be defined again by the user who maintains them.
 
 [discrete]
 ====== 27.1.1 - `DEFINE FUNCTION` refuses a body that does not parse, and an openCypher `CREATE` or `MERGE` answers no row for a node a trigger refused
@@ -396,6 +1023,44 @@ The database-level access of a user (`updateSecurity`, `updateSchema` and `updat
 *Impact:* a user who lost a database-level access only because a group without one was listed after the group that grants it now has it. Nothing is taken away from anyone. If you relied on that order to keep a user from changing the schema, the security or the database settings, the user can now do so.
 
 *Action:* review the users that belong to several groups of a database. If one of them must not have an access that one of its groups grants, take the user out of that group, or move it to a group that does not grant it. See <<groups-several,Groups>>.
+
+[[upgrade-server-command-keyword]]
+[discrete]
+====== 27.1.1 - A server command is recognized only when its keyword is written in full
+
+The commands of `POST /api/v1/server` were recognized by how their text started, and the rest was read as the argument (issue #15052). `create databases foo` created a database named `s foo`, `drop databases` dropped a database named `s` if there was one, and `set server settings k v` stored a setting named `s`. The keyword of a command must now be followed by a space (or other whitespace) or end the text. `create user{...}`, with the JSON object attached to the keyword, is still accepted, and commands are still case insensitive.
+
+*Impact:* a command with a plural, a typo or punctuation attached to its keyword, such as `drop databases`, `create database1` or `shutdown;`, is answered `400` with `Server command not valid` and changes nothing.
+
+*Action:* check the scripts that send server commands. If one of them may have sent such a command before the upgrade, also check the list of databases and the server settings for names you did not intend. See <<http-servercommand,Send server command>>.
+
+[discrete]
+====== 27.1.1 - A failed `EXPORT DATABASE` keeps the previous export and leaves no partial file
+
+An export is now written to a temporary file next to the target and takes its name only when it is complete (issue #15976). Before, an export that failed left an incomplete file, and with `overwrite = true` it had already destroyed the previous one.
+
+*Impact:* with `overwrite = true`, a target that is a symbolic link is replaced by the new file instead of being written through. An overwrite that skips records it cannot write reports an error and keeps the previous export. An overwrite fails when the server is not allowed to give the new file the owner, the group and the permissions of the old one. While an export with `overwrite = true` runs, the disk holds both the old and the new file.
+
+*Action:* if you export through a symbolic link, export to the real location instead. If the export file belongs to another user, change its owner to the user that runs the server. Make sure the disk has room for a second copy of the export. See <<sql-export-atomic-file,`EXPORT DATABASE`>>.
+
+[[upgrade-cypher-comprehension-repeated-variable]]
+[discrete]
+====== 27.1.1 - A node variable repeated in an openCypher pattern comprehension is one node
+
+A pattern comprehension that named a node variable twice, without the surrounding query binding it, let each occurrence match a different node (issue #16169): `RETURN [p = (a)-[]->(a) | p]` returned every edge of the graph instead of the self-loops. The same went for `[(a)-[*1..3]->(a) | ...]`, `[(a)-[]->(b)-[]->(a) | ...]` and `MATCH (a) RETURN [(a)-[]->(b)-[]->(b) | ...]`. A repeated variable is now the same node, as in `MATCH` and in Neo4j.
+
+*Impact:* such a comprehension returns fewer elements, and a `size()` over it is smaller.
+
+*Action:* none, unless a query relied on the old answer: give the two nodes different names, as in `[(a)-[]->(b) | ...]`.
+
+[discrete]
+====== 27.1.1 - The `WHERE` of an openCypher relationship pattern reads the node its hop reaches
+
+In the `WHERE` written inside a fixed-length relationship pattern, the node the hop reaches was read as null (issue #16133), so `+MATCH (a)-[r:R WHERE r.w = b.id]->(b)+` returned no row. It now returns the rows that match.
+
+*Impact:* such a statement can return rows it did not return before, and a `SET` or `DELETE` behind it changes them. A condition written to be true on a null, such as `b.id IS NULL`, no longer is. An expression that cannot be evaluated, such as `6 / r.w` on a `0`, fails the statement when the chosen plan reads that relationship.
+
+*Action:* review the statements whose relationship `WHERE` names the node on the far side of the hop, above all the ones that write.
 
 [discrete]
 ====== 26.12.1 - Real-time Aggregated Facets (`COLUMNAR` index and `FACETS` clause) are added

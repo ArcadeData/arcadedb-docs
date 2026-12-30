@@ -125,8 +125,17 @@ a `VERTEX` record that declares a `temp_id` an earlier vertex record of the same
 with `INVALID_ARGUMENT` naming the `temp_id`, as the HTTP <<http-batch,batch endpoint>> does (since 26.12.1; before,
 the later vertex silently took the `temp_id` over and the edges naming it attached to it only). Vertices without a
 `temp_id` are not declarations, so any number of them is accepted. All `VERTEX` records must
-precede every `EDGE` record across the whole stream: interleaving is an error. On a replicated cluster the load must
-run on the leader; a follower refuses it.
+precede every `EDGE` record across the whole stream: interleaving is an error. An edge of a `LIGHTWEIGHT UNIQUE` type
+that the source vertex already has fails the load with `ALREADY_EXISTS` _(since v27.1.1; before, it was stored twice)_.
+On a replicated cluster the load must run on the leader; a follower refuses it.
+
+_(Since v27.1.1)_ A load writes its buffered records when they reach the batch size or take about 32 MB of heap,
+whichever comes first, so a load of large records commits in smaller units. The vertices waiting to be created and the
+properties of the edges waiting to be written are measured separately. A record larger than that is written on its own.
+A `temp_id` is at most 4096 characters: a longer one fails the load with `INVALID_ARGUMENT`. The server keeps every
+`temp_id` until the load ends, and counts that memory against `arcadedb.queryMaxHeapRAM`. A load whose `temp_id` values
+alone need more than the whole budget fails with `RESOURCE_EXHAUSTED`. When other work holds most of the budget, the
+load fails with a retryable error.
 
 `GraphBatchResult` reports `vertices_created`, `edges_created`, `elapsed_ms` and, depending on `return_id_mapping`,
 the `temp_id` to RID map in `id_mapping` (when the map is not returned, `id_mapping_omitted` is set and
@@ -233,7 +242,7 @@ is answered `RESOURCE_EXHAUSTED` before the method runs. The limit is fixed and 
 
 *Leader routing.* On a replicated cluster, `CreateDatabase`, `DropDatabase`, `CreateUser`, `UpdateUser`,
 `DeleteUser`, `SaveGroup`, `DeleteGroup`, `CreateApiToken`, `DeleteApiToken`, `TriggerBackup`, `ListBackups`,
-`DeleteBackup`, `RestoreBackup`, `RestoreDatabase`, and `ImportDatabase` are refused on a follower with
+`DeleteBackup`, `RestoreBackup`, `RestoreDatabase`, `ImportDatabase`, `ExportSecurity` and `ImportSecurity` are refused on a follower with
 `FAILED_PRECONDITION` and the leader's address in the `+arcadedb-leader-*+` trailers. gRPC has no request proxy, so the
 client redirects itself. _(Since v26.10.2; `TriggerBackup`, `ListBackups` and `DeleteBackup` since v26.12.1, before
 which a follower answered them from its own backup directory.)_ The
@@ -305,7 +314,32 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 | `ListApiTokens` | `ListApiTokensRequest` | `ListApiTokensResponse` | List API tokens as `ApiTokenInfo` (hash, last four characters, expiry, `expired` flag), never the token itself
 | `CreateApiToken` | `CreateApiTokenRequest` | `CreateApiTokenResponse` | Mint an API token. The plaintext `token` is returned once only. Refused with `FAILED_PRECONDITION` unless the channel uses TLS or the client is on loopback; a duplicate name is `ALREADY_EXISTS`
 | `DeleteApiToken` | `DeleteApiTokenRequest` | `DeleteApiTokenResponse` | Revoke a token by its `token_hash` (the plaintext token is not accepted)
+| `ExportSecurity` | `ExportSecurityRequest` | `ExportSecurityResponse` | _Since v27.1.1._ Users, groups and API tokens as one JSON document in `document_json`, password and token hashes included
+| `ImportSecurity` | `ImportSecurityRequest` | `ImportSecurityResponse` | _Since v27.1.1._ Install an exported document (`document_json`, `mode` = `merge` or `replace`, `include_root`). Answers the counts of `users`, `groups` and `api_tokens` imported
 |===
+
+[[grpc-security-export-import]]
+_(Since v27.1.1, issue #15716.)_ `ExportSecurity` and `ImportSecurity` are the RPC twins of the HTTP calls, with the same
+document, modes and rules: see <<http-security-export-import,Export and import users, groups and API tokens>> before you
+use them. The differences on gRPC:
+
+* A follower does not forward them: it refuses with `FAILED_PRECONDITION` and names the leader, see _Leader routing_
+  above.
+* Both are refused with `FAILED_PRECONDITION` unless the channel uses TLS, the client is on loopback, or a proxy listed
+  in `arcadedb.server.apiTokenTrustedProxies` reports `https`, whatever `arcadedb.server.apiTokenRequireSecureTransport`
+  says.
+* A request of the admin service is limited to 1 MiB, so a larger document is refused with `RESOURCE_EXHAUSTED`: import
+  it over HTTP.
+* The server does not limit the size of the exported document, but a gRPC client refuses an answer over its own inbound
+  message limit, 4 MiB by default, with `RESOURCE_EXHAUSTED`. The Java client `RemoteGrpcServer` accepts 150 MiB. With
+  any other client, raise that limit or export over HTTP.
+* A document that cannot be imported is `INVALID_ARGUMENT`. An import that did not complete is `UNAVAILABLE`, and its
+  description names what was applied, what is unconfirmed and what was not applied. Send the same request again. When
+  something is unconfirmed, do it before you make any other security change, because the unconfirmed one may still be
+  applied.
+* When a node of the cluster is down, or has not proved that it can read the change, `ImportSecurity` is refused with
+  `FAILED_PRECONDITION`, as `SaveGroup` is. The description names the node. Nothing was changed: send the request again
+  when all the nodes are upgraded and reachable.
 
 *Settings*
 
@@ -314,7 +348,7 @@ database on disk, while `CreateDatabase` with `if_not_exists` failed `ALREADY_EX
 | RPC | Request | Response | Description
 
 | `SetServerSetting` | `SetServerSettingRequest` | `SetServerSettingResponse` | Set a server setting. `key` and `value` are separate fields, so a value with spaces needs no quoting
-| `SetDatabaseSetting` | `SetDatabaseSettingRequest` | `SetDatabaseSettingResponse` | Set a setting of one database
+| `SetDatabaseSetting` | `SetDatabaseSettingRequest` | `SetDatabaseSettingResponse` | Set a setting of one database. A server or JVM setting is refused with `INVALID_ARGUMENT` _(since v27.1.1)_
 |===
 
 *Backup, restore, and import*
@@ -723,15 +757,31 @@ _(Since v26.12.1.)_ The database of an insert call can be named in the `database
 which remains the fallback when the message's own field is empty. Inside a transaction, every database the request names must still be the
 transaction's own (issue #14284).
 
+[[grpc-insert-stream-transactions]]
+_Insert stream transactions._ _(Since v27.1.1.)_ An `InsertStream` or `InsertBidirectional` call that holds a transaction
+of its own, which is the case under `PER_REQUEST` (the default), `PER_STREAM`, `PER_BATCH`, `PER_ROW` and in a
+`validate_only` dry run, counts as one open transaction against `arcadedb.grpc.maxConcurrentTransactions` (1000 by
+default) and `arcadedb.grpc.maxConcurrentTransactionsPerPrincipal` (100 by default), together with the transactions opened
+by `BeginTransaction`. A call over either limit is answered `RESOURCE_EXHAUSTED`. A call that writes into a client
+transaction, or that uses `NONE`, is not counted.
+
+A counted call that receives nothing for `arcadedb.grpc.tx.maxIdleMs` (5 minutes by default) ends with
+`FAILED_PRECONDITION`, and what it had not committed yet is rolled back. The time counts from the end of the last message
+the server worked on, and the server checks every `arcadedb.grpc.tx.reaperPeriodMs` (30 seconds by default).
+
 A row that cannot be applied does not fail the call: it is counted in `failed` and reported as an `InsertError`, and the
 rest of the batch still goes in.
 
 _(Since v26.12.1.)_ The `errors` list of an `InsertSummary` and of an `InsertBidirectional` acknowledgement holds the first
 failed rows only: at most 1000 row errors and 1 MB of them, each message cut to about 6 KB, so that the summary of a load with
 many bad rows stays below the 4 MB a default gRPC client accepts. `failed` still counts every failed row, so `failed` greater
-than the number of row errors listed means the list was cut. A transaction-level error (`row_index` -1) is always listed.
+than the number of row errors listed means the list was cut.
 Before, the list held one error per failed row, and a load with about 25,000 failed rows answered a summary the client
 refused with `RESOURCE_EXHAUSTED`, although the good rows had been committed (issue #14205).
+
+_(Since v27.1.1)_ Transaction-level errors (`row_index` -1)
+have limits of their own: the list holds the first ones and then the latest, which is always listed, at most 100 in all and
+about 256 KB besides the latest, plus one carrying `leader_address` when none of those does.
 
 Under `PER_BATCH` a batch is `server_batch_size` rows of the stream, whatever the size of the chunks the client sends:
 a batch can span several chunks, and several batches can be committed inside one chunk. When a commit fails (a

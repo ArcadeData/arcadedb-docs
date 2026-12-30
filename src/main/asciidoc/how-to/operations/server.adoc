@@ -198,9 +198,9 @@ In `production` mode no wire surface sends the engine's own error text to client
 
 * *HTTP*: the `detail` field is left out of the error response. The `position` of a syntax error (`line`, `column`, `length`) is kept, see <<http-responses,Responses>>.
 * *gRPC*: the status description carries the generic message.
-* *PostgreSQL*: the error message (the `M` field) carries the generic message. The SQLSTATE code is kept, so drivers still tell a duplicated key (`23505`) or a syntax error (`42601`) apart.
+* *PostgreSQL*: the error message (the `M` field) carries the generic message. The SQLSTATE code is kept, so drivers still tell a duplicated key (`23505`) or a syntax error (`42601`) apart. A statement that does not compile is the exception, see below.
 * *MongoDB*: the protocol words its own error messages and keeps the engine message in the server log.
-* *Gremlin Server*: the default WebSocket channelizer answers with the generic message. Since v26.10.2 a non-default channelizer, which cannot conceal the text, stops the server from starting in production mode, see <<gremlin-security,Gremlin security>>.
+* *Gremlin Server*: the default WebSocket channelizer answers with the generic message. A non-default channelizer, which cannot conceal the text, stops the server from starting: in production mode since v26.10.2, in every mode since v27.1.1, see <<gremlin-security,Gremlin security>>.
 * *Bolt*: the `FAILURE` message carries the generic message. The Neo4j status code is kept, so drivers still classify and retry the failure. A statement that does not compile is the exception, see below.
 * *Redis*: the text of an error reply after its `ERR`, `TRYAGAIN` or `NOPERM` prefix is the generic message. Errors of the RESP protocol itself, such as `wrong number of arguments` or `value is not an integer or out of range`, and the refusal of a credential or a permission stay visible.
 * *`/ws` insert session*: the `error` frames and the `message` of each entry of a `batchAck` `errors` array carry the generic message. The `code` and the exception class are kept. Text the protocol writes about the request itself, such as a missing `keyColumns`, an invalid option or an expired session, stays visible, as it is what the client needs to fix the request.
@@ -209,7 +209,7 @@ In `production` mode no wire surface sends the engine's own error text to client
 
 The structured part a client branches on (an error code, a Neo4j status, a RESP prefix, an exception class name) is never concealed, and neither is text the protocol layer writes itself about the request, which carries no stored data. One addition is made in every mode: when an HA replica refuses work that only the leader can run, the answer names the leader, for example `The request failed. Check the server log for the details. The leader is server 'arcadedb-0:2480'`, on every protocol, MCP and the Gremlin Server included. It is a cluster address, not stored data, and it is what tells the client where to retry. The Gremlin Server names the leader's HTTP address: connect to the Gremlin port of that server. In the server log, a failure the client did not cause is logged at `SEVERE` with its stack trace, and a failure the client caused (a duplicated key, a syntax error, a validation refusal) is logged with its message only: at `INFO`, or at `FINE` for the per-row errors of a `/ws` insert session, where a bulk load can refuse thousands of rows by design.
 
-A statement that does not compile is answered with its own message in every mode, `production` included: a SQL or openCypher syntax error, an unknown function or procedure, an undefined variable. The message only describes the statement you sent, so it carries nothing stored. This applies to HTTP (buffered and streamed responses), Bolt, gRPC and MCP. A failure raised while the statement runs stays concealed, even when it has the same type, because it can quote stored data (for example a procedure that compiles a query stored in a property). The PostgreSQL protocol still conceals compile errors. _(Since v27.1.1: before, a mistyped query was answered with the generic message and the reason was only in the server log.)_
+A statement that does not compile is answered with its own message in every mode, `production` included: a SQL or openCypher syntax error, an unknown function or procedure, an undefined variable. The message only describes the statement you sent, so it carries nothing stored. This applies to HTTP (buffered and streamed responses), PostgreSQL, Bolt, gRPC and MCP. A failure raised while the statement runs stays concealed, even when it has the same type, because it can quote stored data (for example a procedure that compiles a query stored in a property). _(Since v27.1.1: before, a mistyped query was answered with the generic message and the reason was only in the server log.)_
 
 The values of a duplicated key are stored data, so they never reach the client in production mode. When a unique index refuses a write, a remote client still receives the exception type, the index name and the existing record's RID, but `DuplicatedKeyException.getKeys()` returns `[concealed]` instead of the key values. HTTP (`exceptionArgs`), gRPC (the `arcadedb-dup-keys` trailer), PostgreSQL and MongoDB behave the same way; on Bolt, Redis, the `/ws` insert session and MCP the whole message is concealed. In `development` and `test` mode the key values and the full error messages are returned as before.
 
@@ -257,6 +257,10 @@ on for an entry written without brackets), and an unclosed `[` is reported this 
 
 A database entry may be followed by `{restore:<URL>}`, which restores that database from a backup archive at start-up, replacing
 any copy already on disk (e.g. `-Darcadedb.server.defaultDatabases=Universe[albert:einstein]{restore:/tmp/universe.zip}`).
+
+Since 27.1.1 the backup is restored in a temporary directory first, and the copy on disk is replaced only when that succeeds: with a
+wrong URL or a damaged archive the server does not start and the copy on disk is kept. The disk needs room for both copies during the
+restore. A directory with the name of the database that is not an open database is not replaced: move or delete it by hand.
 
 [WARNING]
 ====
@@ -375,21 +379,22 @@ NOTE: Before v26.11.1, with `arcadedb.server.databaseLoadAtStartup=false`, these
 did not exist: it was missing from the listings and an existence check answered `false` until a request opened it.
 
 [[server-unreadable-databases]]
-===== Databases that cannot be read
+===== Databases that cannot be opened
 
-_(Since v27.1.1.)_ A database whose `configuration.json` cannot be parsed, for example because it is empty or truncated after a
-failed copy or a damaged restore of its directory, cannot be opened. It no longer stops the server from starting: the server logs
-`Database '<name>' was NOT opened: its files cannot be read (...)` at `SEVERE`, serves the other databases and answers requests for
-that one with the error. A default database in this state is not created again, and its startup commands are not run.
+_(Since v27.1.1.)_ A database that fails to open at startup does not stop the server from starting: the server logs
+`Database '<name>' was NOT opened: ...` with the cause at `SEVERE`, reports it in the server event log and serves the other
+databases. A request for that database tries to open it again, and is answered with the error while the cause is there. A default
+database in this state is not created again, and its startup commands are not run. Fix the cause and run the
+`open database <name>` server command, or restore the database from a backup with overwrite.
 
-Restore it from a backup with overwrite, or remove it with the `drop database <name>` server command, which deletes its directory.
-A drop is refused while another process holds the database.
+A database whose `configuration.json` cannot be parsed, for example because it is empty or truncated after a failed copy or a
+damaged restore of its directory, is reported as `its files cannot be read (...)`. It can also be removed with the
+`drop database <name>` server command, which deletes its directory. A drop is refused while another process holds the database.
 
 On a server with HA enabled the server still starts, but `drop database` and a restore with overwrite cannot remove the unreadable
 copy: they fail with the error of the open.
 
-Any other failure to open a database at startup, such as a database locked by another process or an I/O error, still stops the
-startup.
+A database locked by another process still stops the startup.
 
 [[server-reserved-database-names]]
 ===== Reserved database names
