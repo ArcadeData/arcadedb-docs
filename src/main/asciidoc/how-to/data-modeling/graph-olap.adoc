@@ -715,6 +715,11 @@ paths' rows instead, they are produced in bounded batches, so memory no longer g
 `LIMIT` stops the walk early (issue #9738). If the view is rebuilt while such a result is still being read, the query
 fails with a retryable error rather than mixing rows from two builds: run it again.
 
+_(Since v27.1.1, issue #15814.)_ Only a statement that reads is walked as one chain. A statement that writes (`SET`,
+`REMOVE`, `DELETE`, `CREATE`, `MERGE` and so on) still uses the view, but walks the hops one at a time, which `EXPLAIN`
+shows as one `GAVExpandAll` per hop. In earlier versions a write placed directly after such a chain could be lost without
+an error, fail with a `ClassCastException` or create empty nodes.
+
 *`WHERE` on a chain walked on the view.* Since v26.10.2 each `AND`-ed condition of the `WHERE` is checked on the hop
 that binds the last variable it reads, so a path that fails it is not walked any further (issue #9938). In
 `MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P) WHERE a.id < b.id AND b.id < c.id`, the first condition is checked as soon as `b`
@@ -734,6 +739,26 @@ to keep the acceleration.
 A Cypher `CALL { } IN TRANSACTIONS` statement commits while it runs: a subquery that starts after one of those commits
 reads the view as that commit left it. _(Since v27.1.1, issue #16083; before, it read the view as it was at the
 statement's first read, so a `COUNT { }` or `COLLECT { }` could answer an old value)_
+
+The same applies within a single openCypher statement: once it has written, the nodes it had already read through the
+view show what it wrote, also when the write came from another row, in their properties, labels and relationships. Before
+v27.1.1 such a node could keep the values held by the view, so a later clause could return or store an old value, and
+relationship counts could miss relationships the statement had just created or deleted (issue #15816). Values already
+stored that way stay as they are after upgrading.
+
+_(Since v27.1.1, issue #15961)_ A Cypher statement that writes can read a view too, also for a `MATCH` that the
+cost-based optimizer plans after `WITH`, `UNWIND`, `LOAD CSV` or another `MATCH`, or before a `WITH`. The rules are
+those of a statement that only reads: the view is ready and covers the types walked, the user may read everything it
+holds, and the transaction has no uncommitted changes when the statement is planned. A node read through the view shows
+what the statement wrote to it. When a statement that commits on its own runs again after a conflict, it is planned
+again, so a view that the other commit made stale is not used. With `arcadedb.gavUseWhenStale` on, a write can be
+computed from stale data, as a read can. When several rows write different values to one property and there is no
+`ORDER BY`, the value that stays can differ with and without a view.
+
+_(Since v27.1.1, issue #15997)_ In a Cypher `UNION` where one branch writes, also a `UNION` inside `CALL { }`, the other
+branches take the nodes they return from the records, not from a view, so a returned node shows the values its branch read
+and not those a later branch wrote. A count can still be answered from the view. A `UNION` that only reads is not
+affected.
 
 ==== Lifecycle
 
