@@ -165,6 +165,15 @@ Time series queries over HTTP, Grafana, PromQL, Prometheus `remote_read` and gRP
 *Action:* none for most installations. Check the `truncated` flag of the answers, and raise the limits of the group where a dashboard needs more. If a query is refused for memory, narrow the range or raise `arcadedb.queryMaxHeapRAM` when the heap allows.
 
 [discrete]
+====== 27.1.1 - PromQL reads `Inf` and `NaN` as numbers
+
+`Inf` and `NaN`, in any case, are now numbers in PromQL, as in Prometheus. They were read as metric names, so `a / b < Inf` answered an empty result. See <<timeseries-promql,PromQL Query Language>>.
+
+*Impact:* a time series type named exactly `inf` or `nan`, in any case, can no longer be queried through PromQL. SQL queries on it are not affected.
+
+*Action:* none for most installations. If you have such a type, query it with SQL, or store the metric under another name.
+
+[discrete]
 ====== 27.1.1 - Gremlin traversals follow the query memory limits
 
 The collections and the traversers the steps of a Gremlin traversal hold now count against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, as in the other query languages. See <<gremlin-memory-limits,Memory limits>>.
@@ -268,7 +277,7 @@ A Postgres `COPY ... TO STDOUT` and a large fetch from a cursor now hold a slot 
 [discrete]
 ====== 27.1.1 - A property default that runs a query or a function uses the permissions of its creator
 
-On a server, a property `DEFAULT` that runs a query, a function or a method, or reads another record, is now evaluated with the permissions of the user who defined it, not of the user who creates the record. Defaults defined before 27.1.1 have no recorded creator and are evaluated as before. The creator is an optional field of the schema file that earlier versions ignore. See <<sql-property-default-creator,Permissions of a Default>>.
+On a server, a property `DEFAULT` that runs a query, a function or a method, or reads another record, is now evaluated with the permissions of the user who defined it, not of the user who creates the record. Defaults defined before 27.1.1 have no recorded creator and are evaluated as before, and so are the defaults of a restored backup, which do not keep theirs. The creator is an optional field of the schema file that earlier versions ignore. See <<sql-property-default-creator,Permissions of a Default>>.
 
 *Impact:* for a default set from 27.1.1 on, the user who defines it needs the permissions it uses, and once that user is deleted the records that take the default are refused.
 
@@ -505,6 +514,15 @@ When `newEdge()`, `newEdges()` or `moveToType()` failed after writing a part of 
 
 *Action:* roll back after such an error and run the transaction again. `database.transaction(...)` rolls back when the error leaves its block, and retries the conflict. See <<half-written-edges,Transactions>>.
 
+[discrete]
+====== 27.1.1 - A concurrent change of an `EXTERNAL` property is a conflict
+
+When two transactions changed the same `EXTERNAL` property of a record, the second commit silently overwrote the first one (issue #15897). It now fails with a retryable `ConcurrentModificationException`, as it does for any other property. A delete of the record behaves the same way.
+
+*Impact:* transactions that update records with `EXTERNAL` properties concurrently can fail where they used to lose a change. Each `EXTERNAL` value takes 9 more bytes in its record, from the next write of the record. Existing records need no migration.
+
+*Action:* run these updates with `database.transaction(...)` or `COMMIT RETRY`, which retry on a conflict. If an `EXTERNAL` property is indexed and was updated outside an explicit transaction or with the async API, run `REBUILD INDEX` on that index once: such an update could leave the old value in the index and miss the new one. See <<transactions-lost-updates,Lost updates>>.
+
 [[upgrade-user-statements]]
 [discrete]
 ====== 27.1.1 - `vector.rerank()`, `vector.boost()` and `vector.discover()` no longer rank a NaN score first
@@ -690,6 +708,69 @@ Without an index, a `FLOAT` value compared with a `DOUBLE` property is equal to 
 *Impact:* a query with a `FLOAT` parameter on an indexed `DOUBLE` property can return different rows: an equality, `IN`, `<=` or `>=` can find more, and `<` or `>` fewer. A `HASH` index cannot be read by range, so a `FLOAT` value on it is now answered by a scan of the type. In an openCypher join where the `FLOAT` comes from an undeclared property, a statement that writes repeats that scan for each such row.
 
 *Action:* none for most installations. On a `HASH` index, pass the value as a `DOUBLE` to keep the point lookup.
+
+[discrete]
+====== 27.1.1 - An openCypher pattern predicate or comprehension keeps a relationship that is already bound
+
+In `MATCH ()-[r:K]->() WITH r MATCH (x) WHERE (x)-[r]->()`, and in `[(x)-[r]->(y) | y]`, the variable `r` matched any relationship of the right shape instead of the one it was bound to (issue #13967). It now matches that relationship only, and nothing when `r` is null, as `EXISTS { }` and Neo4j do. A predicate also no longer depends on the name of an unrelated variable, and accepts variable names that need backticks.
+
+*Impact:* a query that reuses a bound relationship variable in a pattern predicate or a pattern comprehension can return fewer rows, or more with `NOT`.
+
+*Action:* to match any relationship, leave the variable out: `(x)-->()`.
+
+[discrete]
+====== 27.1.1 - An openCypher `CREATE` or `MERGE` in a `FOREACH` cannot declare a name again
+
+A `CREATE` or `MERGE` in a `FOREACH` body that declares again a name already in use, with labels or properties or on its own, is now refused with `VariableAlreadyBound`, as it is outside a `FOREACH` and on Neo4j (issue #15404, see <<cypher-create,CREATE>>). Before, `FOREACH (i IN [1] | CREATE (n:Foo)-[:T1]->(), (n:Bar)-[:T2]->())` was accepted and the `Bar` label was dropped without an error.
+
+*Impact:* such a query fails and writes nothing. A bound node used as the endpoint of a relationship, as in `MATCH (n) FOREACH (x IN [1] | CREATE (n)-[:T]->())`, stays valid.
+
+*Action:* give the new node, relationship or path its own name.
+
+[discrete]
+====== 27.1.1 - Downsampled time series cannot be opened by an earlier version
+
+The granularity a time series block was downsampled to is now saved in the sealed file (issue #12669, see <<timeseries,Time Series>>), in a format earlier versions refuse to open.
+
+*Impact:* once a downsampled file has been written by this version, the database cannot go back to an earlier one. A rolling upgrade of a cluster is not affected: the new format is written only once every server can read it. Files without downsampled blocks do not change.
+
+*Action:* take a backup before upgrading if you may need to go back.
+
+[discrete]
+====== 27.1.1 - An `ALTER TYPE` with several changes is applied whole or not at all
+
+When one change of the statement is refused, the changes in front of it are now taken back (issue #15441, see <<sql-alter-type,`ALTER TYPE`>>). Before, `ALTER TYPE T NAME Z, SUPERTYPE +E` with a super type of another kind answered an error but left `T` renamed.
+
+*Impact:* a script that relied on the changes in front of the refused one finds the type unchanged.
+
+*Action:* none, or write the changes as separate statements.
+
+[discrete]
+====== 27.1.1 - `CREATE INDEX` over a type the index cannot hold answers `400`, not `500`
+
+An index over a property of a type it cannot hold, such as a `NOTUNIQUE` index over an `EMBEDDED` property or a `UNIQUE_HASH` index over a `LIST`, is a mistake of the statement, and HTTP now answers it with `400` (issue #15439). The message is unchanged.
+
+*Impact:* only for clients that check for the `500`.
+
+*Action:* none.
+
+[discrete]
+====== 27.1.1 - A JSON number too big for a long is refused
+
+In the Java API, `JSONObject.getLong()` and `JSONArray.getLong()` now throw a `JSONException` for a number outside the range of a long (issue #15573). Before, they answered its low 64 bits: `18446744073709551617` was read as `1`.
+
+*Impact:* a request or a file with such a number where a long is expected is refused instead of being read as another number.
+
+*Action:* none, unless a client sends such numbers.
+
+[discrete]
+====== 27.1.1 - Java: records without a RID are no longer all equal
+
+Two detached or remote records without a RID were equal to each other whatever they held (issue #15280). Now an embedded document, and a copy of one, is equal to another with the same content. Any other record without a RID, such as a copy of a record never saved, is equal to itself only.
+
+*Impact:* Java code that compares such records, or keeps them in a `Set` or as keys of a `Map`.
+
+*Action:* compare the properties of records that were never saved, not the records.
 
 [discrete]
 ====== 27.1.1 - `BACKUP DATABASE` refuses a name ending in `.partial`
@@ -1095,6 +1176,33 @@ A binary `Bind` parameter whose length is not the width of its fixed-width type 
 *Impact:* a client that declares a type for the bytes it sends and gets the width wrong, which used to be accepted with a silently wrong value, now gets an error. A client or a dashboard that treated `XX000` on a `Bind` as a server fault now reads a client error. A binary `bool` sent as a byte other than 0 or 1 is now true.
 
 *Action:* none for a driver that sends the binary format of the type it declares. Fix a hand-written client that sends a value of another width than its type.
+
+[discrete]
+====== 27.1.1 - gRPC `CreateRecord` and `UpdateRecord` read a number for a `DATE` as a count of days
+
+They read a number sent for a declared `DATE` property as epoch milliseconds, so `19753` was stored as `1970-01-01`, while SQL and `BulkInsert` stored `2024-01-31` (issue #14638). They now follow the same rule as the other write paths.
+
+*Impact:* a small number of milliseconds sent for a `DATE` is now read as days; the milliseconds of a UTC midnight, and any number above about 1.07e11, still give the same day. An `int32_value` for an inherited `DATETIME` property is now refused, as for a declared one. Dates already stored are not changed.
+
+*Action:* if a client sent day counts this way, look for dates around 1970-01-01 and correct them. See <<managing-dates,Managing dates>>.
+
+[discrete]
+====== 27.1.1 - A MongoDB `find` projection accepts only numbers and booleans
+
+A string or a `null` in a `find` projection, such as `{ a: "$b" }`, was read as "include" or "exclude" and returned other data than MongoDB (issue #14384). It is now refused with error `2` (`BadValue`). An empty field name is refused too, and mixing included and excluded fields answers `31254` or `31253` instead of `2`.
+
+*Impact:* a client that computes or renames fields in `find` gets an error instead of wrong data.
+
+*Action:* compute fields with an `aggregate` and `$project`.
+
+[discrete]
+====== 27.1.1 - Over Bolt, the plan of an `EXPLAIN` or `PROFILE` has `ProduceResults` as its root
+
+The plan was a single operator, `ArcadeDB.OpenCypher.Plan` or `ArcadeDB.OpenCypher.ProfilePlan`. That operator is now the child of a `ProduceResults` operator whose `Details` argument names the columns the statement returns, as in Neo4j (issue #13874).
+
+*Impact:* a client that checks the operator type of the root finds `ProduceResults`. The `string-representation` argument is still on the root.
+
+*Action:* read the first child of the root for ArcadeDB's own operator.
 
 [[upgrade-groups-access-union]]
 [discrete]

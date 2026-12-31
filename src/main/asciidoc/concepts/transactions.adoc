@@ -137,12 +137,15 @@ For the same reason a count and a scan of the same type pin at different moments
 <<sql-script-lock,`LOCK TYPE`>> on it in its transaction, which keeps the writers of that type out until the transaction
 ends.
 
+[[transactions-lost-updates]]
 *Lost updates.* Under `READ_COMMITTED`, reading a record and then writing a value computed from it is protected against a
 concurrent change: if another transaction committed a change to the record after you read it, saving a property on it
 fails with a retryable `ConcurrentModificationException`, instead of silently overwriting that change. Retrying the
 transaction, for example with `database.transaction(...)`, reads the record again and applies the write on the new value.
 
-This holds for records of any size, including documents larger than a page. Likewise, a `DELETE` that selected a record which
+This holds for records of any size, including documents larger than a page, and for the properties stored outside the record
+with <<schema-external-property-storage,`EXTERNAL true`>> _(since v27.1.1, issue #15897; before, a concurrent change of an
+`EXTERNAL` value was overwritten without a conflict)_. Likewise, a `DELETE` that selected a record which
 another transaction then deleted and committed fails with a retryable `ConcurrentModificationException`, so the retry simply
 no longer finds the record. In Java this holds however the record was found: by a query, `lookupByRID()`, `iterateType()`,
 `iterateBucket()` or the callback of `scanType()` and `scanBucket()` _(since v26.12.1; before, deleting a record handed out by
@@ -296,6 +299,10 @@ _(since v26.11.1)_. Likewise, a transaction deleting a vertex fails and can be r
 transaction committed an edge of a `UNIDIRECTIONAL` type ending in that bucket after the delete looked for its incoming
 edges.
 
+The commit makes this check for every edge added to a vertex, whatever else the transaction did before, such as deleting
+another edge, and under `REPEATABLE_READ` too _(since v27.1.1, issue #15840; before, in those cases the edge could be
+committed to the deleted vertex, and appear on another vertex that reused its RID)_.
+
 *Removing edges during concurrent commits.* A transaction that removes an edge while another transaction's commit is still
 being applied can meet a state where one side of a relationship is visible and the other is not yet. The removal then fails
 with a retryable `ConcurrentModificationException`, so `database.transaction(...)` and the HTTP API retry it. This applies to
@@ -374,9 +381,12 @@ issue #14062; before, such a read could silently return too few rows, or a wrong
 As a SQL `SELECT` is, a read-only openCypher statement that meets the change before it has answered its first row is planned
 again against the new schema and run again, up to 3 attempts in all, so the caller gets the answer and no error _(since v27.1.1,
 issue #14060; before, such a read failed with a `StaleIndexException`, HTTP `500`, although the same statement succeeded a
-moment later)_. A statement that has already answered a row cannot start over, and one still refused on its third attempt gives
-up: both fail with the `StaleIndexException`. Run the query again, and discard any rows it returned before failing, so an
-application that changes indexes while it serves queries should keep a retry for this error.
+moment later)_. The last attempt reads without the `LSM_TREE` and `HASH` indexes, as the last attempt of a SQL `SELECT` does, so
+an index that is dropped and created again continuously cannot make the read fail: that attempt scans the label, which can be
+slower, and the server log reports it with a warning _(since v27.1.1, issue #15397)_. A statement that has already answered a row
+cannot start over and fails with the `StaleIndexException`, and so can one that needs a full-text, geospatial or vector index
+that is being changed. Run the query again, and discard any rows it returned before failing, so an application that changes
+indexes while it serves queries should keep a retry for this error.
 
 Using `remote` access all the commands are executed on the server, so out of transaction scope.
 Look below for more information.

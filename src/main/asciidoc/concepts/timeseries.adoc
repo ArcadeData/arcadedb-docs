@@ -1353,6 +1353,9 @@ validation now applies to `series`, which previously answered `500` for a malfor
 | `metric_name`, `metric{label="value"}`, `metric{label=~"regex"}`, `metric{label!="value"}`, `metric{label!~"regex"}`, and the `offset` modifier (`metric offset 1h`).
 _(Since v26.10.2)_ A matcher on a tag declared with a non-string type is read in the tag's declared type, and `=`, `!=`, `=~` and `!~` share one rule on `/query`, `/series` and remote read, so `=` and `!=` always select complementary sets. `{id="007"}` selects a `LONG` tag holding 7, and so does `{id=~"007"}`: a pattern that is a plain literal selects what the equality it spells selects, which is a deliberate deviation from Prometheus, where label values are text and `=~"007"` never matches `7`. A real pattern is matched against the label text only, so `=~"0.7"` does not select 7. A `DATE` or `DATETIME` matcher value is read the way `INSERT` reads it, in the database's time zone.
 
+| Number literals
+| Integers, decimals and exponents (`5`, `0.5`, `1e3`). _(Since v27.1.1)_ `Inf` and `NaN`, in any case, are numbers too, as in Prometheus: `a / b < Inf` drops the series divided by zero. Longer names such as `Infra_total` are still metrics, but a type named exactly `inf` or `nan` cannot be queried through PromQL.
+
 | String literals
 | _(Since v26.12.1)_ Label matcher values and string expressions are read as Prometheus reads them. A backtick string is taken verbatim up to the closing backtick and nothing is escaped, so it is the simplest way to write a regular expression: `+{id=~`a\d`}+` matches the series `a1`. A single- or double-quoted string decodes the Go escapes `+\a \b \f \n \r \t \v \\+`, the string's own quote, octal `+\nnn+`, `+\xnn+`, `+\unnnn+` and `+\Unnnnnnnn+`; `+"\x41"+` is `A`. Any other escape, a malformed one, an unterminated string or a line break inside quotes is refused as a parse error (HTTP `400` `bad_data`), so `+"a\.b"+` is refused: write the regular expression as `+"a\\.b"+` or in backticks. Earlier versions unescaped backtick strings too, so `+{id=~`a\d`}+` was read as the regular expression `ad`, and dropped the backslash of every other escape, so `+"\x41"+` was read as `x41` and `+"a\.b"+` was accepted.
 
@@ -1553,6 +1556,11 @@ fall in one bucket, however its other samples are spread. A block that holds at 
 is already at the tier's resolution and is left as it is, keeping its original timestamps. Earlier versions decided
 on the average spacing of a block's samples instead, so a burst of samples inside one bucket stayed at raw resolution
 when the same block also held a distant sample, and a sparse block was moved onto the bucket starts.
+
+_(Since v27.1.1, issue #12669)_ The granularity a block was downsampled to is saved with the block, so it is still known
+after a restart. Before, it was lost, and with tiers whose buckets do not nest (an `OFFSET` that is not a multiple of the
+finer granularity) a later pass could move rows to a neighbouring bucket. A block downsampled by an earlier version records its
+granularity the next time it is rewritten. In a cluster it is saved only once every server runs a version that reads it.
 
 _(Since v26.12.1)_ A downsampling pass no longer holds up the shard it works on. It reads and folds the old blocks and
 writes the result to a temporary file while queries and appends of that shard go on, and locks the shard only for the

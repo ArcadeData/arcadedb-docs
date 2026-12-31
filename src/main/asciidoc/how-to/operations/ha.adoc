@@ -860,6 +860,11 @@ The server raises a `TransactionOutcomeUnknownException`, mapped over HTTP to *s
 
 A client that receives it must neither give the write up nor resend it blindly: read the database to see whether the write landed, then resend it only if it did not. Sending the same <<http-request-replay,`X-Request-Id`>> again does not settle it, because the leader keeps its answers in memory and a leader that died no longer has them. A failure to connect to the leader, with no request sent, is different: it stays a retryable `503` (`NeedRetryException`), since the write did not run.
 
+[[ha-targeted-leadership-transfer]]
+===== Transferring the leadership to a named server
+
+`POST /api/v1/cluster/leader` with a `peerId` hands the leadership to that server. The leader first checks that it is in contact with it, waiting up to 3 seconds for a server that has just come back. If it is not, the request answers `503`, nothing changes and the leader goes on accepting writes: try again once the server is back, or name another one. _(Since v27.1.1, issue #15637. Before, the transfer was attempted anyway: writes were refused until it timed out with a `500`, and shortly after a Kubernetes rolling restart the cluster could stay without a leader for some time.)_
+
 [[ha-writes-during-leadership-transfer]]
 ===== Writes during a leadership transfer
 
@@ -1007,6 +1012,15 @@ This is the recommended path for scaling a single-instance ArcadeDB deployment u
 . Start every peer with HA enabled (`arcadedb.ha.enabled=true`) and the usual `arcadedb.ha.serverList`. No special flag is required; the bootstrap path is on by default via `arcadedb.ha.bootstrapFromLocalDatabase=true`.
 . The peers form the Raft group with everyone already at the same state.
 
+[IMPORTANT]
+====
+If the databases directory comes from a server that already ran in a cluster, delete the hidden `.raft` directory inside it on every node, with the server stopped, whenever you start with empty Raft storage. It records positions of the previous Raft log.
+
+Before v27.1.1 a follower could take those positions as valid for the new log and silently skip changes, schema changes included. _(Since v27.1.1.)_ The node recognizes that they belong to another log, discards them and logs a WARNING that starts with `The Raft storage of this node was formatted while` (issue #16213).
+
+Do not delete `.raft` on a node that keeps its Raft storage.
+====
+
 Time-to-cluster goes from "minutes-to-hours of HTTP snapshot transfer per replica" to "seconds, because everyone already has the bytes". For the Kubernetes recipe, see <<kubernetes-ha-bootstrap,Pre-staging the database on every pod>>.
 
 The bootstrap protocol handles the following cases automatically:
@@ -1065,6 +1079,13 @@ compaction: the publication timed out and, after waiting up to the quorum timeou
 was lost to a leadership change. The leader keeps its old index files and schema untouched until the compaction is accepted,
 so a leader that crashes in between restarts on the same files as every other server. Before, an unknown outcome was left
 alone and the old leader's index could silently miss entries written by the next leader.
+
+_(Since v27.1.1.)_ A schema change or an index compaction too large for one Raft entry is sent as several entries, and only the last
+one publishes it. When an entry before the last one fails (it times out, or misses the `ALL` quorum), the last one is not sent, so the
+leader knows that no other server holds the change: it quarantines the database under the cause `UNPUBLISHED_SCHEMA_CHANGE` and
+resyncs it (issue #15890). Before, the outcome was taken as unknown and later DDL could be refused, or, with the `ALL` quorum, a
+compaction could be recorded as published although the other servers had never received it. A node that is the only voter has no
+peer to resync from: it logs a SEVERE message and is not quarantined.
 
 _(Since v26.12.1.)_ A server that was killed during a schema change quarantines the database at its next start. A schema change
 runs on the proposing server first and its Raft entry is published afterwards, and the leader writes `schema.json` later still,
