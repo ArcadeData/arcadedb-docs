@@ -10,6 +10,15 @@ The migration is transparent and happens lazily on first open, so the only opera
 This section lists behavior changes that may require action when upgrading.
 
 [discrete]
+====== 27.1.1 - Indexes on `DATETIME` properties under a non-default `arcadedb.dateTimeImplementation`
+
+With `arcadedb.dateTimeImplementation` set to `java.util.Date`, `java.util.Calendar` or `java.time.ZonedDateTime`, an index on a `DATETIME` property could return other rows than the same query without the index (issue #16039). New and rebuilt indexes answer as the records do. The default, `java.time.LocalDateTime`, is not affected unless the index was written while one of the other values was set.
+
+*Impact:* an index on a `DATETIME_MICROS` or `DATETIME_NANOS` property written by an earlier version under `java.util.Date` or `java.util.Calendar` holds keys cut to milliseconds. Under those two settings it keeps cutting them, so it answers as before the upgrade: a range can miss rows and a `UNIQUE` index refuses two values of the same millisecond. The server logs a warning that names the index when it first cuts such a key. Under `java.time.ZonedDateTime` or `java.util.Calendar`, an index can also still hold an entry left behind by a transaction that inserted a record and then changed its value.
+
+*Action:* run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading, also if the setting was changed back to the default since the index was written. An index that cuts its keys is dropped and created again, with the blocking rebuild, so plan it for a quiet moment. In a cluster, rebuild after every server runs 27.1.1. See <<sql-rebuild-index,`REBUILD INDEX`>>.
+
+[discrete]
 ====== 27.1.1 - Memory defaults follow the machine or container, and queries give way when memory runs short
 
 The defaults computed from the maximum heap, such as `arcadedb.maxPageRAM` and `arcadedb.queryMaxHeapRAM`, now use the memory of the machine or container when that is lower than `-Xmx` (issue #16310). When the process is short of memory, scans ask for a garbage collection, new requests wait, and in the last step a query is refused, so that the operating system does not kill the process. See <<memory-pressure,When the memory of the machine or container runs short>>.
