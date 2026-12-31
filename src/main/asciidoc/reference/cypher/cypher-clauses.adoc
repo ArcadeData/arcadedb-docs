@@ -1342,6 +1342,24 @@ bulk upsert: a `MERGE` of a single node by the same label and the same keys as a
 them with an `ON CREATE SET` or `ON MATCH SET` (`UNWIND $rows AS row MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})`),
 because a key finds the one node whichever of the two `MERGE` clauses created it.
 
+A `MERGE` inside a `FOREACH` or a `CALL { ... }` body is weighed the same way against the `MERGE` clauses before it.
+_(Since v27.1.1, issue #16298)_ Where the two conflict, the `MERGE` in front runs for every row before the body runs for the
+first one, and the rows are held in memory meanwhile. The bulk upsert still keeps streaming, also across the body
+(`MERGE (a:P {id: row.id}) FOREACH (x IN row.friends | MERGE (b:P {id: x}) MERGE (a)-[:R]->(b))`):
+
+[source,cypher]
+----
+// 500 :P nodes: the first MERGE creates 250 without `g`, so the body finds none with g = 1 and creates 250 more.
+UNWIND range(1, 250) AS i
+MERGE (p:P {id: i})
+FOREACH (_ IN [1] | MERGE (:P {id: 251 - i, g: 1}))
+RETURN count(*)
+----
+
+Before, the `MERGE` of a later row could find the nodes the body had created for an earlier one, so the example left 400
+nodes. A path `MERGE` that creates a node with no label, or with a dynamic label, after the start of its pattern is now
+weighed against an earlier single-node `MERGE` too.
+
 The same holds for what the body of a `CALL { ... }` that runs once per row creates (with `CREATE` or `MERGE`, also inside
 a `FOREACH`, a nested `CALL { ... }` or any branch of a `UNION`, or through a write procedure). _(Since v26.12.1)_ A
 `MERGE` or `MATCH` after the subquery that names such a label or relationship type starts only once the body has run for
@@ -1924,6 +1942,17 @@ Execution will use step-by-step interpretation
 ----
 
 _(Since v27.1.1, issue #15585)_ When the optimizer threw an exception on the query, the query is still answered without the optimizer, and `EXPLAIN` and `PROFILE` say so with a line `Optimizer failed: <ExceptionClass>, see the log` instead of the reason above. The server log gets a WARNING with the exception and the query text (at most one per minute, parameter values are never logged), and the counter `arcadedb.cypher.optimizer.failures` counts every failure. A failure is a bug: please report the query. To make such a query fail instead of falling back, start the JVM with `-Darcadedb.opencypher.optimizerStrict=true` (default `false`, meant for tests and diagnosis). There is no such fallback for a `MATCH` that follows another clause and that the optimizer plans on its own: there the exception is the answer to the query.
+
+*Index lookups on the non-optimized path.* _(Since v27.1.1, issue #15736)_ `EXPLAIN` names the index a `MATCH NODE` step is going to read, as `PROFILE` does, and both show the inline property map of the pattern: `+ MATCH NODE (n:Big) [index: Big[key]] [properties: {key: k}]`. Before, `EXPLAIN` showed an index lookup as a bare `MATCH NODE (n:Big)`, the same as a scan of the type. An index is named only when the step is certain to read it, so a step without one is a scan or may turn out to be one:
+
+* a range condition, because whether the index or a scan reads it is decided while the statement runs
+* a value of the input row whose type decides whether the index can be used: a hash index with `DOUBLE` or `DECIMAL` keys, a pattern with no label or several labels, or an `IN` list
+* a pattern with no label or several labels, when a type holding records has no matching index and has to be scanned
+* a node the input row already binds, which is checked and not looked up
+
+`PROFILE` shows the index that was used. A row whose value is `null` is answered without the index the plan names.
+
+*Estimates of a filtered scan.* _(Since v27.1.1, issue #15736)_ On the cost-based optimizer, a `NodeByLabelScan` with an equality filter that no index answers has the cost of reading the whole type, while its rows are the ones the filter is estimated to keep. Before, its cost was a tenth of that of an unfiltered scan.
 
 *Schema and user commands.* An `EXPLAIN` of a command that is run directly and not planned (`CREATE` / `DROP INDEX`, `CREATE` / `DROP CONSTRAINT`, `CREATE` / `DROP` / `ALTER USER`, `CREATE OR REPLACE USER`, session statements, `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW PROCEDURES`, `SHOW FUNCTIONS`) answers a plan that names the command and states that it is described, not executed, and changes nothing _(since v26.12.1, issue #13927)_. Before, the command ran: `EXPLAIN CREATE INDEX` created the index and `EXPLAIN DROP USER alice` dropped the user.
 

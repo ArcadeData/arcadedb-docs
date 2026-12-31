@@ -10,6 +10,15 @@ The migration is transparent and happens lazily on first open, so the only opera
 This section lists behavior changes that may require action when upgrading.
 
 [discrete]
+====== 27.1.1 - Indexes on `DATETIME` properties under a non-default `arcadedb.dateTimeImplementation`
+
+With `arcadedb.dateTimeImplementation` set to `java.util.Date`, `java.util.Calendar` or `java.time.ZonedDateTime`, an index on a `DATETIME` property could return other rows than the same query without the index (issue #16039). New and rebuilt indexes answer as the records do. The default, `java.time.LocalDateTime`, is not affected unless the index was written while one of the other values was set.
+
+*Impact:* an index on a `DATETIME_MICROS` or `DATETIME_NANOS` property written by an earlier version under `java.util.Date` or `java.util.Calendar` holds keys cut to milliseconds. Under those two settings it keeps cutting them, so it answers as before the upgrade: a range can miss rows and a `UNIQUE` index refuses two values of the same millisecond. The server logs a warning that names the index when it first cuts such a key. Under `java.time.ZonedDateTime` or `java.util.Calendar`, an index can also still hold an entry left behind by a transaction that inserted a record and then changed its value.
+
+*Action:* run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading, also if the setting was changed back to the default since the index was written. An index that cuts its keys is dropped and created again, with the blocking rebuild, so plan it for a quiet moment. In a cluster, rebuild after every server runs 27.1.1. See <<sql-rebuild-index,`REBUILD INDEX`>>.
+
+[discrete]
 ====== 27.1.1 - The index key of a `DATE` is its day under every `dateImplementation`
 
 With `arcadedb.dateImplementation` set to `java.util.Date` or `java.util.Calendar`, the key of an index on a `DATE` property kept the time of day, and for `Calendar` the time zone, of the value written. A transaction that inserted a record and then changed or deleted it could leave an entry no record has, and a `UNIQUE` index could accept two times of one day. The key is now the day (issue #16356).
@@ -31,11 +40,20 @@ The defaults computed from the maximum heap, such as `arcadedb.maxPageRAM` and `
 [discrete]
 ====== 27.1.1 - External values on another path that is not configured are refused, and are deleted with the database
 
-A database with external buckets in `arcadedb.externalPropertyBucketPath`, opened without that setting, used to read their values as `null`, and an update of such a record lost the value. Reading or writing one is now refused with an error that names the setting (issue #16270). `DROP DATABASE` now deletes the files in that directory, and a restore that overwrites the database replaces them (issues #16271, #16272). The `restore:` startup command replaces the database on disk only once the backup is restored (issue #16273).
+A database with external buckets in `arcadedb.externalPropertyBucketPath`, opened without that setting, used to read their values as `null`, and an update of such a record lost the value. Reading or writing one is now refused with an error that names the setting (issue #16270). `DROP DATABASE` now deletes the files in that directory, and a restore that overwrites the database replaces them (issues #16271, #16272). A server of a cluster that resyncs from the leader replaces them too, where the resync failed before (issue #16279). The `restore:` startup command replaces the database on disk only once the backup is restored (issue #16273).
 
 *Impact:* queries that read an external value fail when the server is started without the directory. A restore is refused, with the names of the files, when files left there by an earlier drop would keep the restored database from opening.
 
 *Action:* start the server with the same `arcadedb.externalPropertyBucketPath` the buckets were created with. Delete by hand the files an earlier version left in `<path>/<database>` after a drop.
+
+[discrete]
+====== 27.1.1 - An openCypher `MERGE` inside `FOREACH` or `CALL { }` may hold its rows in memory
+
+A `MERGE` followed by a `FOREACH` or a `CALL { ... }` whose body holds another `MERGE` could create fewer nodes than it should past 100 rows, because the first `MERGE` of a later row found what the body had created for an earlier one (issue #16298). The first `MERGE` now runs for every row before the body starts.
+
+*Impact:* where the two `MERGE` clauses conflict, a very large statement counts against `arcadedb.queryMaxHeapElementsAllowedPerOp` and `arcadedb.queryMaxHeapRAM`, and past them it fails. The same statement can also leave more nodes or relationships than before.
+
+*Action:* none for most installations. If such a statement is refused, raise the setting the error names when the heap allows, or split the statement into smaller ones. See <<cypher-reads-and-writes>>.
 
 [discrete]
 ====== 27.1.1 - An openCypher `FOREACH` or `CALL { }` that deletes may hold its rows in memory
@@ -173,6 +191,15 @@ On a cluster with neither `arcadedb.ha.clusterToken` nor `arcadedb.ha.clusterTok
 *Impact:* if the `root` user's password was changed after the cluster was created and the configured password was not, requests between the nodes, such as writes sent to a follower and database snapshots, are refused once every node is upgraded. Each node logs it at SEVERE, also while the upgrade is still in progress.
 
 *Action:* none if the configured root password is the `root` user's current one. Otherwise, and whenever you change that password later, set an explicit token on every node and restart them all. See <<ha-derived-token-root-password,HA security>>.
+
+[discrete]
+====== 27.1.1 - HA: full `DATETIME_MICROS` and `DATETIME_NANOS` index keys wait for every node
+
+With `arcadedb.dateTimeImplementation` set to `java.util.Date` or `java.util.Calendar`, an index on a `DATETIME_MICROS` or `DATETIME_NANOS` property keeps all the digits of its keys only when every node of the cluster can keep them (issue #16367). An index created or rebuilt during a rolling upgrade, or while a node is unreachable, has keys cut to milliseconds: a range can miss rows and a `UNIQUE` index refuses two values of the same millisecond. A bucket added to a type uses the same form of key as the rest of its index. The default, `java.time.LocalDateTime`, is not affected.
+
+*Impact:* such an index is not converted by itself once the upgrade ends.
+
+*Action:* after every node runs 27.1.1, run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once. See <<sql-rebuild-index,`REBUILD INDEX`>>.
 
 [discrete]
 ====== 27.1.1 - Minimum transfer rate of HTTP request bodies and memory of large JSON requests
