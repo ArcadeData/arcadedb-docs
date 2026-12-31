@@ -19,6 +19,15 @@ With `arcadedb.dateTimeImplementation` set to `java.util.Date`, `java.util.Calen
 *Action:* run `REBUILD INDEX <name>` (or `REBUILD INDEX *`) once after upgrading, also if the setting was changed back to the default since the index was written. An index that cuts its keys is dropped and created again, with the blocking rebuild, so plan it for a quiet moment. In a cluster, rebuild after every server runs 27.1.1. See <<sql-rebuild-index,`REBUILD INDEX`>>.
 
 [discrete]
+====== 27.1.1 - The index key of a `DATE` is its day under every `dateImplementation`
+
+With `arcadedb.dateImplementation` set to `java.util.Date` or `java.util.Calendar`, the key of an index on a `DATE` property kept the time of day, and for `Calendar` the time zone, of the value written. A transaction that inserted a record and then changed or deleted it could leave an entry no record has, and a `UNIQUE` index could accept two times of one day. The key is now the day (issue #16356).
+
+*Impact:* a lookup with a time of day matches no stored record, on a `HASH` index too, which used to return the records of that day. Until the commit, an indexed lookup of the exact time just written does not find the pending record. A type partitioned on a `DATE` skips buckets only with `java.time.LocalDate` (the default): with another class a lookup reads every bucket, and a new partition on a `DATE` is refused.
+
+*Action:* run `REBUILD INDEX <name>` once on indexes on `DATE` properties written under these settings, to drop stale entries. Records of the same day that a `UNIQUE` index accepted are not removed: delete or change the extra ones first.
+
+[discrete]
 ====== 27.1.1 - Memory defaults follow the machine or container, and queries give way when memory runs short
 
 The defaults computed from the maximum heap, such as `arcadedb.maxPageRAM` and `arcadedb.queryMaxHeapRAM`, now use the memory of the machine or container when that is lower than `-Xmx` (issue #16310). When the process is short of memory, scans ask for a garbage collection, new requests wait, and in the last step a query is refused, so that the operating system does not kill the process. See <<memory-pressure,When the memory of the machine or container runs short>>.
