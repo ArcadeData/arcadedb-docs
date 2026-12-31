@@ -387,7 +387,7 @@ An openCypher `IN` whose right side is one value, `n.p IN $ids`, has to be a lis
 
 When the right side reads a stored value instead (`$p IN n.tags`, `$p IN n['tags']`, `x IN m.k`, `x IN $m.k`), the type is only known at run time, so a scalar stored there is compared as a one-element list, as Neo4j does: true when equal, false otherwise, null when the property is missing _(since v26.12.1)_. A binary value is still refused.
 
-_(Since v27.1.1, issue #14912)_ the same holds when the stored value reaches the right side through a variable or a function: a variable bound to it by `WITH` or `UNWIND` (`WITH n.p AS x ... $p IN x`, `UNWIND collect(n.p) AS x`), and `coalesce`, `head`, `last`, `CASE` and `+` over such a value (`$p IN coalesce(n.p, 0)`). A right side the query already types as no list is still refused, as in Neo4j: a literal, a parameter, a variable bound to either, `toInteger(n.p)`, a node, a map or a path. The refusal names the openCypher type (`got INTEGER`) instead of the Java class. Not covered yet (issue #15406): an aggregate over a stored value (`max(n.p)`), a variable returned by a `CALL { }` body, and an outer variable read inside an `EXISTS`, `COUNT` or `COLLECT` body, which are refused where Neo4j answers.
+_(Since v27.1.1, issue #14912)_ the same holds when the stored value reaches the right side through a variable or a function: a variable bound to it by `WITH` or `UNWIND` (`WITH n.p AS x ... $p IN x`, `UNWIND collect(n.p) AS x`), and `coalesce`, `head`, `last`, `CASE` and `+` over such a value (`$p IN coalesce(n.p, 0)`). A right side the query already types as no list is still refused, as in Neo4j: a literal, a parameter, a variable bound to either, `toInteger(n.p)`, a node, a map or a path. The refusal names the openCypher type (`got INTEGER`) instead of the Java class. It holds as well for `max()` and `min()` over a stored value (`$p IN max(n.p)`), for a variable returned by a `CALL { }` body, and for an outer variable read inside an `EXISTS`, `COUNT` or `COLLECT` body (issue #15406). The other aggregates (`count`, `sum`, `avg`) answer a number and are refused.
 
 NOTE: Before v26.11.1 (issue #10541) the index answered these lookups differently from the scan: an equality or an `IN` on an indexed `BOOLEAN`, `DECIMAL` or `DATE` property raised a `ClassCastException` or "Comparison between type N and N not supported", a range with such a value on an indexed `INTEGER`, `LONG` or `DOUBLE` property answered every row of the type, and an openCypher `IN` over a parameter that was not a list answered no rows instead of being refused. A query that relied on any of them now gets the answer it would get without the index.
 
@@ -430,6 +430,18 @@ NOTE: _(Since v26.12.1.)_ Before, the choice between such indexes fell to the fi
 _(Since v27.1.1, issue #15776.)_ To choose where a `MATCH` starts, the openCypher planner estimates how many records each usable index lookup finds. A `UNIQUE` lookup of the whole key finds one. For a `NOTUNIQUE` index the planner reads a small sample of the index, so a property holding one value on most records (a tenant or group id) is not preferred over a property that is nearly distinct (a uuid). For example, in `MATCH (n:Entity)-[e:RELATES_TO]->(m) WHERE e.group_id IN $groups AND n.uuid = $id` the query starts from `n`, not from every relationship of the group.
 
 The same estimate lets a `MATCH` written from the unindexed end start from the indexed one, also after `UNWIND` or `WITH`, and with an `IN` list of literals or parameters on a single-property index. A hash index cannot be sampled and is assumed to find 10% of the type per key. The estimate only affects speed, never results; `EXPLAIN` shows the index chosen.
+
+[[index-narrowest-range]]
+==== Choosing between several indexed ranges
+
+_(Since v27.1.1, issues #16307 and #16336.)_ When a `WHERE` has a range on two or more indexed properties, such as `WHERE x >= 180000 AND y >= 199980` with one index on `x` and one on `y`, SQL and openCypher read the index whose range holds the fewest entries. The order of the conditions, and the order the indexes were created in, no longer matter. The choice follows the actual values, query parameters included, and never changes the result. A cached SQL plan checks its choice on every execution, and is planned again when another range has become clearly narrower.
+
+`PROFILE` shows the index chosen: SQL prints `narrowest range among`, followed by the candidates, under `FETCH FROM INDEX`, and openCypher prints `narrowest range:` and the index on the `NodeIndexRangeScan`. openCypher chooses when the query runs, so its `EXPLAIN` lists the candidates instead (`or the narrowest range of:`).
+
+In SQL, two cases keep the previous choice:
+
+* An index that already returns the records in the `ORDER BY` order is kept, even when another range is narrower.
+* A bound known only while the query runs, such as a `LET` variable or an expression, is not compared. Pass the value as a parameter instead.
 
 [[index-intersection]]
 ==== Combining several indexes in one query

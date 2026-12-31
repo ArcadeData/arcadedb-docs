@@ -328,7 +328,7 @@ quiet, while:
   `/begin` or a `/ws` insert session;
 * a statement is running on it, or asynchronous work is queued;
 * a backup, restore, import or export of it is in progress;
-* it is replicated (HA), or listed in `arcadedb.server.databaseIdleExclude`.
+* it is listed in `arcadedb.server.databaseIdleExclude`, or, before v27.1.1, it is replicated (HA).
 
 An open connection without a transaction does not keep a database open: a connection pool would otherwise keep every tenant open for
 good. The next request on that connection reopens the database. A database in use is never closed for the cap either, so the cap can
@@ -341,9 +341,20 @@ that resolved the database a moment before it was closed fails with a retryable 
 HTTP), and its retry finds the database reopened. The database listings include it while it is
 closed, see <<server-dormant-databases,Databases on disk that are not open>>.
 
+*In a cluster.* _(Since v27.1.1)_ The settings apply to replicated databases too. Every node closes its own copies on its own
+clock, with its own settings, and tells no other node. A read keeps the database open only on the node that serves it, while a write
+counts as a use on every node, because every node applies it. So a node that serves no reads of a database closes its copy
+once the writes stop, and the next write reopens it there. A closed copy is still part of the cluster: it is listed, it does not make
+the node lag or fail its readiness check, and the leader still sends it to a node that has to resync. Before v27.1.1 a replicated
+database was never closed.
+
+A node applies the writes of all its databases one after the other, so reopening a database for a write delays the writes behind it
+for as long as the open takes: a few milliseconds for a small database, more for one with hundreds of types and indexes. The
+timer `arcadedb.ha.apply.database_reopen` measures it. When it grows, use a longer idle timeout or a higher cap.
+
 *Metrics.* Two counters are exported with the other server meters (see <<howto-observability,Cloud Observability>>):
 `arcadedb.server.databases.idle_closed`, tagged `reason` `idle` or `cap`, counts the databases closed, and
-`arcadedb.server.databases.reopened` counts the databases a request opened again after such a close. A reopen rate close to the
+`arcadedb.server.databases.reopened` counts the databases a request, or in a cluster a replicated write, opened again after such a close. A reopen rate close to the
 close rate means the timeout is shorter than the gap between a tenant's requests. `arcadedb.server.databases.idle_close_failed`
 counts the closes that failed (the server log has the cause): such a database is deregistered anyway, and the next request opens it
 from its files again.
