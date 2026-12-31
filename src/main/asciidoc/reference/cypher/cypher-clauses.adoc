@@ -1943,6 +1943,17 @@ Execution will use step-by-step interpretation
 
 _(Since v27.1.1, issue #15585)_ When the optimizer threw an exception on the query, the query is still answered without the optimizer, and `EXPLAIN` and `PROFILE` say so with a line `Optimizer failed: <ExceptionClass>, see the log` instead of the reason above. The server log gets a WARNING with the exception and the query text (at most one per minute, parameter values are never logged), and the counter `arcadedb.cypher.optimizer.failures` counts every failure. A failure is a bug: please report the query. To make such a query fail instead of falling back, start the JVM with `-Darcadedb.opencypher.optimizerStrict=true` (default `false`, meant for tests and diagnosis). There is no such fallback for a `MATCH` that follows another clause and that the optimizer plans on its own: there the exception is the answer to the query.
 
+*Index lookups on the non-optimized path.* _(Since v27.1.1, issue #15736)_ `EXPLAIN` names the index a `MATCH NODE` step is going to read, as `PROFILE` does, and both show the inline property map of the pattern: `+ MATCH NODE (n:Big) [index: Big[key]] [properties: {key: k}]`. Before, `EXPLAIN` showed an index lookup as a bare `MATCH NODE (n:Big)`, the same as a scan of the type. An index is named only when the step is certain to read it, so a step without one is a scan or may turn out to be one:
+
+* a range condition, because whether the index or a scan reads it is decided while the statement runs
+* a value of the input row whose type decides whether the index can be used: a hash index with `DOUBLE` or `DECIMAL` keys, a pattern with no label or several labels, or an `IN` list
+* a pattern with no label or several labels, when a type holding records has no matching index and has to be scanned
+* a node the input row already binds, which is checked and not looked up
+
+`PROFILE` shows the index that was used. A row whose value is `null` is answered without the index the plan names.
+
+*Estimates of a filtered scan.* _(Since v27.1.1, issue #15736)_ On the cost-based optimizer, a `NodeByLabelScan` with an equality filter that no index answers has the cost of reading the whole type, while its rows are the ones the filter is estimated to keep. Before, its cost was a tenth of that of an unfiltered scan.
+
 *Schema and user commands.* An `EXPLAIN` of a command that is run directly and not planned (`CREATE` / `DROP INDEX`, `CREATE` / `DROP CONSTRAINT`, `CREATE` / `DROP` / `ALTER USER`, `CREATE OR REPLACE USER`, session statements, `SHOW INDEXES`, `SHOW CONSTRAINTS`, `SHOW PROCEDURES`, `SHOW FUNCTIONS`) answers a plan that names the command and states that it is described, not executed, and changes nothing _(since v26.12.1, issue #13927)_. Before, the command ran: `EXPLAIN CREATE INDEX` created the index and `EXPLAIN DROP USER alice` dropped the user.
 
 *Composite indexes.* A node pattern that binds only the leading properties of a composite index, `(n:T {a: $x})` with an index on `T(a, b)`, reads the index entries starting with that value on both paths, and so does `MERGE` _(since v26.12.1, issue #11576)_. Before, the non-optimized path (a `MATCH` after a `WITH`, `OPTIONAL MATCH`, `UNWIND ... MATCH`, `MERGE`) scanned the whole type unless every property of the index was bound. `PROFILE` shows it as `[index: T[a, b], prefix: a]`. A composite index with a column indexed `BY ITEM`, `BY KEY` or `BY VALUE` is not read this way while that column is left unbound: a record with an empty collection has no entry there, so the statement scans the type.
