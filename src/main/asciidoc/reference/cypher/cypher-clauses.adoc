@@ -1489,6 +1489,18 @@ RETURN i, c.b AS b
 
 Up to 26.12.1 the `SET` was written together with the node its row created and evaluated before that node was saved, so the same statement stored 0, 1 and 2 (a `MERGE ... WITH c SET ...` stored a partial count once more than about 200 rows were merged; issue #14943). A `SET` whose value does not read the graph (`SET c.b = i * 2`, `SET c += {b: i}`) keeps being written together with the node and streaming. The barrier is planted for any such value, not only when the subquery looks at the label the `CREATE` or `MERGE` wrote, so `CREATE (c:C) SET c.n = COUNT { MATCH (:Other) }` also holds its rows in memory.
 
+_(Since v27.1.1, issue #16379)_ An expression that reads the graph sees everything the clauses before it create, for every row, whichever clause holds it: a `RETURN`, `WITH`, `UNWIND`, `WHERE`, `ORDER BY`, `SET`, the values a later `CREATE` or `MERGE` writes, or the clauses and the `RETURN` of a `FOREACH` or `CALL { ... }` body. This applies to `EXISTS { }`, `COUNT { }` and `COLLECT { }` subqueries, pattern predicates and pattern comprehensions. Where one of them reads what an earlier clause creates, that clause runs for every row first, and the rows are held in memory meanwhile:
+
+[source,cypher]
+----
+// 250 rows: c is 62500 (every row counts all 250 nodes).
+UNWIND range(1, 250) AS i
+MERGE (p:P {id: i})
+RETURN sum(COUNT { MATCH (b:P) }) AS c
+----
+
+Before, the expression of the first rows ran while the `MERGE` was still creating the nodes of the later rows, so past 100 rows the answer was too low (the example answered 42500). A `CREATE` had the same problem once the input was longer than its write batch (`arcadedb.opencypher.bulkCreateBatchSize`, 20,000 rows by default). A statement whose expressions read only labels and relationship types that nothing creates keeps streaming. After a `CALL { ... } IN TRANSACTIONS`, an expression still reads what the batches committed so far.
+
 ---
 
 [[cypher-with]]
